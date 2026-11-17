@@ -37,11 +37,14 @@ from src.plugins.system_basic.plugin import (
     get_current_date,
     get_current_time,
     get_volume,
+    list_sd_files,
+    read_sd_file,
     set_brightness,
     set_volume,
     standby,
     volume_down,
     volume_up,
+    write_sd_file,
 )
 from src.use_cases.tools_system import StopPipeline
 
@@ -900,3 +903,73 @@ class TestMemoryForget:
         with _plugin_ctx("memory", ["ltm"]):
             result = await memory_forget("mem-1", tool_manager=tm)
         assert "未找到" in result
+
+class TestSdFiles:
+    """list_sd_files / read_sd_file / write_sd_file：SD 卡读写"""
+
+    async def test_list_with_items(self):
+        tm = _make_tool_manager_with_channel()
+        with _plugin_ctx("system_basic", ["device"]), \
+                patch("src.plugins.system_basic.plugin.request_device_result",
+                      AsyncMock(return_value=(
+                          "sd_list=path=/sdcard;item=music|dir|0;item=a.txt|file|2048;count=2",
+                          "ok", ""))):
+            result = await list_sd_files(tool_manager=tm)
+        assert "music/" in result
+        assert "a.txt" in result
+        assert "2.0 KB" in result
+
+    async def test_list_empty(self):
+        tm = _make_tool_manager_with_channel()
+        with _plugin_ctx("system_basic", ["device"]), \
+                patch("src.plugins.system_basic.plugin.request_device_result",
+                      AsyncMock(return_value=("sd_list=path=/sdcard;count=0", "ok", ""))):
+            result = await list_sd_files(tool_manager=tm)
+        assert "空" in result
+
+    async def test_list_unmounted(self):
+        tm = _make_tool_manager_with_channel()
+        with _plugin_ctx("system_basic", ["device"]), \
+                patch("src.plugins.system_basic.plugin.request_device_result",
+                      AsyncMock(return_value=("sd_list=unmounted", "ok", ""))):
+            result = await list_sd_files(tool_manager=tm)
+        assert "没有插 SD 卡" in result
+
+    async def test_read_text(self):
+        tm = _make_tool_manager_with_channel()
+        reply = "sd_read=path=/sdcard/a.txt;size=5;read=5;truncated=0;content=hello"
+        with _plugin_ctx("system_basic", ["device"]), \
+                patch("src.plugins.system_basic.plugin.request_device_result",
+                      AsyncMock(return_value=(reply, "ok", ""))):
+            result = await read_sd_file("/a.txt", tool_manager=tm)
+        assert "hello" in result
+
+    async def test_read_truncated(self):
+        tm = _make_tool_manager_with_channel()
+        reply = "sd_read=path=/sdcard/b.txt;size=9999;read=1500;truncated=1;content=abc"
+        with _plugin_ctx("system_basic", ["device"]), \
+                patch("src.plugins.system_basic.plugin.request_device_result",
+                      AsyncMock(return_value=(reply, "ok", ""))):
+            result = await read_sd_file("/b.txt", tool_manager=tm)
+        assert "abc" in result
+        assert "1500" in result
+
+    async def test_write_ok_payload(self):
+        tm = _make_tool_manager_with_channel()
+        mock = AsyncMock(return_value=("sd_write=ok;path=/sdcard/note.txt;bytes=5", "ok", ""))
+        with _plugin_ctx("system_basic", ["device"]), \
+                patch("src.plugins.system_basic.plugin.request_device_result", mock):
+            result = await write_sd_file("/note.txt", "hello", tool_manager=tm)
+        assert "已写入" in result
+        payload = mock.await_args.kwargs["data"]
+        assert '"path": "/note.txt"' in payload
+        assert '"content": "hello"' in payload
+        assert '"append": false' in payload
+
+    async def test_write_unmounted(self):
+        tm = _make_tool_manager_with_channel()
+        with _plugin_ctx("system_basic", ["device"]), \
+                patch("src.plugins.system_basic.plugin.request_device_result",
+                      AsyncMock(return_value=("sd_write=unmounted", "ok", ""))):
+            result = await write_sd_file("/a.txt", "x", tool_manager=tm)
+        assert "没有插 SD 卡" in result

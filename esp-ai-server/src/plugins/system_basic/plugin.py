@@ -1,4 +1,6 @@
 from src.use_cases._plugin_helpers import get_logger
+import json
+
 from src.use_cases.tools_system import StopPipeline, tool
 from src.use_cases._plugin_helpers import send_device_command, request_device_result
 
@@ -84,12 +86,12 @@ async def standby(tool_manager=None) -> str:
     raise StopPipeline()
 
 
-async def _query_device_state(tool_manager, command_id: str) -> str:
+async def _query_device_state(tool_manager, command_id: str, data: str = "") -> str:
     """下发设备状态查询指令，等待设备回复（5 秒超时）。
     设备回复格式: data 为 "volume=80" / "brightness=60" 形式的字符串。
     使用独立的 _pending_device_state_future，避免与 execute_lua 的 future 冲突。"""
     result, status, detail = await request_device_result(
-        tool_manager, command_id, "_pending_device_state_future", timeout=5.0,
+        tool_manager, command_id, "_pending_device_state_future", timeout=5.0, data=data,
     )
     if status != "ok":
         return detail if status == "offline" else (f"设备未在 5 秒内响应" if status == "timeout" else f"查询失败: {detail}")
@@ -175,3 +177,114 @@ async def get_battery(tool_manager=None) -> str:
     voltage = fields.get("voltage", "")
     voltage_text = f"，电压 {voltage} mV" if voltage.isdigit() else ""
     return f"当前电量 {percent}%{voltage_text}，{state}"
+
+
+def _human_size(size: int) -> str:
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{size / 1024 / 1024:.1f} MB"
+
+
+@tool()
+async def list_sd_files(path: str = "/", tool_manager=None) -> str:
+    """列出设备 SD 卡（内存卡）指定目录里的文件和文件夹。
+    当用户问"内存卡里有什么"、"看看 SD 卡"、"列一下卡里的文件"、"这个目录下有什么"时调用。
+    path：设备内目录路径，默认 "/"（SD 卡根目录）；子目录可传 "/音乐" 这类以 / 开头的路径。"""
+    result = await _query_device_state(tool_manager, "sd_list", data=path or "/")
+    if result == "sd_list=unmounted":
+        return "设备没有插 SD 卡（或没挂载成功），读不到卡里的内容"
+    if not result.startswith("sd_list=path="):
+        return result
+
+    body = result[len("sd_list="):]
+    items = []
+    path_value = "/"
+    count = 0
+    for part in body.split(";"):
+        if part.startswith("path="):
+            path_value = part[len("path="):]
+        elif part.startswith("item="):
+            items.append(part[len("item="):])
+        elif part.startswith("count="):
+            count = int(part[len("count="):] or 0)
+        elif part.startswith("error:"):
+            return f"读取 SD 卡目录失败：{part[len('error:'):]}"
+
+    if not items:
+        return f"SD 卡 {path_value} 目录是空的"
+
+    lines = [f"SD 卡 {path_value} 目录下共 {count} 项："]
+    for item in items:
+        fields = item.split("|")
+        if len(fields) < 3:
+            continue
+        name, kind, size = fields[0], fields[1], fields[2]
+        if kind == "dir":
+            lines.append(f"- {name}/（文件夹）")
+        else:
+            lines.append(f"- {name}（文件，{_human_size(int(size or 0))}）")
+    return "\n".join(lines)
+
+
+@tool()
+async def read_sd_file(path: str, tool_manager=None) -> str:
+    """读取设备 SD 卡（内存卡）里的一个文本文件内容。
+    当用户说"读一下卡里的 xxx 文件"、"看看这个文件写了什么"时调用。
+    path：文件路径，如 "/abc.txt" 或 "/doc/note.md"（相对 SD 卡根目录）。
+    只返回前 1500 字节，超出部分会被截断；二进制文件可能显示为乱码。"""
+    if not path or not path.strip():
+        return "请提供要读取的文件路径"
+    result = await _query_device_state(tool_manager, "sd_read", data=path.strip())
+    if result == "sd_read=unmounted":
+        return "设备没有插 SD 卡（或没挂载成功），读不到文件"
+    if not result.startswith("sd_read=path="):
+        # 设备返回 sd_read=error:xxx（文件不存在/是目录等）
+        return result.replace("sd_read=error:", "读取失败：", 1) if "error:" in result else result
+
+    body = result[len("sd_read="):]
+    header, _, content = body.partition("content=")
+    fields = {}
+    for part in header.split(";"):
+        if "=" in part:
+            key, value = part.split("=", 1)
+            fields[key] = value
+
+    truncated = fields.get("truncated") == "1"
+    if not content.strip():
+        return f"文件 {fields.get('path', path)} 是空的（{_human_size(int(fields.get('size', 0)))}）"
+    suffix = "\n\n（文件较长，以上为前 1500 字节的内容）" if truncated else ""
+    return f"文件 {fields.get('path', path)} 的内容：\n{content}{suffix}"
+
+
+@tool()
+async def write_sd_file(path: str, content: str, append: bool = False, tool_manager=None) -> str:
+    """把文本内容写入设备 SD 卡（内存卡）里的文件（覆盖或追加）。
+    当用户说"把 xxx 写到卡里"、"记到内存卡"、"追加到某个文件"时调用。
+    path：文件路径，如 "/note.txt" 或 "/doc/todo.md"（相对 SD 卡根目录，父目录不存在会自动创建）。
+    content：要写入的文本（单次最多 4096 字节）。
+    append：true 表示追加到文件末尾，false（默认）表示覆盖。"""
+    if not path or not path.strip():
+        return "请提供要写入的文件路径"
+    if len((content or "").encode("utf-8")) > 4096:
+        return "内容太长（超过 4096 字节），请拆分后分批写入"
+
+    payload = json.dumps(
+        {"path": path.strip(), "content": content or "", "append": bool(append)},
+        ensure_ascii=False,
+    )
+    result = await _query_device_state(tool_manager, "sd_write", data=payload)
+    if result == "sd_write=unmounted":
+        return "设备没有插 SD 卡（或没挂载成功），写不进去"
+    if not result.startswith("sd_write=ok"):
+        err = result.split("error:", 1)[1] if "error:" in result else result
+        return f"写入 SD 卡失败：{err}"
+
+    fields = {}
+    for part in result[len("sd_write="):].split(";"):
+        if "=" in part:
+            key, value = part.split("=", 1)
+            fields[key] = value
+    action = "追加到" if append else "写入"
+    return f"已{action} {fields.get('path', path)}，共 {fields.get('bytes', '?')} 字节"

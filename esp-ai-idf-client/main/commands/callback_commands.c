@@ -692,6 +692,7 @@ static esp_err_t cmd_clear_screen(cJSON *json)
 extern void register_volume_commands(void);
 extern void register_battery_commands(void);
 extern void register_network_commands(void);
+extern void register_sd_commands(void);
 
 void register_callback_commands(void)
 {
@@ -721,6 +722,8 @@ void register_callback_commands(void)
     register_battery_commands();
     // 注册网络信息查询指令（AI 工具 get_ip 使用）
     register_network_commands();
+    // 注册 SD 卡查询指令（AI 工具 list_sd_files / read_sd_file 使用）
+    register_sd_commands();
 
     // 创建逐段渲染定时器（Arduino 500ms）
     if (s_llm_timer == NULL) {
