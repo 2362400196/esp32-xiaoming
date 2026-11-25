@@ -226,11 +226,6 @@ MCP_SERVERS_JSON={"amap-maps":{"type":"streamable_http","url":"https://xxx/mcp"}
 
 | 环境变量 | 默认值 | 说明 |
 |---------|--------|------|
-| `REMOTE_CONFIG_ENABLED` | `false` | 启用远程配置 |
-| `REMOTE_CONFIG_URL` | `""` | 远程配置 URL |
-| `REMOTE_CONFIG_API_KEY` | `""` | 远程配置 API Key |
-| `REMOTE_CONFIG_CACHE_TTL` | `300` | 缓存时间（秒）|
-| `REMOTE_CONFIG_REFRESH_INTERVAL` | `60` | 刷新间隔（秒）|
 
 ## 优雅退出
 

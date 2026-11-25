@@ -213,6 +213,37 @@ static int lua_module_storage_read_file(lua_State *L)
     return 1;
 }
 
+/* storage.read_chunk(path, offset, len) -> string
+ * 从 offset 字节处读取最多 len 字节（默认 4096）。用于大文件分段读取（电子书）。 */
+static int lua_module_storage_read_chunk(lua_State *L)
+{
+    const char *path = luaL_checkstring(L, 1);
+    long offset = (long)luaL_checkinteger(L, 2);
+    long len = (long)luaL_optinteger(L, 3, 4096);
+    if (offset < 0) offset = 0;
+    if (len <= 0) len = 1;
+    if (len > 8192) len = 8192;
+
+    FILE *file = fopen(path, "rb");
+    if (!file) {
+        return luaL_error(L, "cannot open file for reading: %s", path);
+    }
+    if (fseek(file, offset, SEEK_SET) != 0) {
+        fclose(file);
+        return luaL_error(L, "seek failed for %s", path);
+    }
+    char *buf = malloc((size_t)len);
+    if (!buf) {
+        fclose(file);
+        return luaL_error(L, "failed to allocate read buffer");
+    }
+    size_t n = fread(buf, 1, (size_t)len, file);
+    fclose(file);
+    lua_pushlstring(L, buf, n);
+    free(buf);
+    return 1;
+}
+
 static int lua_module_storage_listdir(lua_State *L)
 {
     const char *path = luaL_checkstring(L, 1);
@@ -334,6 +365,8 @@ int luaopen_storage(lua_State *L)
     lua_setfield(L, -2, "write_file");
     lua_pushcfunction(L, lua_module_storage_read_file);
     lua_setfield(L, -2, "read_file");
+    lua_pushcfunction(L, lua_module_storage_read_chunk);
+    lua_setfield(L, -2, "read_chunk");
     lua_pushcfunction(L, lua_module_storage_listdir);
     lua_setfield(L, -2, "listdir");
     lua_pushcfunction(L, lua_module_storage_remove);

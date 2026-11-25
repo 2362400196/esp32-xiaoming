@@ -283,6 +283,7 @@ def run_dev() -> None:
 
     print_banner()
     print("\n[Dev Mode] Running in development mode with auto-reload...\n")
+    # reloaded: plugin content endpoint supports games/lua
 
     uvicorn.run(
         "src.main:app",

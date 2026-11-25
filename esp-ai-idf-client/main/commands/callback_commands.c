@@ -19,6 +19,7 @@
 #include "config.h"
 #include "tts_state.h"
 #include "eeui_port.h"
+#include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "lvgl.h"
@@ -44,8 +45,8 @@ SemaphoreHandle_t s_tts_state_mutex = NULL;
 
 // ==================== 字幕状态 ====================
 
-/// 完整 LLM 文本缓冲区（上限 2048 字节）
-static char s_llm_text[2048] = "";
+/// 完整 LLM 文本缓冲区（上限 2048 字节，放 PSRAM 省内部 RAM；仅任务上下文访问）
+static EXT_RAM_BSS_ATTR char s_llm_text[2048];
 
 /// 已显示到的字节偏移（Arduino 的 processed_llm_text_index）
 static int s_processed_index = 0;
@@ -72,7 +73,9 @@ typedef struct {
     word_timestamp_t words[MAX_WORDS_PER_SENTENCE];  ///< 字级时间戳
     int word_count;     ///< 字级时间戳数量（0 = 未启用/未返回）
 } sentence_slot_t;
-static sentence_slot_t s_sentences[MAX_PENDING_SENTENCES];
+// 字级时间戳表（16 句 × 64 词 ≈ 20.8KB）放 PSRAM：字幕播放期间仅任务上下文访问，
+// 不参与 DMA/音频中断，外置后内部 RAM 立省 20KB。
+static EXT_RAM_BSS_ATTR sentence_slot_t s_sentences[MAX_PENDING_SENTENCES];
 static int s_sentence_count = 0;
 
 /// 逐段显示定时器

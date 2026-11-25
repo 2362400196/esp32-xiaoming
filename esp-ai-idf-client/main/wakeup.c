@@ -15,10 +15,16 @@
 #include "esp_heap_caps.h"  /* heap_caps_get_free_size（内存诊断） */
 #include "gif_downloader.h" /* gif_download_is_busy：表情下载期间禁用唤醒 */
 #include "ota_update.h"     /* ota_is_updating：OTA 升级期间禁用唤醒/按键 */
+#include "game_mode.h"      /* 长按 BOOT 切换游戏模式 */
+#include "launcher.h"       /* 开机菜单期间屏蔽 BOOT 唤醒/切换 */
+#include "intercom.h"       /* 对讲界面期间屏蔽 BOOT 唤醒/切换 */
+#include "keys.h"           /* 游戏模式下向 Lua 投递 BOOT 事件 */
+#include "eeui_port.h"      /* 未接来电弹窗期间屏蔽 BOOT 唤醒/切换 */
 #include "nvs_flash.h"      /* 唤醒灵敏度 NVS 持久化 */
 #include "esp_timer.h"      /* esp_timer_get_time：AFE 循环耗时段（诊断「算」） */
 #include "freertos/idf_additions.h"  /* xTaskCreatePinnedToCoreWithCaps */
 #include "freertos/semphr.h"
+#include "freertos/stream_buffer.h"  /* 对讲 PCM 输出环形缓冲 */
 #if defined(AUDIO_SCHEME_ES8311)
 #include "audio_codec/es8311.h"
 #endif
@@ -53,6 +59,13 @@ static bool s_wakeup_running = false;
 static TaskHandle_t s_wakeup_task_handle = NULL;
 static TaskHandle_t s_wakenet_task_handle = NULL;
 
+// 按钮唤醒任务栈：编译期静态预留（BSS，内部 RAM 天然连续）。
+// 开机 ~3 秒时内部堆剩余 11KB+ 但最大连续块已不足 4.3KB（音频/WS 初始化把
+// 大块切碎），动态创建 4KB 栈任务会失败（实测 memfix4：btn_wakeup 创建失败，
+// 按钮唤醒整体失效）。静态预留彻底绕开堆碎片；任务自删除后缓冲可复用。
+static StackType_t s_btn_task_stack[4096 / sizeof(StackType_t)];
+static StaticTask_t s_btn_task_tcb;
+
 // 事件组
 EventGroupHandle_t s_wakeup_event_group;
 
@@ -71,6 +84,20 @@ static model_iface_data_t *s_wakenet_data = NULL;   // WakeNet 实例（激活�
 static srmodel_list_t *s_models = NULL;
 static const char *s_model_name = NULL;             // 模型名（指向 s_models 内部）
 static volatile bool s_wakenet_paused = false;
+// 对讲模式：AFE 常开（AEC 后 PCM 交给对讲发送任务），期间跳过唤醒/打断判定
+static volatile bool s_intercom_active = false;
+// 对讲采集：开机早期一次性预留的静态环形缓冲（PSRAM 优先，失败转内部 RAM），
+// 永不释放、通话间复用。彻底避免运行期 xStreamBufferCreateWithCaps 拿不到连续块。
+// 单生产者（afe_task）/单消费者（intercom_mic_task），读写指针用无锁环形即可。
+static uint8_t *s_ic_ring = NULL;
+static size_t s_ic_ring_size = 0;      /* 2 的幂 */
+static volatile size_t s_ic_rd = 0;
+static volatile size_t s_ic_wr = 0;
+// 8KB 需要连续内存；通话时内部 RAM 被 AFE/音频任务占用后往往拿不到，
+// 优先放 PSRAM，失败再回退 2KB 内部缓冲（64ms @16kHz，仍可用）。
+// 另有开机预热（wakeup_intercom_prewarm）在堆最充裕时建好常驻。
+#define INTERCOM_STREAM_BYTES          (8 * 1024)
+#define INTERCOM_STREAM_FALLBACK_BYTES (2 * 1024)
 static volatile bool s_wakenet_reading = false;  // 标记是否正在读取 I2S
 static i2s_chan_handle_t s_wakenet_mic_handle = NULL;
 static i2s_chan_handle_t s_spk_tx_handle = NULL;  // ES8311 全双工方案的 TX 句柄
@@ -334,6 +361,11 @@ static int s_aec_lag_vote_ms = -1;       // 粗搜第一票的滞后（-1 = 还�
 static float s_aec_lag_vote_conf = 0.0f; // 第一票的置信（诊断用）
 static int s_aec_lag_vote_age = 0;       // 第一票之后过了几帧（凑够间隔才收第二票）
 static int s_aec_coarse_tick = 0;        // 粗搜帧计数（每 AEC_LAG_COARSE_EVERY 帧才真扫一次）
+// 【跨流种子复核】上一条流锁定的滞后只作为"候选"，新流先在 ±8ms 内精搜确认，
+// 不直接沿用。直接沿用的代价实测过：新流参考环/队列刚复位，旧抽头错位，残余
+// 100%~300%、参考打洞，AEC 彻底报废；而从零盲搜又常常两窗凑不齐（要喊很多遍）。
+static int s_aec_verify_ms = -1;
+#define AEC_LAG_VERIFY_RADIUS_MS 8
 static int s_aec_log_tick = 0;
 static int s_aec_search_log_tick = 0;     // 粗搜"没达门"诊断的限流计数
 static volatile int s_aec_ref_peak = 0;  // 本帧送给 AEC 的参考峰值
@@ -590,6 +622,36 @@ static void aec_lag_update(const int16_t *mic, int num)
     // 所以两次搜索之间窗内容始终是最新的。
     if (++s_aec_coarse_tick < AEC_LAG_COARSE_EVERY) return;
     s_aec_coarse_tick = 0;
+
+    // 【跨流种子复核】上一条流留下的滞后先在 ±8ms 内做一次精搜：
+    // 声学/队列延迟如果没变，第一窗就能以 >0.5 的置信确认，0.13 秒开闸；
+    // 置信不够说明延迟变了（或参考还没跟上），丢弃候选走完整粗搜，绝不带病沿用。
+    if (s_aec_verify_ms >= 0) {
+        // 参考历史要够覆盖"窗 + 候选滞后"才能算相关，否则必然算出一堆 0 置信
+        if (s_aec_emit < AEC_LAG_WIN_SAMPLES + s_aec_verify_ms * 16) return;
+        int lo = s_aec_verify_ms - AEC_LAG_VERIFY_RADIUS_MS;
+        int hi = s_aec_verify_ms + AEC_LAG_VERIFY_RADIUS_MS;
+        if (lo < AEC_LAG_MIN_MS) lo = AEC_LAG_MIN_MS;
+        if (hi > AEC_LAG_MAX_EXT_MS) hi = AEC_LAG_MAX_EXT_MS;
+        float vc = 0.0f;
+        int vlag = aec_lag_search(lo, hi, 1, win_e, &vc);
+        if (vlag >= 0 && vc >= AEC_LAG_CONF_MIN) {
+            s_aec_lag_ms = vlag;
+            s_aec_lag_conf = vc;
+            s_aec_lag_valid = true;
+            s_aec_lag_coarse = false;
+            s_aec_lag_vote_ms = -1;
+            aec_tap_moved("跨流复核");
+            ESP_LOGI(TAG, "回声延迟沿用确认: %dms (置信=%.2f 削顶=%d 队列=%dms)",
+                     vlag, vc, clip, (s_aec_ref_w - s_aec_emit) / 16);
+            s_aec_verify_ms = -1;
+            return;
+        }
+        ESP_LOGW(TAG, "沿用滞后 %dms 复核不足(置信=%.2f)，改走完整粗搜",
+                 s_aec_verify_ms, vc);
+        s_aec_verify_ms = -1;
+    }
+
     float conf = 0.0f;
     int lag = aec_lag_coarse(win_e, &conf);
     if (lag < 0 || conf < AEC_LAG_CONF_MIN) {
@@ -600,7 +662,11 @@ static void aec_lag_update(const int16_t *mic, int num)
                      lag, conf, (s_aec_emit - s_aec_stream_emit0) / 16,
                      (s_aec_ref_w - s_aec_emit) / 16, peak, clip);
         }
-        return;   // 测不准就保持"未对齐"（参考置零）
+        // 【失败也计票龄】第二票的"间隔"按搜索次数算，不按成功次数算：
+        // 中间夹一两次低置信窗不应把第一票无限期冻住（实测好人声/停顿交替时
+        // 两票永远凑不齐，一段流 18 秒都没锁上）。
+        if (s_aec_lag_vote_ms >= 0) s_aec_lag_vote_age++;
+        return;
     }
 
     // 粗搜锁定前必须两窗独立复核：单个 128ms 窗的相关峰仍可能落到错误峰上，
@@ -693,11 +759,14 @@ static void aec_ref_reset(void)
     s_aec_stream_emit0 = 0;   // 账本重置 = 参考的同一条基线从这里重新算
     s_aec_tx_live = false;
     s_aec_tx_epoch = audio_spk_tx_epoch();
-    s_aec_lag_coarse = !s_aec_lag_valid;   // 已有可用滞后就沿用，只有真凭据才重扫
+    // 参考环已清空，旧滞后不能直接生效：只作为候选，交给 ±8ms 复核决定
+    s_aec_verify_ms = s_aec_lag_valid ? s_aec_lag_ms : -1;
+    s_aec_lag_valid = false;
+    s_aec_lag_coarse = true;
     s_aec_lag_vote_ms = -1;                // 新一次粗搜从空票箱起
     s_aec_recal_used = 0;                  // 发散重新标定的额度也重新计
-    if (!s_aec_lag_coarse) {
-        ESP_LOGI(TAG, "沿用上一轮回声滞后 %dms（本轮不重扫）", s_aec_lag_ms);
+    if (s_aec_verify_ms >= 0) {
+        ESP_LOGI(TAG, "参考环重置，滞后 %dms 转为候选（待复核）", s_aec_verify_ms);
     }
     s_aec_coarse_tick = 0;
     s_aec_win_fill = 0;
@@ -864,6 +933,24 @@ static void wakeup_load_det_threshold(void);
 static void wakeup_load_barge_in_enabled(void);
 // ==================== 按钮唤醒任务（保留原有逻辑）====================
 
+/* 按键唤醒抑制窗口（毫秒时间戳）：退出对讲到功能菜单等场景下，
+   即使松手，也不能把这次按键升级成一次 AI 唤醒 */
+static int64_t s_btn_wakeup_suppress_until_ms = 0;
+
+/* 本次按下周期内 BOOT 是否曾被 UI 占用（菜单/设置/对讲/弹窗/OTA）。
+   UI 可能在按键仍按住时退出，因此不能只看"松手那一刻 UI 是否还在前台"——
+   按状态记录整个按下周期，松手时不升级为唤醒（不依赖固定延时）。 */
+static bool s_btn_cycle_ui_owned = false;
+
+void wakeup_suppress_button_wakeup(uint32_t ms)
+{
+    int64_t until = esp_timer_get_time() / 1000 + (int64_t)ms;
+    if (until > s_btn_wakeup_suppress_until_ms) {
+        s_btn_wakeup_suppress_until_ms = until;
+    }
+    ESP_LOGI(TAG, "按键唤醒抑制 %u ms", (unsigned)ms);
+}
+
 static void button_wakeup_task(void *arg)
 {
     ESP_LOGI(TAG, "按钮唤醒任务启动");
@@ -885,7 +972,24 @@ static void button_wakeup_task(void *arg)
     int s_press_count = 0;
     TickType_t s_first_press_tick = 0;
 
+    // 长按 BOOT 切换游戏模式（约 1.2 秒）；短按松手后才触发唤醒
+    const int64_t GAME_LONG_PRESS_US = 1200 * 1000;
+    int64_t press_start_us = 0;
+    bool long_handled = false;
+
     while (s_wakeup_running) {
+        // 功能菜单 / 设置页 / 对讲界面 / 未接来电弹窗 / OTA 弹窗与进度页期间：
+        // BOOT 交给对应界面处理。统一走 keys_boot_owned_by_ui()，并记录整个
+        // 按下周期（UI 可能在松手前退出，不能在松手时补一次唤醒）
+        if (keys_boot_owned_by_ui()) {
+            s_btn_cycle_ui_owned = true;
+            press_start_us = 0;
+            long_handled = false;
+            last_state = gpio_get_level(board_get_config()->wake_button_gpio);
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+
         int current_state = gpio_get_level(board_get_config()->wake_button_gpio);
 
         // 每100次循环打印一次状态（约1秒）
@@ -913,19 +1017,81 @@ static void button_wakeup_task(void *arg)
             }
         }
 
-        // 检测按钮按下（下降沿）
+        // 按键处理：按下记录时间；长按切换游戏模式；短按松手才触发唤醒
         if (current_state == 0 && last_state == 1) {
-            // OTA 升级期间禁用所有按键操作（唤醒/配网）：写 flash 时被按键打断
-            // 可能导致异常会话或干扰升级，升级完成后自动恢复
-            if (ota_is_updating()) {
-                // 等待按钮释放并消抖
-                vTaskDelay(pdMS_TO_TICKS(50));
-                while (gpio_get_level(board_get_config()->wake_button_gpio) == 0) {
-                    vTaskDelay(pdMS_TO_TICKS(10));
+            press_start_us = esp_timer_get_time();
+            long_handled = false;
+            s_btn_cycle_ui_owned = false;   /* 新的按下周期：UI 占用标记从头算 */
+        } else if (current_state == 0 && last_state == 0 && !long_handled) {
+            if (press_start_us != 0 && (esp_timer_get_time() - press_start_us) >= GAME_LONG_PRESS_US) {
+                long_handled = true;
+                if (ota_is_updating()) {
+                    ESP_LOGW(TAG, "OTA 升级中，忽略长按");
+                } else if (game_mode_active()) {
+                    if (keys_in_game()) {
+                        /* 游戏进行中：长按 BOOT 返回游戏菜单 */
+                        ESP_LOGI(TAG, "长按 BOOT：返回游戏菜单");
+                        keys_push_event('L');
+                    } else {
+                        /* 游戏菜单里：退回功能选择（主界面），不要直接跳 AI 聊天 */
+                        ESP_LOGW(TAG, "长按 BOOT：退出游戏模式，返回功能选择菜单");
+                        game_mode_exit();
+                        launcher_open_async();
+                    }
+                } else {
+                    ESP_LOGW(TAG, "长按 BOOT：打开功能选择菜单");
+                    launcher_open_async();
                 }
-                last_state = 1;
+            }
+        } else if (current_state == 1 && last_state == 0) {
+            // 松手：长按已处理（游戏模式切换）则不再触发唤醒
+            bool was_long = long_handled;
+            bool had_press_edge = (press_start_us != 0);
+            long_handled = false;
+            press_start_us = 0;
+
+            /* 这个按下周期里 BOOT 曾被菜单/设置/对讲/弹窗/OTA 占用：
+               无论 UI 是否已经退出，松手都不能升级成一次 AI 唤醒 */
+            if (s_btn_cycle_ui_owned) {
+                s_btn_cycle_ui_owned = false;
+                ESP_LOGI(TAG, "UI 占用期间按下的 BOOT，松手不触发唤醒");
+                last_state = current_state;
+                vTaskDelay(pdMS_TO_TICKS(10));
                 continue;
             }
+
+            if (was_long || ota_is_updating()) {
+                last_state = current_state;
+                vTaskDelay(pdMS_TO_TICKS(10));
+                continue;
+            }
+
+            /* 屏蔽期（功能菜单/对讲界面）内按下的键不会记录按下沿：
+               松手只是"退出界面"的尾随事件，不能当作一次独立短按唤醒，
+               否则退出对讲回到菜单会立刻被顶进 AI 对话 */
+            if (!had_press_edge) {
+                ESP_LOGI(TAG, "忽略无按下沿的松手（屏蔽期间按住的键）");
+                last_state = current_state;
+                vTaskDelay(pdMS_TO_TICKS(10));
+                continue;
+            }
+
+            /* 退出对讲等场景的显式抑制窗口 */
+            if (esp_timer_get_time() / 1000 < s_btn_wakeup_suppress_until_ms) {
+                ESP_LOGI(TAG, "按键唤醒抑制窗口内，忽略松手唤醒");
+                last_state = current_state;
+                vTaskDelay(pdMS_TO_TICKS(10));
+                continue;
+            }
+
+            if (game_mode_active()) {
+                /* 游戏中短按 BOOT = 返回游戏菜单；菜单里短按 = 开始选中的游戏 */
+                keys_push_event(keys_in_game() ? 'L' : 's');
+                last_state = current_state;
+                vTaskDelay(pdMS_TO_TICKS(10));
+                continue;
+            }
+
             // 更新按键计数（滑动窗口：同一 2s 窗口内计数）
             if (s_press_count == 0) {
                 s_first_press_tick = xTaskGetTickCount();
@@ -939,12 +1105,6 @@ static void button_wakeup_task(void *arg)
                 s_press_count = 0;
                 s_first_press_tick = 0;
 
-                // 等待按钮释放
-                vTaskDelay(pdMS_TO_TICKS(50));
-                while (gpio_get_level(board_get_config()->wake_button_gpio) == 0) {
-                    vTaskDelay(pdMS_TO_TICKS(10));
-                }
-
                 // 清除所有配置并重启
                 provisioning_clear_all();
                 vTaskDelete(NULL);  // 防御兜底：若 provisioning_clear_all 未重启，任务不能以 return 退出
@@ -957,11 +1117,8 @@ static void button_wakeup_task(void *arg)
                 if (elapsed_ms < WAKEUP_TRIGGER_COOLDOWN_MS) {
                     ESP_LOGW(TAG, "Wakeup ignored: trigger cooldown active (%d/%d ms)",
                              (int)elapsed_ms, WAKEUP_TRIGGER_COOLDOWN_MS);
-                    vTaskDelay(pdMS_TO_TICKS(50));
-                    while (gpio_get_level(board_get_config()->wake_button_gpio) == 0) {
-                        vTaskDelay(pdMS_TO_TICKS(10));
-                    }
-                    last_state = 1;
+                    last_state = current_state;
+                    vTaskDelay(pdMS_TO_TICKS(10));
                     continue;
                 }
             }
@@ -975,12 +1132,8 @@ static void button_wakeup_task(void *arg)
                     s_last_ignored_btn = now_t2;
                     ESP_LOGW(TAG, "表情下载中，忽略按钮唤醒（下载完成后自动恢复）");
                 }
-                // 等待按钮释放并消抖
-                vTaskDelay(pdMS_TO_TICKS(50));
-                while (gpio_get_level(board_get_config()->wake_button_gpio) == 0) {
-                    vTaskDelay(pdMS_TO_TICKS(10));
-                }
-                last_state = 1;
+                last_state = current_state;
+                vTaskDelay(pdMS_TO_TICKS(10));
                 continue;
             }
 
@@ -993,16 +1146,6 @@ static void button_wakeup_task(void *arg)
 
             // 设置唤醒事件
             xEventGroupSetBits(s_wakeup_event_group, WAKEUP_TRIGGERED_BIT);
-
-            // 等待按钮释放并消抖
-            vTaskDelay(pdMS_TO_TICKS(50));
-            while (gpio_get_level(board_get_config()->wake_button_gpio) == 0) {
-                vTaskDelay(pdMS_TO_TICKS(10));
-            }
-            ESP_LOGI(TAG, "按钮已释放");
-
-            // 释放后继续消抖
-            vTaskDelay(pdMS_TO_TICKS(100));
         }
 
         last_state = current_state;
@@ -1248,6 +1391,7 @@ static void wakenet_task(void *arg)
 // 中间没有任何延期 → 零延时死循环抽干 CPU0。
 static bool afe_window_open(void)
 {
+    if (s_intercom_active) return true;   // 对讲：AFE 必须常开（提供 AEC 后的上行 PCM）
     if (!s_wakenet_paused) return true;   // 空闲唤醒检测
     // 会话中：只要 ASR 没在采集，AFE 就该继续听。三个窗口共用这一条口径：
     //   1) TTS 播放中 —— VAD 打断 + 唤醒词打断
@@ -1285,7 +1429,7 @@ static int rx_drop_backlog(int chunk_samples)
     }
     // 【账本必须跟着跳】丢掉的是 dropped 个样本对应的时间，麦克风时间线整体前进了
     // dropped。账本不跳，之后每一帧的参考都会晚 dropped 个样本——抽头偏晚还落在
-    // 128ms 滤波器里能补，超过就整轮消不掉（小智只有正抽头，偏晚只是变差、偏早才发散）。
+    // 128ms 滤波器里能补，超过就整轮消不掉（滤波器只有正抽头，偏晚只是变差、偏早才发散）。
     if (dropped > 0) s_aec_emit += dropped;
     return dropped;
 }
@@ -1490,6 +1634,26 @@ static void afe_task(void *arg)
             continue;
         }
 
+        // ── 对讲：AEC 后的 PCM 直接交给发送任务，跳过唤醒/打断判定 ──
+        if (s_intercom_active) {
+            if (s_ic_ring && res->data != NULL) {
+                size_t bytes = (size_t)chunksize * sizeof(int16_t);
+                size_t used = s_ic_wr - s_ic_rd;
+                if (used + bytes > s_ic_ring_size) {
+                    /* 满：丢弃最旧，保证发送端拿到最新语音 */
+                    s_ic_rd = s_ic_wr + bytes - s_ic_ring_size;
+                }
+                const uint8_t *src = (const uint8_t *)res->data;
+                size_t pos = s_ic_wr & (s_ic_ring_size - 1);
+                size_t first = s_ic_ring_size - pos;
+                if (first > bytes) first = bytes;
+                memcpy(s_ic_ring + pos, src, first);
+                if (bytes > first) memcpy(s_ic_ring, src + first, bytes - first);
+                s_ic_wr += bytes;
+            }
+            continue;
+        }
+
         // ── 播放判定 + 逐帧峰值（对齐日志、残余统计、VAD 打断共用一次遍历）──
         bool playing = audio_spk_is_playing();
         // 交接窗读到预缓冲那么长就够了（再读只会覆盖更早的一段）；iat_start 迟迟
@@ -1539,10 +1703,16 @@ static void afe_task(void *arg)
             s_dt_ratio = 0.0f;
             s_dt_n = 0;
             s_dt_learned = false;
-            // 【每条播放流都重新标定滞后】发出账本 E 的起点跟着每条流的开始走。
-            // 起播相位已由 audio.c 灌满 DMA 队列固定（发出延迟=队列深度），锁出来的
-            // 应当只剩 codec+声学这个小常数；标定在有效参考出现之前完成（参考置零 =
-            // AEC 直通、闸门关闭），两窗投票一致才锁。
+            // 【每条播放流重新确认滞后，但用上一条流的结果做种子】
+            // 起播相位由 audio.c 灌满 DMA 固定（发出延迟≈队列深度），正常情况下
+            // 抽头不变；旧实现两条路都不行：
+            //   - 从零盲搜：两窗投票要求连续高置信，长句子里夹一段人声/停顿就凑不齐，
+            //     实测 9.6 秒的 TTS 到最后才锁上，期间 VAD 命中全被"回声未对齐"拦下；
+            //   - 直接沿用旧值：新流参考环/队列刚复位，旧抽头一旦错位就残余 100%+、
+            //     参考打洞，还会在起播 1 秒内自打断。
+            // 现在把旧值当候选，±8ms 精搜复核（见 aec_lag_update），确认才用。
+            // 已锁定的滞后转候选；若刚才 aec_ref_reset 已写入候选，保留它（不要覆盖成 -1）
+            if (s_aec_lag_valid) s_aec_verify_ms = s_aec_lag_ms;
             s_aec_lag_valid = false;
             s_aec_lag_coarse = true;
             s_aec_coarse_tick = 0;
@@ -1729,9 +1899,18 @@ static void afe_task(void *arg)
             // 想要更灵敏必须先把 AEC 锁上（粗搜失败的那条流），别在这里开口子。
             bool echo_ok = s_aec_lag_valid && !s_aec_diverged && over_floor && win_fresh;
             // 【双讲门】麦克风能量必须明显超过"纯回声应有的水平"（2 倍 = +3dB）。
-            // 基线还没学到（本流刚起播）时先放行，由上面三条判据兜底。
-            bool dt_ok = (!s_dt_learned) || (s_dt_ratio > s_dt_gain * 2.0f);
+            // 基线必须先学到：旧实现"没学到就放行"正是起播 1 秒内自打断的来源
+            // （触发日志里全是 双讲比=x/基线0.00）。
+            bool dt_ok = s_dt_learned && (s_dt_ratio > s_dt_gain * 2.0f);
+            bool ref_live = s_aec_ref_e > 1.0e7f;   // 本帧参考确实在出声
+            bool dt_strong = s_dt_learned && ref_live && (s_dt_ratio > s_dt_gain * 4.0f);
             if (!dt_ok) echo_ok = false;
+            // 【参考打洞时的后备判据】本 AEC 窗经常凑不满 8 帧有效参考（参考环打洞/
+            // 句间停顿），窗口读数长期无效，只靠上面那条会让用户喊破嗓子也打不断。
+            // 双讲比（麦克风/参考，= 回声通路增益）不依赖 AEC 残余，且本帧参考确实在
+            // 出声时才成立：人声会让它比纯回声基线高出数倍。要求 4 倍 + 连续 5 帧 VAD
+            // + 能量门，足以和回声漏出区分。
+            if (dt_strong) echo_ok = true;
 
             // 【实时打断开关关闭 = 旧行为】VAD 打断整链跳过（只保持计数复位），
             // 唤醒词打断（下方 WakeNet 对 AEC 输出检测）与按键打断不受影响。
@@ -1780,7 +1959,7 @@ static void afe_task(void *arg)
             } else if (!echo_ok) {
                 vad_consec = 0;
                 if (speech && (++vad_protect_hits % 16 == 0)) {
-                    ESP_LOGI(TAG, "VAD 命中被拦截(%s: 输出/参考=%.1f%% 本底=%.1f%% 超本底=%.1f倍 有效%d帧 残余=%d%% 滞后=%dms 置信=%.2f)",
+                    ESP_LOGI(TAG, "VAD 命中被拦截(%s: 输出/参考=%.1f%% 本底=%.1f%% 超本底=%.1f倍 有效%d帧 残余=%d%% 滞后=%dms 置信=%.2f 窗龄=%dms 双讲比=%.2f/基线%.2f 参考能=%.1f)",
                              !s_aec_lag_valid ? "回声未对齐"
                                  : (s_aec_diverged ? "滤波发散"
                                      : (s_aec_win_ratio <= 0.0f ? "本窗无有效参考"
@@ -1788,7 +1967,9 @@ static void afe_task(void *arg)
                                                                       : "语音未超回声本底"))),
                              s_aec_win_ratio * 100.0f, s_aec_floor_ratio * 100.0f,
                              aec_margin, s_aec_resid_frames,
-                             s_aec_resid_pct, s_aec_lag_ms, s_aec_lag_conf);
+                             s_aec_resid_pct, s_aec_lag_ms, s_aec_lag_conf,
+                             (int)((now - s_aec_win_ratio_tick) * portTICK_PERIOD_MS),
+                             s_dt_ratio, s_dt_gain, s_aec_ref_e);
                 }
             } else if (speech && res->data_volume > VAD_BARGE_IN_MIN_DBFS) {
                 // 【能量够了还不够，得先回答"这是谁的声音"】输出/参考超本底只说明
@@ -2307,25 +2488,26 @@ esp_err_t wakeup_start(void)
     ESP_LOGI(TAG, "启动唤醒检测...");
     s_wakeup_running = true;
 
-    // 启动按钮唤醒任务
-    BaseType_t task_ret = xTaskCreatePinnedToCore(
+    // 启动按钮唤醒任务（静态栈，见 s_btn_task_stack 注释）
+    s_wakeup_task_handle = xTaskCreateStaticPinnedToCore(
         button_wakeup_task,
         "btn_wakeup",
-        4096,
+        sizeof(s_btn_task_stack),
         NULL,
         TASK_PRIO_WAKEUP,
-        &s_wakeup_task_handle,
+        s_btn_task_stack,
+        &s_btn_task_tcb,
         BOARD_TASK_CORE_1  // 双核：核心1；单核：核心0
     );
 
-    if (task_ret != pdPASS) {
+    if (s_wakeup_task_handle == NULL) {
         ESP_LOGE(TAG, "创建按钮唤醒任务失败");
         s_wakeup_running = false;
         return ESP_FAIL;
     }
 
     // 启动语音唤醒任务（有 PSRAM 时栈放 PSRAM，无 PSRAM 回退内部 RAM）
-    task_ret = xTaskCreatePinnedToCoreWithCaps(
+    BaseType_t task_ret = xTaskCreatePinnedToCoreWithCaps(
 #if defined(WAKEUP_USE_AFE)
         afe_task,
 #else
@@ -2732,6 +2914,106 @@ bool wakeup_is_paused(void)
 #else
     return s_wakenet_paused && !s_wakenet_reading;
 #endif
+}
+
+// ==================== 对讲：AFE AEC 后 PCM 常开采集 ====================
+// 对讲需要同时"放对方声音"和"收自己说话"，扬声器回声必须由 AEC 压掉。
+// 现有 AFE 只在待机/打断窗口运行，ASR 期间由 mic_task 直接读原始 I2S（无 AEC）；
+// 对讲改走 AFE 输出：afe_task 每帧把 res->data（AEC/NS 后）推进 s_intercom_stream,
+// audio.c 的对讲发送任务再取走发往服务端。
+void wakeup_intercom_set_active(bool active)
+{
+    if (active) {
+        if (s_ic_ring == NULL) {
+            // 理论上预热已建好；这里兜底再建一次（PSRAM → 内部 RAM）
+            s_ic_ring = heap_caps_malloc(INTERCOM_STREAM_BYTES,
+                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            s_ic_ring_size = INTERCOM_STREAM_BYTES;
+            if (s_ic_ring == NULL) {
+                s_ic_ring = heap_caps_malloc(INTERCOM_STREAM_FALLBACK_BYTES,
+                                             MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+                s_ic_ring_size = INTERCOM_STREAM_FALLBACK_BYTES;
+            }
+            if (s_ic_ring == NULL) {
+                ESP_LOGE(TAG, "对讲采集环形缓冲不可用（未预热且分配失败）");
+                return;
+            }
+        }
+        s_ic_rd = 0;
+        s_ic_wr = 0;
+        s_intercom_active = true;
+        ESP_LOGI(TAG, "对讲采集已开启（AFE AEC → 静态环形缓冲 %u 字节）",
+                 (unsigned)s_ic_ring_size);
+    } else {
+        s_intercom_active = false;
+        // 环形缓冲常驻复用，永不释放
+        ESP_LOGI(TAG, "对讲采集已关闭");
+    }
+}
+
+bool wakeup_intercom_is_active(void)
+{
+    return s_intercom_active;
+}
+
+// 开机预热：在其它模块初始化之前一次性预留对讲采集环形缓冲（PSRAM 优先，
+// 失败转内部 RAM），永不释放。调用方须在 audio_init / SD / WebSocket 之前调用，
+// 此时 PSRAM 与内部 RAM 都最充裕（实测两板内部剩余约 41KB、PSRAM 7.8MB）。
+void wakeup_intercom_prewarm(void)
+{
+    if (s_ic_ring != NULL) return;
+
+    s_ic_ring = heap_caps_malloc(INTERCOM_STREAM_BYTES,
+                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_ic_ring_size = INTERCOM_STREAM_BYTES;
+    const char *where = "PSRAM";
+    if (s_ic_ring == NULL) {
+        s_ic_ring = heap_caps_malloc(INTERCOM_STREAM_FALLBACK_BYTES,
+                                     MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        s_ic_ring_size = INTERCOM_STREAM_FALLBACK_BYTES;
+        where = "内部RAM";
+    }
+    if (s_ic_ring == NULL) {
+        ESP_LOGE(TAG,
+                 "对讲采集环形缓冲预分配失败（内部剩余=%d, 最大块=%d, PSRAM=%d, PSRAM最大块=%d）",
+                 (int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (int)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (int)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                 (int)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+        return;
+    }
+    s_ic_rd = 0;
+    s_ic_wr = 0;
+    ESP_LOGI(TAG,
+             "对讲采集环形缓冲预分配成功：%u 字节 @%s（内部剩余=%d, 最大块=%d, PSRAM=%d, PSRAM最大块=%d）",
+             (unsigned)s_ic_ring_size, where,
+             (int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (int)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (int)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             (int)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+}
+
+int wakeup_intercom_take(int16_t *dst, int max_samples)
+{
+    if (dst == NULL || max_samples <= 0 || s_ic_ring == NULL || !s_intercom_active) {
+        return 0;
+    }
+    size_t avail = s_ic_wr - s_ic_rd;
+    size_t bytes = (size_t)max_samples * sizeof(int16_t);
+    if (avail == 0) {
+        vTaskDelay(pdMS_TO_TICKS(10));   /* 无数据时让出 CPU，替代原阻塞接收 */
+        avail = s_ic_wr - s_ic_rd;
+        if (avail == 0) return 0;
+    }
+    if (bytes > avail) bytes = avail;
+    size_t pos = s_ic_rd & (s_ic_ring_size - 1);
+    size_t first = s_ic_ring_size - pos;
+    if (first > bytes) first = bytes;
+    uint8_t *out = (uint8_t *)dst;
+    memcpy(out, s_ic_ring + pos, first);
+    if (bytes > first) memcpy(out + first, s_ic_ring, bytes - first);
+    s_ic_rd += bytes;
+    return (int)(bytes / sizeof(int16_t));
 }
 
 // ==================== 打断预缓冲（barge-in preroll）====================

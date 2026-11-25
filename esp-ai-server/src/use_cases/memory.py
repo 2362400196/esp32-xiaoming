@@ -227,6 +227,16 @@ class LongTermMemoryServiceImpl:
     RECALL_DEFAULT_LIMIT = 8
     MAX_AUTO_EXTRACT_ITEMS = 3
 
+    # ── 跨设备同音去重（防串音）───────────────────────────
+    # 场景：两台设备同处一室且都在线时，同一句唤醒词会把两台设备同时唤醒，
+    # 两台设备的麦克风听到同一段对话、各自转写并各自提取长期记忆——
+    # 用户视角即"告诉 A 的内容 B 也记得"（记忆串了）。
+    # 存储/检索本身按 device_id 隔离（数据库按 bound_xxx 分行），问题出在拾音。
+    # 这里记录最近窗口内各设备提交的原文：同一文本在窗口内已被"其它设备"
+    # 提取过时，后到的设备跳过自动提取，不再把听来的内容写进自己的记忆。
+    AUTO_DEDUP_WINDOW_SEC = 30.0
+    _recent_extract_texts: dict[str, tuple[str, float]] = {}  # norm_text -> (device_id, ts)
+
     def __init__(self, repository: LongTermMemoryRepository):
         self._repo = repository
 
@@ -350,6 +360,24 @@ class LongTermMemoryServiceImpl:
         """
         if not user_message or not user_message.strip():
             return []
+
+        # 防串音守卫：同一段语音在窗口内已由其它设备提取过时跳过（见类注释）
+        now = time.time()
+        norm_text = _normalize_memory_key(user_message)[:40]
+        expired = [
+            k for k, (_, t) in self._recent_extract_texts.items()
+            if now - t > self.AUTO_DEDUP_WINDOW_SEC * 2
+        ]
+        for k in expired:
+            self._recent_extract_texts.pop(k, None)
+        prev = self._recent_extract_texts.get(norm_text)
+        if prev and prev[0] != device_id and (now - prev[1]) <= self.AUTO_DEDUP_WINDOW_SEC:
+            logger.info(
+                f"[LTM] 防串音：该语音 {now - prev[1]:.1f}s 前已由其它设备 "
+                f"{prev[0][:16]} 提取，跳过本设备自动提取"
+            )
+            return []
+        self._recent_extract_texts[norm_text] = (device_id, now)
 
         # 注入现有标签目录，帮助 LLM 做去重判断
         catalog = await self.get_summary_catalog(device_id)

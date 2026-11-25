@@ -1392,6 +1392,7 @@ esp_err_t display_hal_draw_pixel(int x, int y, display_color_t color)
 
 esp_err_t display_hal_set_backlight(bool on)
 {
+    ESP_LOGW("display_hal", "[PANEL] disp_on_off(%d)", (int)on);
     esp_err_t ret = display_hal_lock();
 
     if (ret != ESP_OK) {

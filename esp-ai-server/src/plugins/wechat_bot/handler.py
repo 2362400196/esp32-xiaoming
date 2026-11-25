@@ -181,10 +181,12 @@ async def on_wechat_message(bot, chat_id, sender_id, message_id, text, context_t
             if _tm is not None and hasattr(_tm, '_enabled_plugins'):
                 _installed = _tm._enabled_plugins
                 if _installed is not None and len(_installed) > 0:
-                    _cap_note = (f"\n\n【设备能力边界】本设备仅启用插件: {'、'.join(sorted(_installed))}。"
-                                 "用户询问的功能如果不在上述插件能力或系统自带能力范围内，"
-                                 "直接回答\"该功能未安装/设备暂不支持\"，"
-                                 "绝不可以用猜测、编造或历史经验回答，也不要假装执行了操作。")
+                    _cap_note = (f"\n\n【设备能力边界】本设备的系统基础功能（音量、亮度、电量、IP、屏幕、"
+                                 f"状态灯、SD 卡等）始终可用，不受插件白名单限制；额外启用的插件: "
+                                 f"{'、'.join(sorted(_installed))}。"
+                                 "需要设备数据时必须调用对应工具获取，只有工具明确返回不支持/失败时，"
+                                 "才回答\"该功能未安装/设备暂不支持\"；绝不可以用猜测、编造或历史经验代替工具结果，"
+                                 "也不要假装执行了操作。")
                     wechat_prompt = (wechat_prompt + _cap_note) if wechat_prompt else _cap_note
 
             # Skill 目录（按消息内容动态检索）

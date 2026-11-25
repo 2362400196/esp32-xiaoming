@@ -1,0 +1,8 @@
+key,type,encoding,value
+esp-ai-kv,namespace,,
+wifi_name,data,string,xiaomi_FANFAN
+wifi_pwd,data,string,yangfan0522
+ext4,data,string,http
+ext5,data,string,192.168.31.176
+ext6,data,string,8088
+_keys_list_,data,string,"wifi_name,wifi_pwd,ext4,ext5,ext6"

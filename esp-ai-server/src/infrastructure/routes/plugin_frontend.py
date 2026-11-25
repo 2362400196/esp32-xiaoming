@@ -18,7 +18,7 @@
 import re
 
 from fastapi import APIRouter, HTTPException, Depends
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pathlib import Path
 from pydantic import BaseModel
 
@@ -72,7 +72,6 @@ PRESET_ICONS = {
     "chart": "skills",
     "settings": "control",
     "cloud": "remote_config",
-    "bell": "proactive_brain",
     "star": "growth",
     "grid": "store",
     "tool": "tool",
@@ -232,6 +231,36 @@ class ExecRequest(BaseModel):
     args: dict = {}
 
 
+@router.get("/api/v1/plugins/{name}/content/{path:path}", tags=["plugin-frontend"])
+async def serve_plugin_content(name: str, path: str):
+    """提供插件目录内大文件（设备 HTTP 直下，无需登录）。
+
+    - ebook 插件：/ebook 下的书籍与阅读器脚本
+    - games 插件：/lua 下的游戏脚本；path=index.json 时动态返回
+      {"files":[{"name","size"}...]} 清单，设备无 SD 卡时按清单把游戏
+      同步到内置 SPIFFS 存储
+    """
+    frontend_dir = _resolve_frontend_dir(name)
+    if frontend_dir is None:
+        raise HTTPException(404, f"插件「{name}」没有前端页面")
+    if name == "games":
+        base = (frontend_dir.parent / "lua").resolve()
+        if path.startswith("lua/"):
+            path = path[len("lua/"):]
+        if path.endswith("index.json"):
+            files = [
+                {"name": p.name, "size": p.stat().st_size}
+                for p in sorted(base.glob("*.lua"))
+            ]
+            return JSONResponse({"files": files})
+    else:
+        base = (frontend_dir.parent / "ebook").resolve()
+    requested = (base / path).resolve()
+    if not str(requested).startswith(str(base)) or not requested.is_file():
+        raise HTTPException(404, f"文件不存在: {path}")
+    return FileResponse(str(requested), media_type="text/plain; charset=utf-8")
+
+
 @router.post("/api/v1/plugins/{name}/exec", tags=["plugin-frontend"])
 async def plugin_exec(
     name: str,
@@ -262,6 +291,22 @@ async def plugin_exec(
 
     fn = frontend_api[body.method]
 
+    # 参数注入：插件方法可声明 user 参数来获取当前登录用户（如记录作者、鉴权）。
+    # 前端传入的同名参数一律丢弃，防止伪造身份。
+    import inspect
+    call_args = dict(body.args or {})
+    call_args.pop("user", None)
+    try:
+        params = inspect.signature(fn).parameters
+        accepts_user = (
+            "user" in params
+            and params["user"].kind not in (inspect.Parameter.VAR_KEYWORD, inspect.Parameter.VAR_POSITIONAL)
+        )
+    except (TypeError, ValueError):
+        accepts_user = False
+    if accepts_user:
+        call_args["user"] = user
+
     # 设置插件权限上下文：exec 桥等同插件后端调用，
     # SDK 能力入口（require_permission）据此校验 manifest 声明的权限，
     # 防止前端 exec 绕过权限检查（无上下文时静默放行）。
@@ -273,7 +318,9 @@ async def plugin_exec(
         perms = []
     perm_token = set_plugin_context(name, perms)
     try:
-        result = await fn(**body.args)
+        result = fn(**call_args)
+        if inspect.isawaitable(result):
+            result = await result
     finally:
         reset_plugin_context(perm_token)
     return {"code": 0, "message": "ok", "data": result}

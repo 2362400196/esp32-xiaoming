@@ -179,15 +179,6 @@ class RateLimitConfig(BaseModel):
     max_rpm: int = Field(default=0)
 
 
-class RemoteConfigSettings(BaseModel):
-    enabled: bool = Field(default=False)
-    url: str = Field(default="")
-    api_key: str = Field(default="")
-    cache_ttl: int = Field(default=300)
-    refresh_interval: int = Field(default=60)
-    timeout: float = Field(default=10.0)
-
-
 class ShutdownConfig(BaseModel):
     grace_period: int = Field(default=10)
 
@@ -291,7 +282,6 @@ class Settings(BaseSettings):
     mcp: MCPConfig = Field(default_factory=MCPConfig)
     music: MusicConfig = Field(default_factory=MusicConfig)
     rate_limit: RateLimitConfig = Field(default_factory=RateLimitConfig)
-    remote_config: RemoteConfigSettings = Field(default_factory=RemoteConfigSettings)
     shutdown: ShutdownConfig = Field(default_factory=ShutdownConfig)
     session: SessionConfig = Field(default_factory=SessionConfig)
     performance: PerformanceConfig = Field(default_factory=PerformanceConfig)
@@ -416,12 +406,6 @@ class Settings(BaseSettings):
     port: int = Field(default=0)
     deploy_mode: str = Field(default="single")
     cors_origins: str = Field(default="", description="CORS 来源（逗号分隔），例如 https://a.com,https://b.com")
-
-    remote_config_enabled: bool = Field(default=False)
-    remote_config_url: str = Field(default="")
-    remote_config_api_key: str = Field(default="")
-    remote_config_cache_ttl: int = Field(default=300)
-    remote_config_refresh_interval: int = Field(default=60)
 
     ota_enabled: bool = Field(default=True)
     ota_version: str = Field(default="")

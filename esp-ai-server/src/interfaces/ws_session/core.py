@@ -142,6 +142,14 @@ class WebSocketSessionHandler(
         # 设备离线 → 推送 Web 前端
         self._broadcast_device_state(False, "idle")
 
+        # 对讲：设备断线时结束其通话并通知对端
+        try:
+            from src.use_cases.intercom import get_intercom_manager
+
+            await get_intercom_manager().on_disconnect(self.device_mac or self.device_key)
+        except Exception as e:
+            logger.warning(f"[WS] 对讲断线清理失败: {e}")
+
         # 设备会话结束（连接清理）→ 发布事件（publish 内部容错）
         publish(EVENT_SESSION_END, device_key=self.device_key)
 

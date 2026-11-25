@@ -6,8 +6,19 @@
  *
  * 移植自 Arduino 版本的 command_handler.cpp
  */
+#include "sdkconfig.h"
+
+#if !defined(CONFIG_ENABLE_LUA) || !CONFIG_ENABLE_LUA
+/* 功能裁剪：Lua 引擎未编译时提供空实现，避免 main.c 调用点报链接错误 */
+void register_lua_commands(void) {}
+void lua_commands_start_file(const char *path, bool game) { (void)path; (void)game; }
+void lua_commands_stop(void) {}
+#else
+
 #include "command_registry.h"
 #include "config.h"
+#include "board_compat.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "cJSON.h"
 #include <string.h>
@@ -15,6 +26,7 @@
 #include <stdlib.h>
 
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"  /* xTaskCreatePinnedToCoreWithCaps */
 #include "freertos/task.h"
 #include "freertos/queue.h"
 
@@ -30,6 +42,9 @@
 #include "lua_module_storage.h"
 #include "lua_driver_i2c.h"
 #include "lua_module_button.h"
+#include "lua_module_keys.h"
+#include "lua_module_sound.h"
+#include "game_mode.h"
 #include "lua_driver_uart.h"
 #include "lua_driver_pcnt.h"
 #include "lua_driver_touch.h"
@@ -56,7 +71,43 @@ typedef struct {
     char code[4096];
     bool is_stop;  // true = 仅重置 LVGL，false = 执行 Lua 代码
     bool is_file;  // true = code 字段为文件路径，执行文件而非代码字符串
+    bool game;     // true = 游戏脚本：不限时长，可被 stop 中断
 } lua_exec_req_t;
+
+static QueueHandle_t s_lua_queue;
+static volatile bool s_lua_running;
+
+/** 入队一个 Lua 文件执行请求（游戏模式由 game_mode.c 调用）
+ *  注意：lua_exec_req_t 含 4KB 路径缓冲，必须堆分配——
+ *  调用方可能是 btn_wakeup 任务（栈仅 4KB），栈上分配会直接溢出重启。 */
+void lua_commands_start_file(const char *path, bool game)
+{
+    if (!path || !s_lua_queue) {
+        return;
+    }
+    lua_exec_req_t *req = (lua_exec_req_t *)calloc(1, sizeof(lua_exec_req_t));
+    if (!req) {
+        ESP_LOGW(TAG, "内存不足，无法启动 Lua 文件: %s", path);
+        return;
+    }
+    strncpy(req->code, path, sizeof(req->code) - 1);
+    req->is_file = true;
+    req->game = game;
+    if (xQueueSend(s_lua_queue, req, pdMS_TO_TICKS(100)) != pdTRUE) {
+        ESP_LOGW(TAG, "Lua 队列已满，丢弃文件执行请求: %s", path);
+    }
+    free(req);
+}
+
+/** 中断当前 Lua 脚本（游戏模式退出时调用） */
+void lua_commands_stop(void)
+{
+    /* 只置停止标志，由 Lua 任务在脚本退出后自行清理 LVGL 对象。
+     * 不能在这里直接调用 lua_lvgl_reset()：
+     *  - 长按 BOOT 的调用方（btn_wakeup）栈只有 4KB，批量删对象容易卡住/溢出
+     *  - 删对象会触发整屏重绘，按键任务会被阻塞数秒（表现为"退不出去"） */
+    lua_runtime_request_stop();
+}
 
 // Lua 执行 task
 static void lua_exec_task(void *arg)
@@ -72,17 +123,28 @@ static void lua_exec_task(void *arg)
                 continue;
             }
             esp_err_t err;
+            // 游戏请求可能在执行前就已被退出（例如刚进入就长按退出），直接跳过
+            if (req.game && !game_mode_active()) {
+                continue;
+            }
             // 置执行标志：脚本执行中禁止 lua_lvgl_reset 清理对象
             // （表情渲染等可能并发触发 reset，删除执行中的对象会导致崩溃）
+            s_lua_running = true;
             lua_lvgl_set_executing(true);
+            uint32_t timeout_ms = req.game ? 0 : 5000;  // 0 = 游戏脚本不限时长
             if (req.is_file) {
                 ESP_LOGI(TAG, "执行 Lua 文件 (异步): %s", req.code);
-                err = lua_runtime_run_file(req.code, NULL, 5000, output, sizeof(output));
+                err = lua_runtime_run_file(req.code, NULL, timeout_ms, output, sizeof(output));
             } else {
                 ESP_LOGI(TAG, "执行 Lua (异步): %s", req.code);
-                err = lua_runtime_run_string(req.code, "execute_lua", 5000, output, sizeof(output));
+                err = lua_runtime_run_string(req.code, "execute_lua", timeout_ms, output, sizeof(output));
             }
             lua_lvgl_set_executing(false);
+            s_lua_running = false;
+            if (req.game) {
+                // 游戏结束/退出后清掉游戏画面，恢复正常界面
+                lua_lvgl_reset();
+            }
             if (err != ESP_OK) {
                 ESP_LOGE(TAG, "Lua 执行失败: %s", output);
                 // 上报错误到服务器（堆分配，避免栈溢出）
@@ -149,6 +211,8 @@ static void register_lua_modules(void)
     lua_runtime_register_module("storage", luaopen_storage);
     lua_runtime_register_module("i2c",    luaopen_i2c);
     lua_runtime_register_module("button", luaopen_button);
+    lua_runtime_register_module("keys",   luaopen_keys);
+    lua_runtime_register_module("sound",  luaopen_sound);
     lua_runtime_register_module("uart",   luaopen_uart);
     lua_runtime_register_module("pcnt",   luaopen_pcnt);
     lua_runtime_register_module("rmt",    luaopen_rmt);
@@ -231,12 +295,31 @@ static esp_err_t cmd_execute_lua_file(cJSON *json)
     return ESP_OK;
 }
 
-// stop_lua: 停止 Lua 执行，直接清除屏幕上 Lua 绘制的内容
-// 不通过队列发送（避免被正在执行的 Lua 脚本阻塞），直接调用 lua_lvgl_reset
+// stop_lua: 停止 Lua 执行
+// 先请求中断（游戏脚本可能正在长循环），没有脚本运行时直接清屏
 static esp_err_t cmd_stop_lua(cJSON *json)
 {
-    ESP_LOGI(TAG, "直接清除 Lua LVGL 对象");
-    lua_lvgl_reset();
+    ESP_LOGI(TAG, "收到停止 Lua 请求");
+    lua_commands_stop();
+    return ESP_OK;
+}
+
+// game_mode: 服务端切换游戏模式，data = "on" / "off" / "toggle"
+static esp_err_t cmd_game_mode(cJSON *json)
+{
+    cJSON *data = cJSON_GetObjectItem(json, "data");
+    const char *mode = (data && cJSON_IsString(data)) ? data->valuestring : "toggle";
+
+    if (strcmp(mode, "on") == 0) {
+        game_mode_enter();
+    } else if (strcmp(mode, "off") == 0) {
+        game_mode_exit();
+    } else if (strncmp(mode, "play:", 5) == 0) {
+        game_mode_enter_file(mode + 5);
+    } else {
+        game_mode_toggle();
+    }
+    ESP_LOGI(TAG, "game_mode: %s -> %s", mode, game_mode_active() ? "on" : "off");
     return ESP_OK;
 }
 
@@ -248,7 +331,22 @@ void register_lua_commands(void)
     // 创建 Lua 执行队列和 task，避免阻塞 WebSocket 事件回调
     s_lua_queue = xQueueCreate(4, sizeof(lua_exec_req_t));
     if (s_lua_queue) {
-        xTaskCreatePinnedToCore(lua_exec_task, "lua_exec", LUA_TASK_STACK_SIZE, NULL, 3, &s_lua_task, 0);
+        /* 栈优先放内部 RAM：Lua 脚本可能调用 storage/system 写 SPIFFS/NVS，
+           关 cache 时任务栈必须在内部 RAM（PSRAM 栈会触发
+           esp_task_stack_is_sane_cache_disabled 断言重启）。
+           内部连续块不足时回退 PSRAM 栈，保证进游戏/电子书/画画仍可用。 */
+        BaseType_t ok = xTaskCreatePinnedToCore(lua_exec_task, "lua_exec",
+                                                LUA_TASK_STACK_SIZE, NULL, 3,
+                                                &s_lua_task, BOARD_TASK_CORE_0);
+        if (ok != pdPASS) {
+            ESP_LOGW(TAG, "内部栈不足，lua_exec 回退 PSRAM 栈（Lua 写 flash 有风险）");
+            xTaskCreatePinnedToCoreWithCaps(lua_exec_task, "lua_exec",
+                                            LUA_TASK_STACK_SIZE, NULL, 3,
+                                            &s_lua_task, BOARD_TASK_CORE_0,
+                                            BOARD_STACK_CAPS_AUDIO);
+        } else {
+            ESP_LOGI(TAG, "Lua 执行任务已创建（内部栈 %d 字节）", LUA_TASK_STACK_SIZE);
+        }
     }
 
     static command_entry_t cmds[] = {
@@ -264,9 +362,15 @@ void register_lua_commands(void)
             .type = "instruct", .command_id = "stop_lua",
             .handler = cmd_stop_lua, .description = "停止 Lua 执行"
         },
+        {
+            .type = "instruct", .command_id = "game_mode",
+            .handler = cmd_game_mode, .description = "进入/退出游戏模式"
+        },
     };
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         command_registry_add(&cmds[i]);
     }
-    ESP_LOGI(TAG, "Lua 指令注册完成: execute_lua, execute_lua_file, stop_lua");
+    ESP_LOGI(TAG, "Lua 指令注册完成: execute_lua, execute_lua_file, stop_lua, game_mode");
 }
+
+#endif /* CONFIG_ENABLE_LUA */

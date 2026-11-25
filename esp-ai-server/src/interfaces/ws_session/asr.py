@@ -62,6 +62,21 @@ class AsrMixin:
         logger.info(f"[VAD] ASR final text: {text}")
 
         await session.drain_asr()
+
+        # 好友文字消息口述模式：识别结果直接回设备确认，不走 LLM/TTS。
+        # 放在空文本检查之前：没听清（空结果）也要回执，设备才能结束"聆听中"。
+        # 注意用 `is True` 精确比较：测试里的 Mock runtime 会自动生成任意属性，
+        # getattr 默认值挡不住它的真值。
+        if getattr(session.runtime, "intercom_dictation", False) is True:
+            session.runtime.intercom_dictation = False
+            logger.info(f"[Dictation] 口述识别结果: {text[:60]}")
+            try:
+                await channel.send_json({"type": "instruct", "command_id": "intercom_iat_result", "data": text})
+            except Exception as e:
+                logger.warning(f"[Dictation] 发送识别结果失败: {e}")
+            await session.send_session_end()
+            return
+
         if not text.strip():
             await session.send_session_end()
             return

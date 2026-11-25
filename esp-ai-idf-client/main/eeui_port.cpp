@@ -1,12 +1,14 @@
-/**
+﻿/**
  * eeui_port.cpp - EEUI 表情显示（LVGL 9 直接驱动，完全对齐 LVGL 8 Lite 版本）
  */
 #include "eeui_port.h"
 #include "config.h"
+#include "battery.h"
 #include "board_compat.h"
 #include "gif_downloader.h"
 #include "boards/board_interface.h"
 #include "commands/command_registry.h"
+#include "power_manager.h"  /* 省电模式开启时由省电逻辑统一管理背光 */
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
@@ -35,8 +37,92 @@
 typedef struct { const char *id; const lv_image_dsc_t *img; } weather_icon_entry_t;
 extern "C" {
 extern const lv_font_t font_puhui_16_4;
+extern const lv_font_t font_puhui_22_4;
+// 菜单卡片图标（assets/*.c，56x56 RGB565A8，内容高度统一 38px）
+extern const lv_img_dsc_t launcher_ai_icon;
+extern const lv_img_dsc_t launcher_games_icon;
+extern const lv_img_dsc_t launcher_ebook_icon;
+extern const lv_img_dsc_t launcher_friend_icon;
+extern const lv_img_dsc_t launcher_settings_icon;
+
+// 暂停所有后台 UI 刷新（开机功能选择 / 游戏模式期间，防止后台任务盖住主界面）
+static bool s_ui_suspended = false;
+// 取锁失败时暂存的挂起/恢复意图：由 LVGL 任务在持锁状态下补执行。
+// 之前直接丢弃恢复请求，导致"背光正常但画面全空，只能重启"。
+static volatile int8_t s_pending_suspend = -1;  // -1 无, 0 恢复, 1 挂起
+static void ui_pending_poll_locked(void);  // 定义在文件末尾，LVGL 任务持锁调用
+// 弹窗取锁失败时置位，由 LVGL 任务持锁补删（标志先清，避免 BOOT 被永久占用）
+static volatile bool s_missed_hide_pending = false;
+static volatile bool s_msgpopup_hide_pending = false;
+// 暂停时隐藏的 AI 界面对象（恢复时重新显示）
+#define UI_HIDE_MAX 64
+static lv_obj_t *s_hidden_objs[UI_HIDE_MAX];
+static int s_hidden_cnt = 0;
+
+/* 调用方必须已持有 LVGL 锁 */
+static void apply_ui_suspended_locked(bool suspended)
+{
+    if (s_ui_suspended == suspended) return;
+    s_ui_suspended = suspended;
+
+    lv_obj_t *scr = lv_scr_act();
+    if (suspended) {
+        /* 把 AI 界面所有已有对象整体隐藏：游戏/菜单的 Lua 对象稍后创建，
+           这样无论 z-order 如何都不会透出主界面 */
+        s_hidden_cnt = 0;
+        uint32_t n = lv_obj_get_child_count(scr);
+        for (uint32_t i = 0; i < n && s_hidden_cnt < UI_HIDE_MAX; i++) {
+            lv_obj_t *c = lv_obj_get_child(scr, i);
+            if (!c || lv_obj_has_flag(c, LV_OBJ_FLAG_HIDDEN)) continue;
+            lv_obj_add_flag(c, LV_OBJ_FLAG_HIDDEN);
+            s_hidden_objs[s_hidden_cnt++] = c;
+        }
+        ESP_LOGI("eeui_port", "[UI-SUSPEND] 挂起完成：隐藏 %d 个界面对象（scr 子对象 %u 个）",
+                 s_hidden_cnt, (unsigned)n);
+    } else {
+        int restored = 0;
+        int stale = 0;
+        for (int i = 0; i < s_hidden_cnt; i++) {
+            if (s_hidden_objs[i] && lv_obj_is_valid(s_hidden_objs[i])) {
+                lv_obj_remove_flag(s_hidden_objs[i], LV_OBJ_FLAG_HIDDEN);
+                restored++;
+            } else {
+                stale++;
+            }
+        }
+        ESP_LOGI("eeui_port", "[UI-SUSPEND] 恢复完成：恢复 %d 个，失效 %d 个", restored, stale);
+        s_hidden_cnt = 0;
+    }
+}
+
+extern "C" void eeui_port_set_ui_suspended(bool suspended)
+{
+    if (s_ui_suspended == suspended) return;
+
+    /* 必须先取锁成功、再改标志：若先改标志后取锁失败，会残留
+       "标志已变、对象未动"的错位状态（表现为开机后首次进对讲白屏） */
+    bool locked = false;
+    for (int retry = 0; retry < 3; retry++) {
+        if (eeui_port_lvgl_lock(300)) { locked = true; break; }
+        ESP_LOGW("eeui_port", "set_ui_suspended(%d) LVGL 锁获取失败（第 %d 次）", (int)suspended, retry + 1);
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    if (!locked) {
+        /* 不再丢弃请求：记下意图，由 LVGL 任务下一次持锁时补执行 */
+        s_pending_suspend = suspended ? 1 : 0;
+        ESP_LOGW("eeui_port", "set_ui_suspended(%d) 连续 3 次取锁失败，已记录待补执行",
+                 (int)suspended);
+        return;
+    }
+    s_pending_suspend = -1;
+    apply_ui_suspended_locked(suspended);
+    eeui_port_lvgl_unlock();
+}
 /* lua_lvgl.c 是 C 文件，C++ 调用需 extern "C"（否则符号被 name-mangle 链接失败） */
+#include "sdkconfig.h"
+#if defined(CONFIG_ENABLE_LUA) && CONFIG_ENABLE_LUA
 void lua_lvgl_reset(void);
+#endif
 extern const weather_icon_entry_t weather_icon_table[];
 extern const int weather_icon_count;
 }
@@ -81,7 +167,14 @@ static lv_obj_t *s_tool_status_label = NULL;  // 工具状态标签（底部，�
 // OTA 进度条 UI（对齐 Arduino eeui.cpp render_ota_percent）
 static lv_obj_t *s_ota_arc = NULL;
 static lv_obj_t *s_ota_label = NULL;
+static lv_obj_t *s_ota_info_label = NULL;   // 版本/文件名提示行
 static lv_obj_t *s_ota_overlay = NULL;  // 全屏遮罩
+static volatile bool s_ota_visible = false;  // 升级页是否在前台（供菜单/按键让位判断）
+// 升级询问弹窗（"发现新版本 → 确定/取消"），同样属于 OTA 流程，需让菜单让位
+static lv_obj_t *s_ota_prompt = NULL;
+static lv_obj_t *s_ota_prompt_btn[2] = {NULL, NULL};
+static volatile bool s_ota_prompt_visible = false;
+static volatile int s_ota_prompt_sel = 0;
 static lv_obj_t *s_ota_status_label = NULL;  // "正在升级" 文字
 
 // 表情下载中提示 UI
@@ -182,10 +275,21 @@ static void lvgl_task(void *arg)
     s_lvgl_ready = true;
     while (1) {
         if (xSemaphoreTake(s_lvgl_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+            /* 补执行之前因取锁失败被搁置的挂起/恢复请求（已持锁） */
+            int8_t pending = s_pending_suspend;
+            if (pending >= 0) {
+                s_pending_suspend = -1;
+                if ((bool)pending != s_ui_suspended) {
+                    ESP_LOGI(TAG, "补执行 set_ui_suspended(%d)", (int)pending);
+                    apply_ui_suspended_locked(pending != 0);
+                }
+            }
+            ui_pending_poll_locked();
             lv_timer_handler();
             xSemaphoreGive(s_lvgl_mutex);
         }
-        vTaskDelay(pdMS_TO_TICKS(5));
+        /* 2ms 间隔：动画期间帧距更稳（菜单切换滑动更顺滑），空闲时 handler 无开销 */
+        vTaskDelay(pdMS_TO_TICKS(2));
     }
 }
 
@@ -293,7 +397,9 @@ esp_err_t eeui_port_init(void)
     esp_lcd_panel_io_spi_config_t io_config = {};
     io_config.dc_gpio_num = (gpio_num_t)board_get_config()->display_spi_dc;
     io_config.cs_gpio_num = (gpio_num_t)board_get_config()->display_spi_cs;
-    io_config.pclk_hz = 40 * 1000 * 1000;
+    /* 80MHz：ST7789 240x240 在 S3 上稳定可用；全帧 SPI 传输 23ms→12ms，
+       菜单滑动/表情动画明显更顺滑。若个别屏花屏可回退 40MHz */
+    io_config.pclk_hz = 80 * 1000 * 1000;
     io_config.lcd_cmd_bits = 8;
     io_config.lcd_param_bits = 8;
     io_config.spi_mode = 0;
@@ -350,13 +456,14 @@ esp_err_t eeui_port_init(void)
     lv_init();
 
     // 根据实际屏幕尺寸动态分配显示缓冲区（DMA-capable 内部 RAM）
+    // memfix16：只分配单缓冲。ai-vox3 常驻 AFE+WS 后内部 RAM 仅 ~9KB、
+    // 最大连续块 3.9KB，双缓冲白白多占 4.8KB，导致表情下载/OTA 全部因
+    // 内存不足被跳过。单缓冲在 240x240 小屏上撕裂几乎不可见。
     size_t buf_size = (size_t)s_screen_width * 10 * 2;
     s_buf1 = (uint8_t *)heap_caps_malloc(buf_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
-    s_buf2 = (uint8_t *)heap_caps_malloc(buf_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
-    if (!s_buf1 || !s_buf2) {
+    s_buf2 = NULL;
+    if (!s_buf1) {
         ESP_LOGE(TAG, "显示缓冲区分配失败");
-        if (s_buf1) { free(s_buf1); s_buf1 = NULL; }
-        if (s_buf2) { free(s_buf2); s_buf2 = NULL; }
         xSemaphoreGive(s_lvgl_mutex);
         vSemaphoreDelete(s_lvgl_mutex); s_lvgl_mutex = NULL;
         return ESP_FAIL;
@@ -382,6 +489,10 @@ esp_err_t eeui_port_init(void)
     lv_obj_set_style_pad_all(s_container, 0, 0);
     lv_obj_set_style_radius(s_container, 0, 0);
     lv_obj_set_style_bg_color(s_container, lv_color_white(), 0);
+    /* 屏幕本体底色改深色：AI 界面容器始终覆盖全屏，屏幕底色只在
+       游戏/菜单/对讲等切换间隙可见——避免这些间隙闪一帧白屏 */
+    lv_obj_set_style_bg_color(lv_scr_act(), lv_color_hex(0x0E1620), 0);
+    lv_obj_set_style_bg_opa(lv_scr_act(), LV_OPA_COVER, 0);
     xSemaphoreGive(s_lvgl_mutex);
 
     esp_timer_create_args_t tick_args = {};
@@ -479,12 +590,15 @@ static const lv_img_dsc_t *find_emotion_img(const char *name)
 
 void eeui_port_render_emotion(const char *name)
 {
+    if (s_ui_suspended) return;
     if (!s_lvgl_ready || !name) return;
     // 系统表情渲染时清除 Lua 插件绘制的临时对象（保持原行为）；
     // 注意：show_card 卡片【不】在此清除——卡片与语音播报同步展示
     // （工具调用 → 卡片显示 → TTS 播报，表情变化不应清掉卡片），
     // 卡片由 eeui_port_clear_cards() 在会话边界（唤醒/会话结束）清除。
+#if defined(CONFIG_ENABLE_LUA) && CONFIG_ENABLE_LUA
     lua_lvgl_reset();
+#endif
 
     const lv_img_dsc_t *img = find_emotion_img(name);
     if (!img) { ESP_LOGW(TAG, "未找到表情: %s", name); return; }
@@ -565,57 +679,282 @@ void eeui_port_render_ota_percent(int percent)
                 lv_obj_add_flag(s_sig_ui.canvas, LV_OBJ_FLAG_HIDDEN);
             }
 
-            // 创建全屏白色遮罩（覆盖所有 UI，遮挡底层元素）
-            s_ota_overlay = lv_obj_create(s_container);
+            // 创建全屏遮罩。必须建在 lv_scr_act() 上而不是 s_container：
+            // 开机菜单(launcher)是屏幕级对象，挂在 s_container 里的遮罩永远在它下面，
+            // 这就是"OTA 在下载但看不到进度条"的根因。
+            s_ota_overlay = lv_obj_create(lv_scr_act());
+            lv_obj_remove_style_all(s_ota_overlay);
             lv_obj_set_size(s_ota_overlay, s_screen_width, s_screen_height);
             lv_obj_set_pos(s_ota_overlay, 0, 0);
-            lv_obj_set_style_bg_color(s_ota_overlay, lv_color_white(), 0);
+            lv_obj_set_style_bg_color(s_ota_overlay, lv_color_hex(0x0E1620), 0);
             lv_obj_set_style_bg_opa(s_ota_overlay, LV_OPA_COVER, 0);
             lv_obj_set_style_border_width(s_ota_overlay, 0, 0);
             lv_obj_set_style_radius(s_ota_overlay, 0, 0);
+            lv_obj_set_style_pad_all(s_ota_overlay, 0, 0);
             lv_obj_set_scrollbar_mode(s_ota_overlay, LV_SCROLLBAR_MODE_OFF);
             lv_obj_remove_flag(s_ota_overlay, LV_OBJ_FLAG_SCROLLABLE);
             lv_obj_move_foreground(s_ota_overlay);
 
-            // 百分比文字标签（在遮罩之上）
-            s_ota_label = lv_label_create(s_ota_overlay);
-            lv_obj_set_style_text_font(s_ota_label, &font_puhui_16_4, 0);
-            lv_obj_set_style_text_color(s_ota_label, lv_color_make(80, 80, 80), 0);
-            lv_obj_center(s_ota_label);
+            /* 240×240 固定行布局（每行独立 y，互不重叠）：
+                 标题      y=12 高 22 → 12..34
+                 版本行    y=40 高 22 → 40..62
+                 进度环    y=74 直径 122 → 74..196（上下各留 ≥10px）
+                 百分比    环内居中（约 121..149）
+                 状态行    y=206 高 22 → 206..228（距环 10px，距底 12px） */
+            lv_obj_t *ota_title = lv_label_create(s_ota_overlay);
+            lv_obj_set_width(ota_title, 240);
+            lv_obj_set_style_text_align(ota_title, LV_TEXT_ALIGN_CENTER, 0);
+            lv_obj_set_style_text_font(ota_title, &font_puhui_16_4, 0);
+            lv_obj_set_style_text_color(ota_title, lv_color_hex(0x8FA6B2), 0);
+            lv_label_set_text(ota_title, "正在升级固件");
+            lv_obj_align(ota_title, LV_ALIGN_TOP_MID, 0, 12);
 
-            // 圆形进度环（在遮罩之上）
+            // 版本/文件名提示行（下载开始后由 eeui_port_ota_set_info 更新）
+            s_ota_info_label = lv_label_create(s_ota_overlay);
+            lv_obj_set_width(s_ota_info_label, 216);
+            lv_obj_set_style_text_align(s_ota_info_label, LV_TEXT_ALIGN_CENTER, 0);
+            lv_obj_set_style_text_font(s_ota_info_label, &font_puhui_16_4, 0);
+            lv_obj_set_style_text_color(s_ota_info_label, lv_color_hex(0x4ECDC4), 0);
+            lv_label_set_text(s_ota_info_label, "正在下载新固件");
+            lv_label_set_long_mode(s_ota_info_label, LV_LABEL_LONG_DOT);
+            lv_obj_align(s_ota_info_label, LV_ALIGN_TOP_MID, 0, 40);
+
+            // 圆形进度环（先建环，再建百分比并居中于环内）
             s_ota_arc = lv_arc_create(s_ota_overlay);
             lv_arc_set_rotation(s_ota_arc, 270);
             lv_arc_set_bg_angles(s_ota_arc, 0, 360);
             lv_arc_set_range(s_ota_arc, 0, 100);
-            lv_obj_set_size(s_ota_arc, 150, 150);
-            lv_obj_center(s_ota_arc);
+            lv_obj_set_size(s_ota_arc, 122, 122);
+            lv_obj_align(s_ota_arc, LV_ALIGN_TOP_MID, 0, 74);
 
-            // "正在升级" 状态文字（在遮罩之上，进度环下方）
+            // 百分比文字（居中于进度环内）
+            s_ota_label = lv_label_create(s_ota_overlay);
+            lv_obj_set_style_text_font(s_ota_label, &font_puhui_22_4, 0);
+            lv_obj_set_style_text_color(s_ota_label, lv_color_hex(0xFFFFFF), 0);
+            lv_label_set_text(s_ota_label, "0%");
+            lv_obj_align_to(s_ota_label, s_ota_arc, LV_ALIGN_CENTER, 0, 0);
+
+            // 状态文字（进度环下方，独立一行）
             s_ota_status_label = lv_label_create(s_ota_overlay);
+            lv_obj_set_width(s_ota_status_label, 224);
             lv_obj_set_style_text_font(s_ota_status_label, &font_puhui_16_4, 0);
-            lv_obj_set_style_text_color(s_ota_status_label, lv_color_make(120, 120, 120), 0);
-            lv_label_set_text(s_ota_status_label, "正在升级");
-            lv_obj_align(s_ota_status_label, LV_ALIGN_CENTER, 0, 95);
+            lv_obj_set_style_text_align(s_ota_status_label, LV_TEXT_ALIGN_CENTER, 0);
+            lv_obj_set_style_text_color(s_ota_status_label, lv_color_hex(0x8FA6B2), 0);
+            lv_label_set_text(s_ota_status_label, "请勿断电");
+            lv_obj_align(s_ota_status_label, LV_ALIGN_TOP_MID, 0, 206);
 
             // 移除 knob，不可点击
             lv_obj_remove_style(s_ota_arc, NULL, LV_PART_KNOB);
             lv_obj_remove_flag(s_ota_arc, LV_OBJ_FLAG_CLICKABLE);
 
             // 弧线颜色样式
-            lv_obj_set_style_arc_color(s_ota_arc, lv_color_make(220, 220, 220), LV_PART_MAIN);
-            lv_obj_set_style_arc_width(s_ota_arc, 8, LV_PART_MAIN);
-            lv_obj_set_style_arc_color(s_ota_arc, lv_color_make(102, 126, 234), LV_PART_INDICATOR);
-            lv_obj_set_style_arc_width(s_ota_arc, 8, LV_PART_INDICATOR);
+            lv_obj_set_style_arc_color(s_ota_arc, lv_color_hex(0x223038), LV_PART_MAIN);
+            lv_obj_set_style_arc_width(s_ota_arc, 9, LV_PART_MAIN);
+            lv_obj_set_style_arc_color(s_ota_arc, lv_color_hex(0x4ECDC4), LV_PART_INDICATOR);
+            lv_obj_set_style_arc_width(s_ota_arc, 9, LV_PART_INDICATOR);
             lv_obj_set_style_arc_rounded(s_ota_arc, true, LV_PART_INDICATOR);
+            s_ota_visible = true;
         }
 
         // 更新进度
         lv_arc_set_value(s_ota_arc, percent);
         lv_label_set_text_fmt(s_ota_label, "%d%%", percent);
+        /* 每 500ms 有其它界面（功能菜单）在把自己置顶，这里每次刷新都把升级页压回最前 */
+        lv_obj_move_foreground(s_ota_overlay);
 
         lvgl_unlock();
     }
+}
+
+extern "C" bool eeui_port_ota_visible(void)
+{
+    return s_ota_visible || s_ota_prompt_visible;
+}
+
+extern "C" void eeui_port_ota_set_status(const char *text, bool failed){
+    if (!s_lvgl_ready || !s_ota_visible) return;
+    if (!lvgl_lock(200)) return;
+    if (s_ota_status_label && lv_obj_is_valid(s_ota_status_label) && text) {
+        lv_label_set_text(s_ota_status_label, text);
+        lv_obj_set_style_text_color(
+            s_ota_status_label,
+            lv_color_hex(failed ? 0xFF7B7D : 0x4ECDC4), 0);
+    }
+    if (s_ota_arc && lv_obj_is_valid(s_ota_arc)) {
+        lv_obj_set_style_arc_color(s_ota_arc,
+                                   lv_color_hex(failed ? 0xE5484D : 0x4ECDC4),
+                                   LV_PART_INDICATOR);
+    }
+    if (s_ota_label && lv_obj_is_valid(s_ota_label) && failed) {
+        lv_obj_set_style_text_color(s_ota_label, lv_color_hex(0xFF7B7D), 0);
+    }
+    if (s_ota_overlay && lv_obj_is_valid(s_ota_overlay)) {
+        lv_obj_move_foreground(s_ota_overlay);
+    }
+    lvgl_unlock();
+}
+
+/* 更新进度页的版本/文件名提示行（在 eeui_port_render_ota_percent 之后调用） */
+extern "C" void eeui_port_ota_set_info(const char *text)
+{
+    if (!s_lvgl_ready || !s_ota_visible || !text) return;
+    if (!lvgl_lock(200)) return;
+    if (s_ota_info_label && lv_obj_is_valid(s_ota_info_label)) {
+        lv_label_set_text(s_ota_info_label, text);
+    }
+    if (s_ota_overlay && lv_obj_is_valid(s_ota_overlay)) {
+        lv_obj_move_foreground(s_ota_overlay);
+    }
+    lvgl_unlock();
+}
+
+// ==================== 升级询问弹窗（确定 / 取消） ====================
+static void ota_prompt_apply_choice(void)
+{
+    for (int i = 0; i < 2; i++) {
+        lv_obj_t *b = s_ota_prompt_btn[i];
+        if (b == NULL || !lv_obj_is_valid(b)) continue;
+        bool sel = (i == s_ota_prompt_sel);
+        lv_obj_set_style_bg_opa(b, sel ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+        lv_obj_set_style_bg_color(b, lv_color_hex(sel ? 0x4ECDC4 : 0x1B242C), 0);
+        lv_obj_set_style_border_width(b, sel ? 0 : 1, 0);
+        lv_obj_t *txt = lv_obj_get_child(b, 0);
+        if (txt && lv_obj_is_valid(txt)) {
+            lv_obj_set_style_text_color(txt, lv_color_hex(sel ? 0x0E1620 : 0xB9CBD5), 0);
+        }
+    }
+}
+
+extern "C" void eeui_port_ota_prompt_show(const char *version, const char *size_text,
+                                          const char *notes)
+{
+    if (!s_lvgl_ready) return;
+    if (!lvgl_lock(300)) return;
+    if (s_ota_prompt && lv_obj_is_valid(s_ota_prompt)) {
+        lv_obj_delete(s_ota_prompt);
+        s_ota_prompt = NULL;
+        s_ota_prompt_btn[0] = s_ota_prompt_btn[1] = NULL;
+    }
+
+    s_ota_prompt = lv_obj_create(lv_scr_act());
+    lv_obj_remove_style_all(s_ota_prompt);
+    lv_obj_set_size(s_ota_prompt, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_pos(s_ota_prompt, 0, 0);
+    lv_obj_set_style_bg_color(s_ota_prompt, lv_color_hex(0x0B1118), 0);
+    lv_obj_set_style_bg_opa(s_ota_prompt, LV_OPA_70, 0);
+    lv_obj_clear_flag(s_ota_prompt, LV_OBJ_FLAG_SCROLLABLE);
+
+    /* 240×240 固定行布局（卡片 216×208 @(12,16)，每行独立 y）：
+         标题      卡内 y=8   高 28（22px）→ 8..36
+         版本行    y=40  高 22（16px）→ 40..62
+         大小行    y=64  高 22（16px）→ 64..86
+         内容说明  y=88  高 44（16px×2 行，超出截断）→ 88..132
+         选项行    y=140 高 34（含高亮框）→ 140..174
+         操作说明  y=180 高 22（16px）→ 180..202（卡片内底 208） */
+    lv_obj_t *card = lv_obj_create(s_ota_prompt);
+    lv_obj_remove_style_all(card);
+    lv_obj_set_pos(card, 12, 16);
+    lv_obj_set_size(card, 216, 208);
+    lv_obj_set_style_radius(card, 14, 0);
+    lv_obj_set_style_bg_color(card, lv_color_hex(0x1B242C), 0);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(card, 1, 0);
+    lv_obj_set_style_border_color(card, lv_color_hex(0x2C4A52), 0);
+    lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *title = lv_label_create(card);
+    lv_obj_set_width(title, 192);
+    lv_obj_set_pos(title, 12, 8);
+    lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(title, &font_puhui_22_4, 0);
+    lv_obj_set_style_text_color(title, lv_color_hex(0xFFFFFF), 0);
+    lv_label_set_text(title, "发现新版本");
+
+    char buf[96];
+    snprintf(buf, sizeof(buf), "版本  %s", (version && version[0]) ? version : "未知");
+    lv_obj_t *ver = lv_label_create(card);
+    lv_obj_set_pos(ver, 14, 40);
+    lv_obj_set_width(ver, 188);
+    lv_obj_set_style_text_font(ver, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_color(ver, lv_color_hex(0x4ECDC4), 0);
+    lv_label_set_long_mode(ver, LV_LABEL_LONG_DOT);
+    lv_label_set_text(ver, buf);
+
+    if (size_text && size_text[0]) {
+        snprintf(buf, sizeof(buf), "大小  %s", size_text);
+        lv_obj_t *sz = lv_label_create(card);
+        lv_obj_set_pos(sz, 14, 64);
+        lv_obj_set_width(sz, 188);
+        lv_obj_set_style_text_font(sz, &font_puhui_16_4, 0);
+        lv_obj_set_style_text_color(sz, lv_color_hex(0x8FA6B2), 0);
+        lv_label_set_text(sz, buf);
+    }
+
+    /* 升级内容说明：固定两行高度，超出用省略号截断，不会压到选项行 */
+    lv_obj_t *desc = lv_label_create(card);
+    lv_obj_set_pos(desc, 14, 88);
+    lv_obj_set_width(desc, 188);
+    lv_obj_set_height(desc, 44);
+    lv_obj_set_style_text_font(desc, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_color(desc, lv_color_hex(0xB9CBD5), 0);
+    lv_label_set_long_mode(desc, LV_LABEL_LONG_DOT);
+    lv_label_set_text(desc, (notes && notes[0]) ? notes : "系统更新，修复已知问题");
+
+    /* 选项行：高度 34 足够容纳选中高亮框 */
+    static const char *labels[2] = {"确定", "取消"};
+    for (int i = 0; i < 2; i++) {
+        lv_obj_t *b = lv_obj_create(card);
+        lv_obj_remove_style_all(b);
+        lv_obj_set_pos(b, 28 + i * 96, 140);
+        lv_obj_set_size(b, 84, 34);
+        lv_obj_set_style_radius(b, 17, 0);
+        lv_obj_clear_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_t *t = lv_label_create(b);
+        lv_obj_align(t, LV_ALIGN_CENTER, 0, 0);
+        lv_obj_set_style_text_font(t, &font_puhui_16_4, 0);
+        lv_label_set_text(t, labels[i]);
+        s_ota_prompt_btn[i] = b;
+    }
+
+    /* 操作说明行：位于选项行下方，独立一行 */
+    lv_obj_t *hint = lv_label_create(card);
+    lv_obj_set_width(hint, 192);
+    lv_obj_set_pos(hint, 12, 180);
+    lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(hint, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_color(hint, lv_color_hex(0x7C919C), 0);
+    lv_label_set_long_mode(hint, LV_LABEL_LONG_DOT);
+    lv_label_set_text(hint, "短按切换 · 长按确认");
+    s_ota_prompt_sel = 0;
+    ota_prompt_apply_choice();
+    lv_obj_move_foreground(s_ota_prompt);
+    s_ota_prompt_visible = true;
+    eeui_port_lvgl_unlock();
+}
+
+extern "C" void eeui_port_ota_prompt_choice(int idx)
+{
+    if (!s_ota_prompt_visible) return;
+    s_ota_prompt_sel = (idx == 1) ? 1 : 0;
+    if (!lvgl_lock(120)) return;
+    ota_prompt_apply_choice();
+    if (s_ota_prompt && lv_obj_is_valid(s_ota_prompt)) {
+        lv_obj_move_foreground(s_ota_prompt);
+    }
+    eeui_port_lvgl_unlock();
+}
+
+extern "C" void eeui_port_ota_prompt_hide(void)
+{
+    s_ota_prompt_visible = false;
+    if (s_ota_prompt == NULL) return;
+    if (!lvgl_lock(300)) return;
+    if (s_ota_prompt && lv_obj_is_valid(s_ota_prompt)) {
+        lv_obj_delete(s_ota_prompt);
+    }
+    s_ota_prompt = NULL;
+    s_ota_prompt_btn[0] = s_ota_prompt_btn[1] = NULL;
+    eeui_port_lvgl_unlock();
 }
 
 void eeui_port_clear_ota_progress(void)
@@ -629,7 +968,9 @@ void eeui_port_clear_ota_progress(void)
         }
         s_ota_arc = NULL;
         s_ota_label = NULL;
+        s_ota_info_label = NULL;
         s_ota_status_label = NULL;
+        s_ota_visible = false;   /* 恢复原界面，菜单/按键可以继续工作 */
 
         // 恢复隐藏的图标（取消隐藏）
         if (s_bat_ui.body != NULL && lv_obj_is_valid(s_bat_ui.body)) {
@@ -652,6 +993,7 @@ void eeui_port_clear_ota_progress(void)
 // ==================== 状态文字 ====================
 void eeui_port_set_status_text(const char *text, bool need_ani, const char *align)
 {
+    if (s_ui_suspended) return;
     if (!s_lvgl_ready || !text) return;
     if (lvgl_lock(100)) {
         if (s_status_label == NULL) {
@@ -684,6 +1026,7 @@ void eeui_port_set_status_text(const char *text, bool need_ani, const char *alig
 // ==================== 底部字幕 ====================
 void eeui_port_set_bottom_text(const char *text)
 {
+    if (s_ui_suspended) return;
     if (!s_lvgl_ready || !text) return;
     if (lvgl_lock(100)) {
         if (s_bottom_label == NULL) {
@@ -786,15 +1129,15 @@ void eeui_port_set_brightness(int percent)
 #define BAT_TOP_W  4
 #define BAT_TOP_H  2
 
-// 充电闪电顶点跟随电池位置更新（尽量撑满 12x16 的电池框，保证显眼）
+// 充电闪电顶点跟随电池位置更新（收在电池框内，避免线宽把笔画顶出外框）
 static void battery_bolt_update_points(void)
 {
     int x = s_bat_ui.x;
     int y = s_bat_ui.y;
-    s_bolt_pts[0].x = x + 9;  s_bolt_pts[0].y = y;
-    s_bolt_pts[1].x = x + 2;  s_bolt_pts[1].y = y + 8;
-    s_bolt_pts[2].x = x + 6;  s_bolt_pts[2].y = y + 8;
-    s_bolt_pts[3].x = x + 1;  s_bolt_pts[3].y = y + 16;
+    s_bolt_pts[0].x = x + 8;  s_bolt_pts[0].y = y + 2;
+    s_bolt_pts[1].x = x + 4;  s_bolt_pts[1].y = y + 9;
+    s_bolt_pts[2].x = x + 7;  s_bolt_pts[2].y = y + 9;
+    s_bolt_pts[3].x = x + 3;  s_bolt_pts[3].y = y + 14;
     if (s_bat_ui.bolt && lv_obj_is_valid(s_bat_ui.bolt)) {
         lv_line_set_points(s_bat_ui.bolt, s_bolt_pts, 4);
     }
@@ -856,7 +1199,7 @@ void eeui_port_set_charging(bool charging)
             lv_obj_remove_flag(s_bat_ui.bolt, LV_OBJ_FLAG_SCROLLABLE);
             lv_obj_set_pos(s_bat_ui.bolt, 0, 0);
             lv_obj_set_size(s_bat_ui.bolt, s_screen_width, s_screen_height);
-            lv_obj_set_style_line_width(s_bat_ui.bolt, 3, 0);
+            lv_obj_set_style_line_width(s_bat_ui.bolt, 2, 0);
             lv_obj_set_style_line_color(s_bat_ui.bolt, lv_color_make(255, 220, 0), 0);
             lv_obj_set_style_line_rounded(s_bat_ui.bolt, true, 0);
             lv_obj_set_style_bg_opa(s_bat_ui.bolt, LV_OPA_TRANSP, 0);
@@ -890,14 +1233,15 @@ void eeui_port_set_charging(bool charging)
     lvgl_unlock();
 }
 
-void eeui_port_render_battery(int percent)
+int eeui_port_render_battery(int percent)
 {
-    if (!s_lvgl_ready) return;
+    if (s_ui_suspended) return 0;
+    if (!s_lvgl_ready) return 0;
     if (percent < 0) percent = 0;
     if (percent > 100) percent = 100;
-    s_bat_ui.percent = percent;
 
     if (lvgl_lock(100)) {
+        s_bat_ui.percent = percent;
         bool is_low_bat = (percent <= 20);
         int offset_right = get_bat_offset(percent);
         int x = s_screen_width - offset_right;
@@ -966,7 +1310,9 @@ void eeui_port_render_battery(int percent)
 
         ui_reorder_layers();
         lvgl_unlock();
+        return 1;
     }
+    return 0;
 }
 
 void eeui_port_hide_battery(void)
@@ -1035,6 +1381,7 @@ static void volume_hide_cb(void *arg)
 
 void eeui_port_render_volume(float volume)
 {
+    if (s_ui_suspended) return;
     if (!s_lvgl_ready) return;
     if (lvgl_lock(100)) {
         // === 音量图标（LVGL 符号字体，不强制指定字体让系统 fallback）===
@@ -1258,6 +1605,7 @@ static void eeui_port_create_music_overlay_locked(void)
 
 void eeui_port_show_music_player(void)
 {
+    if (s_ui_suspended) return;
     if (!s_lvgl_ready) return;
     if (lvgl_lock(100)) {
         if (s_music_overlay == NULL) {
@@ -1404,6 +1752,7 @@ static void emo_dl_bar_tick(lv_timer_t *t)
 
 void eeui_port_set_emo_download_progress(int percent)
 {
+    if (s_ui_suspended) return;
     if (percent < 0) percent = 0;
     if (percent > 100) percent = 100;
     s_emo_dl_progress = percent;
@@ -1411,6 +1760,7 @@ void eeui_port_set_emo_download_progress(int percent)
 
 void eeui_port_show_emo_downloading(void)
 {
+    if (s_ui_suspended) return;
     if (!s_lvgl_ready) return;
     if (lvgl_lock(200)) {
         // 已存在则只置顶
@@ -1525,6 +1875,7 @@ void eeui_port_hide_emo_downloading(void)
 
 void eeui_port_render_signal(int strength)
 {
+    if (s_ui_suspended) return;
     if (!s_lvgl_ready) return;
     if (strength == s_sig_ui.last_strength) return;  // 无变化跳过
     s_sig_ui.last_strength = strength;
@@ -1651,7 +2002,9 @@ bool eeui_port_screensaver_set(bool active)
 
     if (active) {
         // ---- 进入屏保 ----
-        s_ss_brightness_backup = screensaver_load_brightness();
+        // 省电模式开启时，背光由 power_manager 按“变暗→灭屏”两段统一控制，
+        // 屏保不再自行调到 30%，避免两套逻辑互相覆盖导致亮度跳变。
+        s_ss_brightness_backup = power_manager_is_power_save_enabled() ? -1 : screensaver_load_brightness();
         // 纯黑全屏容器（最顶层，遮住表情/状态）
         s_ss_root = lv_obj_create(lv_scr_act());
         lv_obj_remove_flag(s_ss_root, LV_OBJ_FLAG_SCROLLABLE);
@@ -1684,9 +2037,12 @@ bool eeui_port_screensaver_set(bool active)
         // 每秒刷新（时间 + 冒号闪烁）
         s_ss_timer = lv_timer_create(screensaver_tick_cb, 1000, NULL);
         screensaver_tick_cb(s_ss_timer);
-        // 背光调暗省电（退出时恢复）
-        eeui_port_set_brightness(30);
-        ESP_LOGI(TAG, "屏保已启动（黑底时钟，背光 30%%）");
+        // 背光调暗省电（退出时恢复）；省电模式下由 power_manager 负责亮度
+        if (s_ss_brightness_backup > 0) {
+            eeui_port_set_brightness(30);
+        }
+        ESP_LOGI(TAG, "屏保已启动（黑底时钟，背光 %s）",
+                 s_ss_brightness_backup > 0 ? "30%" : "由省电模式控制");
     } else {
         // ---- 退出屏保 ----
         if (s_ss_timer) { lv_timer_delete(s_ss_timer); s_ss_timer = NULL; }
@@ -1793,6 +2149,8 @@ static lv_coord_t card_num(cJSON *obj, const char *key, lv_coord_t def)
 
 void eeui_port_show_card(const char *json_str)
 {
+    /* 游戏/功能选择期间不绘制卡片，避免盖住 Lua 界面 */
+    if (s_ui_suspended) return;
     if (!s_lvgl_ready || !json_str || !json_str[0]) {
         ESP_LOGW(TAG, "show_card: 未就绪或无数据 (ready=%d)", s_lvgl_ready);
         return;
@@ -2022,4 +2380,1432 @@ void eeui_port_set_robot_mode(bool enabled)
 bool eeui_port_is_robot_mode(void)
 {
     return s_robot_mode;
+}
+
+// ==================== 开机选择菜单（launcher） ====================
+// 五个卡片：AI 聊天 / 游戏 / 电子书 / 好友 / 设置。图标统一用位图资源，
+// 选中卡片用薄荷色描边高亮。
+static lv_obj_t *s_launcher = NULL;
+static lv_obj_t *s_launcher_row = NULL;   // 卡片横向轨道（随选中项整体滑动）
+static lv_obj_t *s_launcher_cards[5] = {NULL, NULL, NULL, NULL, NULL};
+static lv_obj_t *s_launcher_dot = NULL;   // 选中指示条（左右滑动）
+static int s_launcher_sel = -1;           // 上次绘制时的选中项
+static lv_obj_t *s_launcher_wifi_canvas = NULL;  // WiFi 信号图标（弧线）
+static int s_launcher_wifi_strength = -1;        // 上次绘制的强度（0~3）
+static lv_obj_t *s_launcher_bat_fill = NULL;   // 电量填充
+static lv_obj_t *s_launcher_bat_label = NULL;  // 电量百分比
+static lv_obj_t *s_launcher_offline = NULL;    // 「离线」标识（重连已停止）
+static bool s_launcher_offline_shown = false;
+static lv_obj_t *s_launcher_srv_dot = NULL;    // 服务连接状态灯（绿=已连接 红=未连接）
+static int s_launcher_srv_state = -1;          // 上次绘制状态（0/1）
+static lv_obj_t *s_launcher_bat_body = NULL;   // 电池外框（充电时变黄）
+static int s_launcher_chg_state = -1;          // 上次充电状态（0/1）
+
+static lv_obj_t *launcher_rect(lv_obj_t *parent, int x, int y, int w, int h,
+                               uint32_t color, int radius)
+{
+    lv_obj_t *o = lv_obj_create(parent);
+    lv_obj_remove_style_all(o);
+    lv_obj_set_pos(o, x, y);
+    lv_obj_set_size(o, w, h);
+    lv_obj_set_style_bg_color(o, lv_color_hex(color), 0);
+    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(o, radius, 0);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+    return o;
+}
+
+#define LAUNCHER_CARD_W 104
+#define LAUNCHER_CARD_H 118
+#define LAUNCHER_CARD_GAP 12
+#define LAUNCHER_CARD_STEP (LAUNCHER_CARD_W + LAUNCHER_CARD_GAP)
+#define LAUNCHER_ROW_W (LAUNCHER_CARD_W * 5 + LAUNCHER_CARD_GAP * 4)
+
+/* 卡片轨道只覆盖卡片上下浮动的范围（屏幕 y 46~186）。轨道一旦平移，LVGL 会把
+   它的整个包围盒判为失效：以前轨道高度写成 240，切换动画每一帧都在重绘整屏
+   （含顶部 WiFi/电量/服务灯和底部提示），单缓冲 10 行小块要 24 次「渲染+等 DMA」
+   才能刷完一帧，30fps 下就是肉眼可见的卡顿。收窄到卡片带后只重绘 240x140。 */
+#define LAUNCHER_STRIP_Y   46
+#define LAUNCHER_STRIP_H   140
+#define LAUNCHER_CARD_Y    10   /* 带内基准 y，屏幕上仍是 56 */
+/* 菜单期间的刷新周期：33ms（30fps）只有 5~6 帧，滑动像跳格。菜单是静态界面、
+   不叠加 TTS/表情动画，提到 16ms（60fps）不影响音频链路；退出菜单恢复默认值。 */
+#define LAUNCHER_REFR_FAST_MS 16
+
+/* 选中态的颜色渐变只建一次：每次切换都重新 set_style_transition 会让 5 张卡
+   重新解析样式并各失效一次，白白多刷几块区域。 */
+static lv_style_transition_dsc_t *launcher_transition(void)
+{
+    static lv_style_transition_dsc_t s_trans;
+    static bool s_ready = false;
+    static const lv_style_prop_t props[] = {
+        LV_STYLE_BG_COLOR, LV_STYLE_BORDER_COLOR, LV_STYLE_BORDER_WIDTH,
+        LV_STYLE_BORDER_OPA, 0,
+    };
+    if (!s_ready) {
+        lv_style_transition_dsc_init(&s_trans, props, lv_anim_path_ease_out, 180, 0, NULL);
+        s_ready = true;
+    }
+    return &s_trans;
+}
+
+static void launcher_set_refr_period(uint32_t ms)
+{
+    lv_timer_t *t = lv_display_get_refr_timer(NULL);
+    if (t) lv_timer_set_period(t, ms);
+}
+
+static void launcher_build_card(int idx, const char *title)
+{
+    lv_obj_t *card = lv_obj_create(s_launcher_row);
+    lv_obj_remove_style_all(card);
+    lv_obj_set_pos(card, idx * LAUNCHER_CARD_STEP, LAUNCHER_CARD_Y);
+    lv_obj_set_size(card, LAUNCHER_CARD_W, LAUNCHER_CARD_H);
+    lv_obj_set_style_transition(card, launcher_transition(), 0);
+    lv_obj_set_style_radius(card, 14, 0);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+    s_launcher_cards[idx] = card;
+
+    // 图标统一用位图（阿里图标库 → LVGL RGB565A8，56x56 画布、内容高度 38px 居中）
+    static const lv_img_dsc_t *const s_card_icons[5] = {
+        &launcher_ai_icon,       // AI 聊天
+        &launcher_games_icon,    // 游戏
+        &launcher_ebook_icon,    // 电子书
+        &launcher_friend_icon,   // 好友
+        &launcher_settings_icon, // 设置
+    };
+    lv_obj_t *icon = lv_image_create(card);
+    lv_image_set_src(icon, s_card_icons[idx < 5 ? idx : 0]);
+    lv_obj_set_pos(icon, (LAUNCHER_CARD_W - 56) / 2, 12);
+
+    lv_obj_t *lbl = lv_label_create(card);
+    lv_obj_set_width(lbl, LAUNCHER_CARD_W);
+    lv_obj_set_pos(lbl, 0, 82);
+    lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(lbl, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(0xEAF6F3), 0);
+    lv_label_set_text(lbl, title);
+}
+
+// 卡片纵向位置动画（选中抬起、未选中下沉）
+static void launcher_anim_y_cb(void *obj, int32_t v)
+{
+    lv_obj_set_y((lv_obj_t *)obj, (lv_coord_t)v);
+}
+
+// 卡片轨道横向滑动
+static void launcher_anim_x_cb(void *obj, int32_t v)
+{
+    lv_obj_set_x((lv_obj_t *)obj, (lv_coord_t)v);
+}
+
+static void launcher_anim_start(lv_obj_t *obj, lv_anim_exec_xcb_t cb,
+                                int32_t from, int32_t to, uint32_t ms)
+{
+    if (obj == NULL || !lv_obj_is_valid(obj)) return;
+    lv_anim_delete(obj, cb);
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, obj);
+    lv_anim_set_exec_cb(&a, cb);
+    lv_anim_set_values(&a, from, to);
+    lv_anim_set_duration(&a, ms);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_start(&a);
+}
+
+/* 应用选中态：颜色渐变 + 卡片轻微上下浮动 + 轨道平移。
+   prev < 0 表示首次绘制，五张卡都要落样式；否则只动进/出的两张，
+   另外三张状态没变，不设样式也就不产生失效区域。 */
+static void launcher_apply_selection(int selected, int prev, bool animate)
+{
+    for (int i = 0; i < 5; i++) {
+        if (prev >= 0 && i != selected && i != prev) continue;
+        lv_obj_t *card = s_launcher_cards[i];
+        if (card == NULL || !lv_obj_is_valid(card)) continue;
+        bool on = (i == selected);
+        lv_obj_set_style_bg_color(card, lv_color_hex(on ? 0x14343B : 0x1B242C), 0);
+        lv_obj_set_style_border_width(card, on ? 3 : 2, 0);
+        lv_obj_set_style_border_color(card, lv_color_hex(on ? 0x4ECDC4 : 0x2C3A44), 0);
+        lv_obj_set_style_border_opa(card, LV_OPA_COVER, 0);
+
+        lv_coord_t ty = LAUNCHER_CARD_Y + (on ? -6 : 4);
+        if (animate) {
+            launcher_anim_start(card, launcher_anim_y_cb, lv_obj_get_y(card), ty, 180);
+        } else {
+            lv_obj_set_y(card, ty);
+        }
+    }
+
+    /* 整条卡片轨道平移，让选中卡片居中 */
+    if (s_launcher_row && lv_obj_is_valid(s_launcher_row)) {
+        lv_coord_t row_x = 120 - (selected * LAUNCHER_CARD_STEP + LAUNCHER_CARD_W / 2);
+        if (animate) {
+            launcher_anim_start(s_launcher_row, launcher_anim_x_cb,
+                                lv_obj_get_x(s_launcher_row), row_x, 180);
+        } else {
+            lv_obj_set_x(s_launcher_row, row_x);
+        }
+    }
+}
+
+/* 画 WiFi 图标：底部圆点 + 三圈弧线（强度 0~3） */
+static void launcher_draw_wifi(int strength)
+{
+    lv_obj_t *cv = s_launcher_wifi_canvas;
+    if (cv == NULL || !lv_obj_is_valid(cv)) return;
+    lv_canvas_fill_bg(cv, lv_color_hex(0x0E1620), LV_OPA_COVER);
+    lv_color_t active = lv_color_make(78, 205, 196);
+    lv_color_t grey = lv_color_make(62, 78, 88);
+    const int cx = 14, cy = 17;
+    canvas_fill_rect(cv, cx - 2, cy - 2, 4, 4,
+                     strength > 0 ? active : grey, LV_OPA_COVER);
+    struct { int radius; int limit; int start; int end; } arcs[] = {
+        {6, 1, 240, 300},
+        {10, 2, 225, 315},
+        {14, 3, 220, 320},
+    };
+    for (int i = 0; i < 3; i++) {
+        lv_color_t color = strength > arcs[i].limit ? active : grey;
+        for (int a = arcs[i].start; a <= arcs[i].end; a++) {
+            float rad = a * 3.14159f / 180.0f;
+            int x = cx + (int)(arcs[i].radius * cosf(rad));
+            int y = cy + (int)(arcs[i].radius * sinf(rad));
+            if (x >= 0 && x < SIG_CANVAS_W && y >= 0 && y < SIG_CANVAS_H) {
+                canvas_draw_px(cv, x, y, color, LV_OPA_COVER);
+            }
+        }
+    }
+}
+
+/* 顶部状态：WiFi 信号 + 电池电量（主界面常驻显示） */
+static void launcher_update_status(void)
+{
+    bool online = wifi_is_connected();
+    int rssi = wifi_get_rssi();
+    int strength = 0;
+    if (online) {
+        if (rssi >= -60) strength = 3;
+        else if (rssi >= -72) strength = 2;
+        else strength = 1;
+    }
+    if (strength != s_launcher_wifi_strength) {
+        launcher_draw_wifi(strength);
+        s_launcher_wifi_strength = strength;
+    }
+
+    /* 离线标识：仅在"自动重连已停止"时出现，避免普通断网闪提示 */
+    bool offline = websocket_is_offline();
+    if (offline != s_launcher_offline_shown &&
+        s_launcher_offline && lv_obj_is_valid(s_launcher_offline)) {
+        if (offline) {
+            lv_obj_remove_flag(s_launcher_offline, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(s_launcher_offline, LV_OBJ_FLAG_HIDDEN);
+        }
+        s_launcher_offline_shown = offline;
+    }
+
+    /* 服务连接状态灯：绿 = 后端已连接，红 = 未连接 */
+    bool srv_on = websocket_is_connected();
+    int srv_state = srv_on ? 1 : 0;
+    if (srv_state != s_launcher_srv_state &&
+        s_launcher_srv_dot && lv_obj_is_valid(s_launcher_srv_dot)) {
+        lv_obj_set_style_bg_color(s_launcher_srv_dot,
+                                  lv_color_hex(srv_on ? 0x3DDC84 : 0xE5484D), 0);
+        lv_obj_set_style_border_color(s_launcher_srv_dot,
+                                      lv_color_hex(srv_on ? 0x1E7A4A : 0x8C2A2E), 0);
+        s_launcher_srv_state = srv_state;
+    }
+
+    /* 只有电量或充电状态变化才更新：无条件 set_width/set_text 会让 LVGL 每 500ms
+       多做一次局部重绘（菜单切换卡顿的来源之一） */
+    static int s_bat_pct_last = -2;
+    int pct = battery_get_percent();
+    int chg = battery_is_charging() ? 1 : 0;
+    if (s_bat_pct_last == pct && s_launcher_chg_state == chg) return;
+    s_bat_pct_last = pct;
+    s_launcher_chg_state = chg;
+    if (s_launcher_bat_fill && lv_obj_is_valid(s_launcher_bat_fill) && pct >= 0) {
+        int w = 18 * pct / 100;
+        if (w < 1 && pct > 0) w = 1;
+        lv_obj_set_width(s_launcher_bat_fill, w);
+        // 充电中统一黄色（与 AI 界面一致），放电按电量红/青
+        lv_obj_set_style_bg_color(s_launcher_bat_fill,
+                                  lv_color_hex(chg ? 0xFFC800
+                                                   : (pct <= 20 ? 0xFF6B6B : 0x4ECDC4)), 0);
+    }
+    if (s_launcher_bat_body && lv_obj_is_valid(s_launcher_bat_body)) {
+        lv_obj_set_style_border_color(s_launcher_bat_body,
+                                      lv_color_hex(chg ? 0xFFC800 : 0x8FA6B2), 0);
+    }
+    if (s_launcher_bat_label && lv_obj_is_valid(s_launcher_bat_label)) {
+        lv_obj_set_style_text_color(s_launcher_bat_label,
+                                    lv_color_hex(chg ? 0xFFD54A : 0x9FE8DC), 0);
+        if (pct < 0) {
+            lv_label_set_text(s_launcher_bat_label, "--");
+        } else {
+            char buf[12];
+            snprintf(buf, sizeof(buf), "%d%%", pct);
+            lv_label_set_text(s_launcher_bat_label, buf);
+        }
+    }
+}
+
+/* 未接来电弹窗置顶（假定调用方已持有 LVGL 锁；定义见文件后部） */
+static void missed_panel_raise_unlocked(void);
+
+extern "C" void eeui_port_show_launcher(int selected)
+{
+    if (!eeui_port_lvgl_lock(300)) return;
+
+    if (s_launcher == NULL || !lv_obj_is_valid(s_launcher)) {
+        s_launcher = lv_obj_create(lv_scr_act());
+        lv_obj_remove_style_all(s_launcher);
+        lv_obj_set_pos(s_launcher, 0, 0);
+        lv_obj_set_size(s_launcher, LV_PCT(100), LV_PCT(100));
+        lv_obj_set_style_bg_color(s_launcher, lv_color_hex(0x0E1620), 0);
+        lv_obj_set_style_bg_opa(s_launcher, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(s_launcher, 0, 0);
+        lv_obj_clear_flag(s_launcher, LV_OBJ_FLAG_SCROLLABLE);
+
+        /* 卡片横向轨道：五张卡片等宽排开，选中时整条轨道平移使其居中。
+           高度只包住卡片带（见 LAUNCHER_STRIP_H），滑动时不连带整屏重绘。 */
+        s_launcher_row = lv_obj_create(s_launcher);
+        lv_obj_remove_style_all(s_launcher_row);
+        lv_obj_set_pos(s_launcher_row, 0, LAUNCHER_STRIP_Y);
+        lv_obj_set_size(s_launcher_row, LAUNCHER_ROW_W, LAUNCHER_STRIP_H);
+        lv_obj_set_style_bg_opa(s_launcher_row, LV_OPA_TRANSP, 0);
+        lv_obj_clear_flag(s_launcher_row, LV_OBJ_FLAG_SCROLLABLE);
+
+        launcher_build_card(0, "AI 聊天");
+        launcher_build_card(1, "游戏");
+        launcher_build_card(2, "电子书");
+        launcher_build_card(3, "好友");
+        launcher_build_card(4, "设置");
+
+        lv_obj_t *hint = lv_label_create(s_launcher);
+        lv_obj_set_width(hint, 240);
+        lv_obj_set_pos(hint, 0, 196);
+        lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_text_font(hint, &font_puhui_16_4, 0);
+        lv_obj_set_style_text_color(hint, lv_color_hex(0x8FA6B2), 0);
+        lv_label_set_text(hint, "A/B 切换    BOOT 确认");
+
+        /* 选中指示条：挂在屏幕上、坐标固定。轨道平移量（120 - 选中卡中心）与
+           卡片在轨道内的偏移正好抵消，屏幕位置始终是 x=93，不需要再单独做动画 */
+        s_launcher_dot = launcher_rect(s_launcher, 120 - 27, 178,
+                                       54, 4, 0x4ECDC4, 2);
+        s_launcher_sel = -1;
+
+        /* 顶部状态：WiFi 信号图标 + 电池图标 + 百分比 */
+        static uint8_t s_wifi_cbuf[SIG_CANVAS_W * SIG_CANVAS_H * 2];
+        s_launcher_wifi_canvas = lv_canvas_create(s_launcher);
+        lv_obj_set_pos(s_launcher_wifi_canvas, 142, 3);
+        lv_obj_set_size(s_launcher_wifi_canvas, SIG_CANVAS_W, SIG_CANVAS_H);
+        lv_obj_set_style_bg_opa(s_launcher_wifi_canvas, LV_OPA_TRANSP, 0);
+        lv_canvas_set_buffer(s_launcher_wifi_canvas, s_wifi_cbuf,
+                             SIG_CANVAS_W, SIG_CANVAS_H, LV_COLOR_FORMAT_RGB565);
+        s_launcher_wifi_strength = -1;
+        lv_obj_t *bat_body = lv_obj_create(s_launcher);
+        lv_obj_remove_style_all(bat_body);
+        lv_obj_set_pos(bat_body, 178, 9);
+        lv_obj_set_size(bat_body, 22, 12);
+        lv_obj_set_style_bg_opa(bat_body, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(bat_body, 1, 0);
+        lv_obj_set_style_border_color(bat_body, lv_color_hex(0x8FA6B2), 0);
+        lv_obj_set_style_radius(bat_body, 3, 0);
+        lv_obj_clear_flag(bat_body, LV_OBJ_FLAG_SCROLLABLE);
+        s_launcher_bat_body = bat_body;
+        launcher_rect(s_launcher, 200, 12, 2, 6, 0x8FA6B2, 1);  // 电池正极
+        s_launcher_bat_fill = launcher_rect(bat_body, 2, 2, 18, 8, 0x4ECDC4, 1);
+        s_launcher_bat_label = lv_label_create(s_launcher);
+        lv_obj_set_pos(s_launcher_bat_label, 204, 5);
+        lv_obj_set_style_text_font(s_launcher_bat_label, &font_puhui_16_4, 0);
+        lv_obj_set_style_text_color(s_launcher_bat_label, lv_color_hex(0x9FE8DC), 0);
+        lv_label_set_text(s_launcher_bat_label, "--");
+
+        /* 服务连接状态灯：绿 = 后端已连接，红 = 未连接（WiFi 图标左侧） */
+        s_launcher_srv_dot = lv_obj_create(s_launcher);
+        lv_obj_remove_style_all(s_launcher_srv_dot);
+        lv_obj_set_pos(s_launcher_srv_dot, 124, 12);
+        lv_obj_set_size(s_launcher_srv_dot, 8, 8);
+        lv_obj_set_style_radius(s_launcher_srv_dot, 4, 0);
+        lv_obj_set_style_bg_opa(s_launcher_srv_dot, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(s_launcher_srv_dot, lv_color_hex(0xE5484D), 0);
+        lv_obj_set_style_border_width(s_launcher_srv_dot, 1, 0);
+        lv_obj_set_style_border_color(s_launcher_srv_dot, lv_color_hex(0x8C2A2E), 0);
+        lv_obj_clear_flag(s_launcher_srv_dot, LV_OBJ_FLAG_SCROLLABLE);
+        s_launcher_srv_state = -1;
+        s_launcher_chg_state = -1;
+
+        /* 离线标识：连续重连失败后停止自动重连时显示（用户唤醒可主动重连） */
+        s_launcher_offline = lv_label_create(s_launcher);
+        lv_obj_set_pos(s_launcher_offline, 6, 5);
+        lv_obj_set_style_text_font(s_launcher_offline, &font_puhui_16_4, 0);
+        lv_obj_set_style_text_color(s_launcher_offline, lv_color_hex(0xE5484D), 0);
+        lv_label_set_text(s_launcher_offline, "离线");
+        lv_obj_add_flag(s_launcher_offline, LV_OBJ_FLAG_HIDDEN);
+        s_launcher_offline_shown = false;
+    }
+
+    launcher_set_refr_period(LAUNCHER_REFR_FAST_MS);
+    if (selected != s_launcher_sel) {
+        launcher_apply_selection(selected, s_launcher_sel, s_launcher_sel >= 0);
+        s_launcher_sel = selected;
+    }
+    launcher_update_status();   /* 每 500ms 刷新 WiFi / 电量（内部已做变化检测） */
+    /* 仅当菜单不在最前时才提升 z-order：无条件 move_foreground 会整屏失效，
+       每 500ms 一次全屏重绘 + 按键切换时叠加动画重绘 = 卡顿的主要来源 */
+    {
+        lv_obj_t *scr = lv_scr_act();
+        uint32_t n = lv_obj_get_child_count(scr);
+        if (n > 0 && lv_obj_get_child(scr, n - 1) != s_launcher) {
+            lv_obj_move_foreground(s_launcher);
+            ESP_LOGI("eeui_port", "功能菜单被其它 UI 覆盖，已重新置顶");
+        }
+    }
+    /* 菜单抢先置顶时不能压住未接来电弹窗：把弹窗再压回去 */
+    if (eeui_port_missed_call_visible()) missed_panel_raise_unlocked();
+
+    eeui_port_lvgl_unlock();
+}
+
+extern "C" void eeui_port_hide_launcher(void)
+{
+    if (!eeui_port_lvgl_lock(300)) return;
+    /* 菜单期间的 60fps 只服务滑动动画；关掉菜单立刻恢复 30fps，
+       避免 AI 会话里表情动画白白翻倍占用 CPU。 */
+    launcher_set_refr_period(LV_DEF_REFR_PERIOD);
+    if (s_launcher && lv_obj_is_valid(s_launcher)) {
+        lv_obj_del(s_launcher);
+    }
+    s_launcher = NULL;
+    s_launcher_row = NULL;
+    s_launcher_cards[0] = NULL;
+    s_launcher_cards[1] = NULL;
+    s_launcher_cards[2] = NULL;
+    s_launcher_cards[3] = NULL;
+    s_launcher_cards[4] = NULL;
+    s_launcher_dot = NULL;
+    s_launcher_sel = -1;
+    s_launcher_wifi_canvas = NULL;
+    s_launcher_wifi_strength = -1;
+    s_launcher_bat_fill = NULL;
+    s_launcher_bat_label = NULL;
+    s_launcher_offline = NULL;
+    s_launcher_offline_shown = false;
+    s_launcher_srv_dot = NULL;
+    s_launcher_srv_state = -1;
+    s_launcher_bat_body = NULL;
+    s_launcher_chg_state = -1;
+    eeui_port_lvgl_unlock();
+}
+
+// ==================== 对讲 UI（好友列表 / 来电 / 通话） ====================
+static lv_obj_t *s_ic_root = NULL;
+static lv_obj_t *s_ic_title = NULL;
+static lv_obj_t *s_ic_sub = NULL;
+static lv_obj_t *s_ic_hint = NULL;
+static lv_obj_t *s_ic_rows[8] = {NULL};
+/* 列表行内元素：圆形首字头像 + 名字 + 在线状态（与 s_ic_rows[i] 一一对应） */
+static lv_obj_t *s_ic_row_av[8] = {NULL};
+static lv_obj_t *s_ic_row_av_txt[8] = {NULL};
+static lv_obj_t *s_ic_row_name[8] = {NULL};
+static lv_obj_t *s_ic_row_state[8] = {NULL};
+/* 空列表提示（没有好友时替代行显示） */
+static lv_obj_t *s_ic_empty = NULL;
+/* 电话风格页：头像圆 + 大名字 + 状态行（列表页时隐藏） */
+static lv_obj_t *s_ic_avatar = NULL;
+static lv_obj_t *s_ic_avatar_txt = NULL;
+static lv_obj_t *s_ic_name = NULL;
+static lv_obj_t *s_ic_status = NULL;
+static lv_obj_t *s_ic_msg_text = NULL;   // 文字消息编辑页的口述文本区
+
+// 微信风格聊天页对象（挂在对讲根容器 s_ic_root 下）
+static lv_obj_t *s_chat_root = NULL;
+static lv_obj_t *s_chat_list = NULL;
+static lv_obj_t *s_chat_input_label = NULL;
+
+/* 对讲页取锁重试：锁失败静默丢帧会让"AI 层已隐藏 + 对讲页未创建"
+   变成永久白屏（无任何补绘时机），所以失败要打日志并重试几次 */
+static bool ic_lock_retry(uint32_t timeout_ms, const char *what)
+{
+    for (int retry = 0; retry < 3; retry++) {
+        if (eeui_port_lvgl_lock(timeout_ms)) return true;
+        ESP_LOGW(TAG, "%s LVGL 锁获取失败（第 %d 次，%lums 超时）",
+                 what, retry + 1, (unsigned long)timeout_ms);
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    return false;
+}
+
+/* 对讲页是否已创建（供 intercom 任务做首帧丢失自愈） */
+extern "C" bool eeui_port_intercom_visible(void)
+{
+    return s_ic_root != NULL;
+}
+
+#define IC_ROW_MAX 8
+#define IC_TITLE_Y 26
+#define IC_SUB_Y   58
+#define IC_ROW_Y0  76
+#define IC_ROW_H   25
+#define IC_ROW_STEP 27
+#define IC_AV_SIZE 21
+
+static void ic_ensure_locked(void)
+{
+    if (s_ic_root != NULL && lv_obj_is_valid(s_ic_root)) return;
+
+    s_ic_root = lv_obj_create(lv_scr_act());
+    lv_obj_remove_style_all(s_ic_root);
+    lv_obj_set_pos(s_ic_root, 0, 0);
+    lv_obj_set_size(s_ic_root, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_style_bg_color(s_ic_root, lv_color_hex(0x0E1620), 0);
+    lv_obj_set_style_bg_opa(s_ic_root, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(s_ic_root, LV_OBJ_FLAG_SCROLLABLE);
+
+    s_ic_title = lv_label_create(s_ic_root);
+    lv_obj_set_width(s_ic_title, 236);
+    lv_obj_set_pos(s_ic_title, 2, IC_TITLE_Y);
+    lv_obj_set_style_text_align(s_ic_title, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(s_ic_title, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_color(s_ic_title, lv_color_hex(0x4ECDC4), 0);
+
+    s_ic_sub = lv_label_create(s_ic_root);
+    lv_obj_set_width(s_ic_sub, 236);
+    lv_obj_set_pos(s_ic_sub, 2, IC_SUB_Y);
+    lv_obj_set_style_text_align(s_ic_sub, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(s_ic_sub, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_color(s_ic_sub, lv_color_hex(0xC9D8DE), 0);
+    lv_obj_add_flag(s_ic_sub, LV_OBJ_FLAG_HIDDEN);
+
+    for (int i = 0; i < IC_ROW_MAX; i++) {
+        /* 行容器：承载头像 + 名字 + 在线状态，选中时描薄荷色焦点环 */
+        lv_obj_t *row = lv_obj_create(s_ic_root);
+        lv_obj_remove_style_all(row);
+        lv_obj_set_pos(row, 10, IC_ROW_Y0 + i * IC_ROW_STEP);
+        lv_obj_set_size(row, 220, IC_ROW_H);
+        lv_obj_set_style_radius(row, 8, 0);
+        lv_obj_set_style_bg_color(row, lv_color_hex(0x14343B), 0);
+        lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(row, 0, 0);
+        lv_obj_set_style_border_color(row, lv_color_hex(0x4ECDC4), 0);
+        lv_obj_set_style_pad_all(row, 0, 0);
+        lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(row, LV_OBJ_FLAG_HIDDEN);
+        s_ic_rows[i] = row;
+
+        /* 圆形首字头像：底色沿用通话页头像的深青，字用白色 */
+        lv_obj_t *av = lv_obj_create(row);
+        lv_obj_remove_style_all(av);
+        lv_obj_set_pos(av, 5, (IC_ROW_H - IC_AV_SIZE) / 2);
+        lv_obj_set_size(av, IC_AV_SIZE, IC_AV_SIZE);
+        lv_obj_set_style_radius(av, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(av, lv_color_hex(0x2C6E7F), 0);
+        lv_obj_set_style_bg_opa(av, LV_OPA_COVER, 0);
+        lv_obj_clear_flag(av, LV_OBJ_FLAG_SCROLLABLE);
+        s_ic_row_av[i] = av;
+
+        lv_obj_t *avtxt = lv_label_create(av);
+        lv_obj_align(avtxt, LV_ALIGN_CENTER, 0, 0);
+        lv_obj_set_style_text_font(avtxt, &font_puhui_16_4, 0);
+        lv_obj_set_style_text_color(avtxt, lv_color_hex(0xFFFFFF), 0);
+        lv_label_set_text(avtxt, "");
+        s_ic_row_av_txt[i] = avtxt;
+
+        lv_obj_t *nm = lv_label_create(row);
+        lv_obj_set_pos(nm, 33, (IC_ROW_H - 18) / 2);
+        lv_obj_set_width(nm, 112);
+        lv_obj_set_style_text_font(nm, &font_puhui_16_4, 0);
+        lv_obj_set_style_text_color(nm, lv_color_hex(0xEAF6F3), 0);
+        lv_label_set_long_mode(nm, LV_LABEL_LONG_DOT);
+        lv_label_set_text(nm, "");
+        s_ic_row_name[i] = nm;
+
+        lv_obj_t *st = lv_label_create(row);
+        lv_obj_set_pos(st, 152, (IC_ROW_H - 18) / 2);
+        lv_obj_set_width(st, 63);
+        lv_obj_set_style_text_align(st, LV_TEXT_ALIGN_RIGHT, 0);
+        lv_obj_set_style_text_font(st, &font_puhui_16_4, 0);
+        lv_obj_set_style_text_color(st, lv_color_hex(0x7A8A93), 0);
+        lv_label_set_text(st, "");
+        s_ic_row_state[i] = st;
+    }
+
+    s_ic_empty = lv_label_create(s_ic_root);
+    lv_obj_set_width(s_ic_empty, 224);
+    lv_obj_set_pos(s_ic_empty, 8, IC_ROW_Y0 + 4);
+    lv_obj_set_style_text_font(s_ic_empty, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_color(s_ic_empty, lv_color_hex(0x8FA6B2), 0);
+    lv_obj_add_flag(s_ic_empty, LV_OBJ_FLAG_HIDDEN);
+
+    s_ic_hint = lv_label_create(s_ic_root);
+    lv_obj_set_width(s_ic_hint, 236);
+    lv_obj_set_pos(s_ic_hint, 2, 214);
+    lv_obj_set_style_text_align(s_ic_hint, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(s_ic_hint, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_color(s_ic_hint, lv_color_hex(0x8FA6B2), 0);
+
+    /* ---- 电话风格页对象（通话/来电/呼叫时显示，列表页隐藏）---- */
+    s_ic_avatar = lv_obj_create(s_ic_root);
+    lv_obj_remove_style_all(s_ic_avatar);
+    lv_obj_set_size(s_ic_avatar, 88, 88);
+    lv_obj_align(s_ic_avatar, LV_ALIGN_TOP_MID, 0, 42);
+    lv_obj_set_style_radius(s_ic_avatar, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(s_ic_avatar, lv_color_hex(0x2C6E7F), 0);
+    lv_obj_set_style_bg_opa(s_ic_avatar, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_ic_avatar, 3, 0);
+    lv_obj_set_style_border_color(s_ic_avatar, lv_color_hex(0x4ECDC4), 0);
+    lv_obj_clear_flag(s_ic_avatar, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_ic_avatar, LV_OBJ_FLAG_HIDDEN);
+
+    s_ic_avatar_txt = lv_label_create(s_ic_avatar);
+    lv_obj_align(s_ic_avatar_txt, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_text_font(s_ic_avatar_txt, &font_puhui_22_4, 0);
+    lv_obj_set_style_text_color(s_ic_avatar_txt, lv_color_hex(0xFFFFFF), 0);
+    lv_label_set_text(s_ic_avatar_txt, "");
+
+    s_ic_name = lv_label_create(s_ic_root);
+    lv_obj_set_width(s_ic_name, 236);
+    lv_obj_align(s_ic_name, LV_ALIGN_TOP_MID, 0, 142);
+    lv_obj_set_style_text_align(s_ic_name, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(s_ic_name, &font_puhui_22_4, 0);
+    lv_obj_set_style_text_color(s_ic_name, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_add_flag(s_ic_name, LV_OBJ_FLAG_HIDDEN);
+
+    s_ic_status = lv_label_create(s_ic_root);
+    lv_obj_set_width(s_ic_status, 236);
+    lv_obj_align(s_ic_status, LV_ALIGN_TOP_MID, 0, 178);
+    lv_obj_set_style_text_align(s_ic_status, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(s_ic_status, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_color(s_ic_status, lv_color_hex(0x4ECDC4), 0);
+    lv_obj_add_flag(s_ic_status, LV_OBJ_FLAG_HIDDEN);
+
+    /* ---- 文字消息编辑页文本区（列表/通话页隐藏）---- */
+    s_ic_msg_text = lv_label_create(s_ic_root);
+    lv_obj_set_pos(s_ic_msg_text, 12, 62);
+    lv_obj_set_size(s_ic_msg_text, 216, 124);
+    lv_obj_set_style_text_font(s_ic_msg_text, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_color(s_ic_msg_text, lv_color_hex(0xC9D8DE), 0);
+    lv_label_set_long_mode(s_ic_msg_text, LV_LABEL_LONG_DOT);
+    lv_obj_add_flag(s_ic_msg_text, LV_OBJ_FLAG_HIDDEN);
+}
+
+/* 名字首字符（UTF-8 安全截取，用于头像圆） */
+static void ic_avatar_first_char(const char *name, char *out, size_t out_sz)
+{
+    if (name == NULL || name[0] == '\0') {
+        snprintf(out, out_sz, "?");
+        return;
+    }
+    int cl = 1;
+    unsigned char b = (unsigned char)name[0];
+    if (b >= 0xF0) cl = 4;
+    else if (b >= 0xE0) cl = 3;
+    else if (b >= 0xC0) cl = 2;
+    if ((size_t)cl >= out_sz) cl = (int)out_sz - 1;
+    memcpy(out, name, cl);
+    out[cl] = '\0';
+}
+
+/* 头像呼吸动画（来电时开启，其他页面关闭） */
+static void ic_pulse_cb(void *var, int32_t v)
+{
+    lv_obj_t *obj = (lv_obj_t *)var;
+    if (obj && lv_obj_is_valid(obj)) lv_obj_set_style_opa(obj, (lv_opa_t)v, 0);
+}
+
+static void ic_avatar_pulse(bool on)
+{
+    if (s_ic_avatar == NULL || !lv_obj_is_valid(s_ic_avatar)) return;
+    lv_anim_del(s_ic_avatar, NULL);
+    if (!on) {
+        lv_obj_set_style_opa(s_ic_avatar, LV_OPA_COVER, 0);
+        return;
+    }
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, s_ic_avatar);
+    lv_anim_set_exec_cb(&a, ic_pulse_cb);
+    lv_anim_set_values(&a, LV_OPA_COVER, LV_OPA_50);
+    lv_anim_set_time(&a, 700);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_in_out);
+    lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+    lv_anim_start(&a);
+}
+
+/* 切换到列表/通知页时隐藏电话风格对象 */
+static void ic_hide_call_style(void)
+{
+    if (s_ic_avatar && lv_obj_is_valid(s_ic_avatar)) {
+        lv_anim_del(s_ic_avatar, NULL);
+        lv_obj_set_style_opa(s_ic_avatar, LV_OPA_COVER, 0);
+        lv_obj_add_flag(s_ic_avatar, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (s_ic_name && lv_obj_is_valid(s_ic_name))
+        lv_obj_add_flag(s_ic_name, LV_OBJ_FLAG_HIDDEN);
+    if (s_ic_status && lv_obj_is_valid(s_ic_status))
+        lv_obj_add_flag(s_ic_status, LV_OBJ_FLAG_HIDDEN);
+    if (s_ic_msg_text && lv_obj_is_valid(s_ic_msg_text))
+        lv_obj_add_flag(s_ic_msg_text, LV_OBJ_FLAG_HIDDEN);
+}
+
+extern "C" void eeui_port_show_intercom_list(const char *title, const char *const *names,
+                                             const bool *online, int count, int selected)
+{
+    if (!ic_lock_retry(300, "对讲列表渲染")) return;
+    ic_ensure_locked();
+    if (s_ic_root == NULL) {
+        eeui_port_lvgl_unlock();
+        return;
+    }
+
+    lv_label_set_text(s_ic_title, title ? title : "好友");
+    lv_obj_add_flag(s_ic_sub, LV_OBJ_FLAG_HIDDEN);
+    lv_label_set_text(s_ic_hint, "A/B 选择   BOOT 拨号   长按 BOOT 退出");
+    ic_hide_call_style();
+
+    if (count > IC_ROW_MAX) count = IC_ROW_MAX;
+    if (count <= 0) {
+        if (s_ic_empty && lv_obj_is_valid(s_ic_empty)) {
+            lv_obj_clear_flag(s_ic_empty, LV_OBJ_FLAG_HIDDEN);
+            lv_label_set_text(s_ic_empty, "还没有好友，请在网页后台添加");
+        }
+        for (int i = 0; i < IC_ROW_MAX; i++) {
+            if (s_ic_rows[i] && lv_obj_is_valid(s_ic_rows[i]))
+                lv_obj_add_flag(s_ic_rows[i], LV_OBJ_FLAG_HIDDEN);
+        }
+    } else {
+        if (selected < 0) selected = 0;
+        if (selected >= count) selected = count - 1;
+        if (s_ic_empty && lv_obj_is_valid(s_ic_empty))
+            lv_obj_add_flag(s_ic_empty, LV_OBJ_FLAG_HIDDEN);
+        for (int i = 0; i < IC_ROW_MAX; i++) {
+            lv_obj_t *row = s_ic_rows[i];
+            if (row == NULL || !lv_obj_is_valid(row)) continue;
+            if (i >= count) {
+                lv_obj_add_flag(row, LV_OBJ_FLAG_HIDDEN);
+                continue;
+            }
+            bool sel = (i == selected);
+            bool on = online && online[i];
+
+            /* 首字头像：拿不到名字时用 "?"，MAC 兜底由上层保证 */
+            char first[5];
+            ic_avatar_first_char(names && names[i] ? names[i] : "", first, sizeof(first));
+            if (s_ic_row_av_txt[i] && lv_obj_is_valid(s_ic_row_av_txt[i]))
+                lv_label_set_text(s_ic_row_av_txt[i], first);
+
+            if (s_ic_row_av[i] && lv_obj_is_valid(s_ic_row_av[i])) {
+                lv_obj_set_style_bg_color(s_ic_row_av[i],
+                                          lv_color_hex(sel ? 0x4ECDC4 : 0x2C6E7F), 0);
+            }
+            if (s_ic_row_name[i] && lv_obj_is_valid(s_ic_row_name[i])) {
+                lv_label_set_text(s_ic_row_name[i],
+                                  names && names[i] ? names[i] : "设备");
+                lv_obj_set_style_text_color(
+                    s_ic_row_name[i],
+                    lv_color_hex(sel ? 0xFFFFFF : (on ? 0xEAF6F3 : 0x7A8A93)), 0);
+            }
+            if (s_ic_row_state[i] && lv_obj_is_valid(s_ic_row_state[i])) {
+                lv_label_set_text(s_ic_row_state[i], on ? "在线" : "离线");
+                lv_obj_set_style_text_color(
+                    s_ic_row_state[i],
+                    lv_color_hex(on ? (sel ? 0x9FF0E6 : 0x4ECDC4) : 0x6F7C85), 0);
+            }
+
+            /* 焦点环与行底色跟随选中行，行高变化后依然对齐 */
+            lv_obj_set_style_bg_opa(row, sel ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+            lv_obj_set_style_border_width(row, sel ? 1 : 0, 0);
+            lv_obj_clear_flag(row, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+
+    lv_obj_move_foreground(s_ic_root);
+    eeui_port_lvgl_unlock();
+}
+
+extern "C" void eeui_port_show_intercom_status(const char *title, const char *subtitle)
+{
+    if (!ic_lock_retry(300, "对讲状态页渲染")) return;
+    ic_ensure_locked();
+    if (s_ic_root == NULL) {
+        eeui_port_lvgl_unlock();
+        return;
+    }
+
+    lv_label_set_text(s_ic_title, title ? title : "");
+    lv_label_set_text(s_ic_sub, subtitle ? subtitle : "");
+    lv_obj_clear_flag(s_ic_sub, LV_OBJ_FLAG_HIDDEN);
+    for (int i = 0; i < IC_ROW_MAX; i++) {
+        if (s_ic_rows[i] && lv_obj_is_valid(s_ic_rows[i]))
+            lv_obj_add_flag(s_ic_rows[i], LV_OBJ_FLAG_HIDDEN);
+    }
+    if (s_ic_empty && lv_obj_is_valid(s_ic_empty))
+        lv_obj_add_flag(s_ic_empty, LV_OBJ_FLAG_HIDDEN);
+    ic_hide_call_style();
+    if (s_ic_msg_text && lv_obj_is_valid(s_ic_msg_text))
+        lv_obj_add_flag(s_ic_msg_text, LV_OBJ_FLAG_HIDDEN);
+    lv_label_set_text(s_ic_hint, "短按 BOOT 操作   长按 BOOT 退出");
+    lv_obj_move_foreground(s_ic_root);
+    eeui_port_lvgl_unlock();
+}
+
+extern "C" void eeui_port_show_intercom_menu(const char *const *items, int count, int selected)
+{
+    if (!ic_lock_retry(300, "对讲菜单渲染")) return;
+    ic_ensure_locked();
+    if (s_ic_root == NULL) {
+        eeui_port_lvgl_unlock();
+        return;
+    }
+
+    lv_label_set_text(s_ic_title, "选择操作");
+    lv_obj_add_flag(s_ic_sub, LV_OBJ_FLAG_HIDDEN);
+    lv_label_set_text(s_ic_hint, "A/B 选择   BOOT 确认   长按退出");
+    ic_hide_call_style();
+    if (s_ic_msg_text && lv_obj_is_valid(s_ic_msg_text))
+        lv_obj_add_flag(s_ic_msg_text, LV_OBJ_FLAG_HIDDEN);
+
+    if (count > IC_ROW_MAX) count = IC_ROW_MAX;
+    if (selected < 0) selected = 0;
+    if (selected >= count) selected = count - 1;
+    for (int i = 0; i < IC_ROW_MAX; i++) {
+        lv_obj_t *row = s_ic_rows[i];
+        if (row == NULL || !lv_obj_is_valid(row)) continue;
+        if (i >= count) {
+            lv_obj_add_flag(row, LV_OBJ_FLAG_HIDDEN);
+            continue;
+        }
+        bool sel = (i == selected);
+        char first[5];
+        ic_avatar_first_char(items && items[i] ? items[i] : "", first, sizeof(first));
+        if (s_ic_row_av_txt[i] && lv_obj_is_valid(s_ic_row_av_txt[i]))
+            lv_label_set_text(s_ic_row_av_txt[i], first);
+        if (s_ic_row_av[i] && lv_obj_is_valid(s_ic_row_av[i])) {
+            lv_obj_set_style_bg_color(s_ic_row_av[i],
+                                      lv_color_hex(sel ? 0x4ECDC4 : 0x2C6E7F), 0);
+        }
+        if (s_ic_row_name[i] && lv_obj_is_valid(s_ic_row_name[i])) {
+            lv_label_set_text(s_ic_row_name[i], items && items[i] ? items[i] : "");
+            lv_obj_set_style_text_color(s_ic_row_name[i],
+                                        lv_color_hex(sel ? 0xFFFFFF : 0xEAF6F3), 0);
+        }
+        /* 菜单项不显示在线状态列 */
+        if (s_ic_row_state[i] && lv_obj_is_valid(s_ic_row_state[i]))
+            lv_label_set_text(s_ic_row_state[i], "");
+        lv_obj_set_style_bg_opa(row, sel ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(row, sel ? 1 : 0, 0);
+        lv_obj_clear_flag(row, LV_OBJ_FLAG_HIDDEN);
+    }
+    lv_obj_move_foreground(s_ic_root);
+    eeui_port_lvgl_unlock();
+}
+
+extern "C" void eeui_port_show_intercom_msg(const char *title, const char *text, const char *hint)
+{
+    if (!ic_lock_retry(300, "消息页渲染")) return;
+    ic_ensure_locked();
+    if (s_ic_root == NULL) {
+        eeui_port_lvgl_unlock();
+        return;
+    }
+
+    lv_label_set_text(s_ic_title, title ? title : "发消息");
+    lv_obj_add_flag(s_ic_sub, LV_OBJ_FLAG_HIDDEN);
+    ic_hide_call_style();
+    for (int i = 0; i < IC_ROW_MAX; i++) {
+        if (s_ic_rows[i] && lv_obj_is_valid(s_ic_rows[i]))
+            lv_obj_add_flag(s_ic_rows[i], LV_OBJ_FLAG_HIDDEN);
+    }
+    if (s_ic_empty && lv_obj_is_valid(s_ic_empty))
+        lv_obj_add_flag(s_ic_empty, LV_OBJ_FLAG_HIDDEN);
+
+    if (s_ic_msg_text && lv_obj_is_valid(s_ic_msg_text)) {
+        lv_label_set_text(s_ic_msg_text,
+                          (text && text[0]) ? text : "（还没说话）");
+        lv_obj_clear_flag(s_ic_msg_text, LV_OBJ_FLAG_HIDDEN);
+    }
+    lv_label_set_text(s_ic_hint, hint ? hint : "");
+    lv_obj_move_foreground(s_ic_root);
+    eeui_port_lvgl_unlock();
+}
+
+extern "C" void eeui_port_show_intercom_call(const char *status, const char *name,
+                                             const char *hint, bool pulse)
+{
+    if (!ic_lock_retry(300, "对讲电话页渲染")) return;
+    ic_ensure_locked();
+    if (s_ic_root == NULL || s_ic_avatar == NULL || !lv_obj_is_valid(s_ic_avatar)) {
+        eeui_port_lvgl_unlock();
+        return;
+    }
+
+    /* 列表/通知对象全部隐藏 */
+    lv_obj_add_flag(s_ic_title, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(s_ic_sub, LV_OBJ_FLAG_HIDDEN);
+    for (int i = 0; i < IC_ROW_MAX; i++) {
+        if (s_ic_rows[i] && lv_obj_is_valid(s_ic_rows[i]))
+            lv_obj_add_flag(s_ic_rows[i], LV_OBJ_FLAG_HIDDEN);
+    }
+    if (s_ic_empty && lv_obj_is_valid(s_ic_empty))
+        lv_obj_add_flag(s_ic_empty, LV_OBJ_FLAG_HIDDEN);
+
+    /* 头像圆 + 名字首字 */
+    char first[5];
+    ic_avatar_first_char(name, first, sizeof(first));
+    lv_label_set_text(s_ic_avatar_txt, first);
+    lv_obj_clear_flag(s_ic_avatar, LV_OBJ_FLAG_HIDDEN);
+    ic_avatar_pulse(pulse);
+
+    /* 大名字 */
+    lv_label_set_text(s_ic_name, (name && name[0]) ? name : "好友");
+    lv_obj_clear_flag(s_ic_name, LV_OBJ_FLAG_HIDDEN);
+
+    /* 状态行（来电=绿色，其余青色） */
+    lv_label_set_text(s_ic_status, status ? status : "");
+    lv_obj_set_style_text_color(s_ic_status,
+                                lv_color_hex(pulse ? 0x5AD07A : 0x4ECDC4), 0);
+    lv_obj_clear_flag(s_ic_status, LV_OBJ_FLAG_HIDDEN);
+
+    lv_label_set_text(s_ic_hint, hint ? hint : "");
+    lv_obj_move_foreground(s_ic_root);
+    eeui_port_lvgl_unlock();
+}
+
+/* 对讲页周期性置顶：来电/通话期间后台表情、状态文字会把对象提到前台，
+   弹窗会被盖住。这里只做最轻量的 z-order 修正。 */
+extern "C" void eeui_port_raise_intercom(void)
+{
+    if (s_ic_root == NULL) return;
+    if (!ic_lock_retry(100, "对讲页置顶")) return;
+    if (s_ic_root && lv_obj_is_valid(s_ic_root)) {
+        lv_obj_t *scr = lv_scr_act();
+        uint32_t n = lv_obj_get_child_count(scr);
+        if (n > 0 && lv_obj_get_child(scr, n - 1) != s_ic_root) {
+            lv_obj_move_foreground(s_ic_root);
+            ESP_LOGI("eeui_port", "对讲页被其它 UI 覆盖，已重新置顶");
+        }
+    }
+    eeui_port_lvgl_unlock();
+}
+
+extern "C" void eeui_port_hide_intercom(void){
+    if (!ic_lock_retry(300, "对讲页隐藏")) return;
+    if (s_ic_root && lv_obj_is_valid(s_ic_root)) {
+        lv_obj_del(s_ic_root);
+    }
+    s_ic_root = NULL;
+    s_ic_title = NULL;
+    s_ic_sub = NULL;
+    s_ic_hint = NULL;
+    for (int i = 0; i < IC_ROW_MAX; i++) s_ic_rows[i] = NULL;
+    for (int i = 0; i < IC_ROW_MAX; i++) {
+        s_ic_row_av[i] = NULL;
+        s_ic_row_av_txt[i] = NULL;
+        s_ic_row_name[i] = NULL;
+        s_ic_row_state[i] = NULL;
+    }
+    s_ic_empty = NULL;
+    s_ic_avatar = NULL;
+    s_ic_avatar_txt = NULL;
+    s_ic_name = NULL;
+    s_ic_status = NULL;
+    s_ic_msg_text = NULL;
+    /* 聊天页是 s_ic_root 的子对象，随父对象一起删掉了，指针必须同步清空 */
+    s_chat_root = NULL;
+    s_chat_list = NULL;
+    s_chat_input_label = NULL;
+    eeui_port_lvgl_unlock();
+}
+
+// ==================== 未接来电全局弹窗 ====================
+// 覆盖在当前界面之上（AI 聊天 / 菜单 / 游戏 / 电子书 / 设置都适用），
+// 关闭时只销毁自己，不改变底层界面。视觉沿用对讲的深色 + 薄荷色语言，
+// 但主体用红色感叹号强调“未接”。
+static lv_obj_t *s_missed_root = NULL;
+static lv_obj_t *s_missed_title = NULL;
+static lv_obj_t *s_missed_name = NULL;
+static volatile bool s_missed_visible = false;
+
+extern "C" bool eeui_port_missed_call_visible(void)
+{
+    return s_missed_visible;
+}
+
+static void missed_panel_raise_unlocked(void)
+{
+    if (s_missed_root && lv_obj_is_valid(s_missed_root)) {
+        lv_obj_move_foreground(s_missed_root);
+    }
+}
+
+extern "C" void eeui_port_show_missed_call(const char *name, int count)
+{
+    /* OTA 升级页优先级最高：升级期间不叠未接弹窗，避免两个全屏层抢屏 */
+    if (s_ota_visible) return;
+    s_missed_hide_pending = false;   /* 重新显示：取消尚未执行的补删 */
+    if (!ic_lock_retry(300, "未接来电弹窗渲染")) return;
+
+    /* 已存在则只更新内容（同一个人重复未接合并成一条，不叠窗口） */
+    if (s_missed_root != NULL && lv_obj_is_valid(s_missed_root)) {
+        if (s_missed_title && lv_obj_is_valid(s_missed_title)) {
+            char t[32];
+            if (count > 1) snprintf(t, sizeof(t), "未接电话 ×%d", count);
+            else snprintf(t, sizeof(t), "未接电话");
+            lv_label_set_text(s_missed_title, t);
+        }
+        if (s_missed_name && lv_obj_is_valid(s_missed_name)) {
+            lv_label_set_text(s_missed_name, (name && name[0]) ? name : "未知来电");
+        }
+        lv_obj_move_foreground(s_missed_root);
+    } else {
+        s_missed_root = lv_obj_create(lv_scr_act());
+        lv_obj_remove_style_all(s_missed_root);
+        lv_obj_set_pos(s_missed_root, 0, 0);
+        lv_obj_set_size(s_missed_root, LV_PCT(100), LV_PCT(100));
+        lv_obj_set_style_bg_color(s_missed_root, lv_color_hex(0x0B1118), 0);
+        lv_obj_set_style_bg_opa(s_missed_root, LV_OPA_70, 0);
+        lv_obj_clear_flag(s_missed_root, LV_OBJ_FLAG_SCROLLABLE);
+
+        /* 卡片：与设置页/对讲页同一套深色卡片风格 */
+        lv_obj_t *card = lv_obj_create(s_missed_root);
+        lv_obj_remove_style_all(card);
+        lv_obj_set_pos(card, 18, 46);
+        lv_obj_set_size(card, 204, 148);
+        lv_obj_set_style_radius(card, 14, 0);
+        lv_obj_set_style_bg_color(card, lv_color_hex(0x1B242C), 0);
+        lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(card, 2, 0);
+        lv_obj_set_style_border_color(card, lv_color_hex(0xE5484D), 0);
+        lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+        /* 红色感叹号圆 */
+        lv_obj_t *badge = lv_obj_create(card);
+        lv_obj_remove_style_all(badge);
+        lv_obj_set_pos(badge, 74, 12);
+        lv_obj_set_size(badge, 56, 56);
+        lv_obj_set_style_radius(badge, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(badge, lv_color_hex(0xE5484D), 0);
+        lv_obj_set_style_bg_opa(badge, LV_OPA_COVER, 0);
+        lv_obj_clear_flag(badge, LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_t *mark = lv_label_create(badge);
+        lv_obj_align(mark, LV_ALIGN_CENTER, 0, 1);
+        lv_label_set_text(mark, "!");
+        lv_obj_set_style_text_font(mark, &font_puhui_22_4, 0);
+        lv_obj_set_style_text_color(mark, lv_color_hex(0xFFFFFF), 0);
+
+        s_missed_title = lv_label_create(card);
+        lv_obj_set_width(s_missed_title, 180);
+        lv_obj_set_pos(s_missed_title, 12, 76);
+        lv_obj_set_style_text_align(s_missed_title, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_text_font(s_missed_title, &font_puhui_16_4, 0);
+        lv_obj_set_style_text_color(s_missed_title, lv_color_hex(0xFF7B7D), 0);
+
+        s_missed_name = lv_label_create(card);
+        lv_obj_set_width(s_missed_name, 180);
+        lv_obj_set_pos(s_missed_name, 12, 100);
+        lv_obj_set_style_text_align(s_missed_name, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_text_font(s_missed_name, &font_puhui_22_4, 0);
+        lv_obj_set_style_text_color(s_missed_name, lv_color_hex(0xFFFFFF), 0);
+
+        lv_obj_t *hint = lv_label_create(card);
+        lv_obj_set_width(hint, 180);
+        lv_obj_set_pos(hint, 12, 126);
+        lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_text_font(hint, &font_puhui_16_4, 0);
+        lv_obj_set_style_text_color(hint, lv_color_hex(0x8FA6B2), 0);
+        lv_label_set_text(hint, "按任意键关闭");
+
+        char t[32];
+        if (count > 1) snprintf(t, sizeof(t), "未接电话 ×%d", count);
+        else snprintf(t, sizeof(t), "未接电话");
+        lv_label_set_text(s_missed_title, t);
+        lv_label_set_text(s_missed_name, (name && name[0]) ? name : "未知来电");
+
+        /* 入场淡入，与来电弹窗的呼吸感保持同一节奏 */
+        lv_obj_set_style_opa(s_missed_root, LV_OPA_TRANSP, 0);
+        lv_anim_t a;
+        lv_anim_init(&a);
+        lv_anim_set_var(&a, s_missed_root);
+        lv_anim_set_exec_cb(&a, [](void *var, int32_t v) {
+            if (var && lv_obj_is_valid((lv_obj_t *)var))
+                lv_obj_set_style_opa((lv_obj_t *)var, (lv_opa_t)v, 0);
+        });
+        lv_anim_set_values(&a, LV_OPA_TRANSP, LV_OPA_COVER);
+        lv_anim_set_time(&a, 160);
+        lv_anim_start(&a);
+
+        lv_obj_move_foreground(s_missed_root);
+    }
+    s_missed_visible = true;
+    eeui_port_lvgl_unlock();
+}
+
+/* 调用方必须已持有 LVGL 锁 */
+static void missed_hide_unlocked(void)
+{
+    if (s_missed_root && lv_obj_is_valid(s_missed_root)) {
+        lv_anim_del(s_missed_root, NULL);
+        lv_obj_del(s_missed_root);
+    }
+    s_missed_root = NULL;
+    s_missed_title = NULL;
+    s_missed_name = NULL;
+    s_missed_visible = false;
+    s_missed_hide_pending = false;
+}
+
+extern "C" void eeui_port_hide_missed_call(void)
+{
+    /* 先清可见标志：该标志参与 keys_boot_owned_by_ui()，若取锁失败还留着
+       true，BOOT 会被永久判给 UI 而完全没有反应（只能重启）。 */
+    s_missed_visible = false;
+    if (s_missed_root == NULL) {
+        s_missed_hide_pending = false;
+        return;
+    }
+    if (!ic_lock_retry(300, "未接来电弹窗隐藏")) {
+        s_missed_hide_pending = true;   // 由 LVGL 任务持锁时补删对象
+        return;
+    }
+    missed_hide_unlocked();
+    eeui_port_lvgl_unlock();
+}
+
+extern "C" void eeui_port_raise_missed_call(void)
+{
+    if (s_ota_visible) return;   /* 升级页在时不让未接弹窗压上来 */
+    if (s_missed_root == NULL || !s_missed_visible) return;
+    if (!ic_lock_retry(100, "未接来电弹窗置顶")) return;
+    if (s_missed_root && lv_obj_is_valid(s_missed_root)) {
+        lv_obj_t *scr = lv_scr_act();
+        uint32_t n = lv_obj_get_child_count(scr);
+        if (n > 0 && lv_obj_get_child(scr, n - 1) != s_missed_root) {
+            lv_obj_move_foreground(s_missed_root);
+        }
+    }
+    eeui_port_lvgl_unlock();
+}
+
+// ==================== 好友文字消息全局弹窗 ====================
+// 与未接弹窗同一套机制：覆盖当前界面、任意键关闭、超时自动消失、
+// 同一人短时间重复消息合并（只更新内容不叠窗口）。视觉用薄荷色"消息"主题。
+static lv_obj_t *s_msgpopup_root = NULL;
+static lv_obj_t *s_msgpopup_name = NULL;
+static lv_obj_t *s_msgpopup_text = NULL;
+static volatile bool s_msgpopup_visible = false;
+
+extern "C" bool eeui_port_msg_popup_visible(void)
+{
+    return s_msgpopup_visible;
+}
+
+extern "C" void eeui_port_raise_msg_popup(void)
+{
+    if (s_ota_visible) return;
+    if (s_msgpopup_root == NULL || !s_msgpopup_visible) return;
+    if (!ic_lock_retry(100, "消息弹窗置顶")) return;
+    if (s_msgpopup_root && lv_obj_is_valid(s_msgpopup_root)) {
+        lv_obj_t *scr = lv_scr_act();
+        uint32_t n = lv_obj_get_child_count(scr);
+        if (n > 0 && lv_obj_get_child(scr, n - 1) != s_msgpopup_root) {
+            lv_obj_move_foreground(s_msgpopup_root);
+        }
+    }
+    eeui_port_lvgl_unlock();
+}
+
+extern "C" void eeui_port_show_msg_popup(const char *name, const char *text)
+{
+    /* OTA 升级页优先级最高；未接弹窗在场时先撤掉，避免两个全屏层叠置 */
+    if (s_ota_visible) return;
+    s_msgpopup_hide_pending = false;  /* 重新显示：取消尚未执行的补删 */
+    if (s_missed_visible) eeui_port_hide_missed_call();
+    if (!ic_lock_retry(300, "消息弹窗渲染")) return;
+
+    if (s_msgpopup_root != NULL && lv_obj_is_valid(s_msgpopup_root)) {
+        lv_obj_move_foreground(s_msgpopup_root);
+    } else {
+        s_msgpopup_root = lv_obj_create(lv_scr_act());
+        lv_obj_remove_style_all(s_msgpopup_root);
+        lv_obj_set_pos(s_msgpopup_root, 0, 0);
+        lv_obj_set_size(s_msgpopup_root, LV_PCT(100), LV_PCT(100));
+        lv_obj_set_style_bg_color(s_msgpopup_root, lv_color_hex(0x0B1118), 0);
+        lv_obj_set_style_bg_opa(s_msgpopup_root, LV_OPA_70, 0);
+        lv_obj_clear_flag(s_msgpopup_root, LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_t *card = lv_obj_create(s_msgpopup_root);
+        lv_obj_remove_style_all(card);
+        lv_obj_set_pos(card, 18, 40);
+        lv_obj_set_size(card, 204, 160);
+        lv_obj_set_style_radius(card, 14, 0);
+        lv_obj_set_style_bg_color(card, lv_color_hex(0x1B242C), 0);
+        lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(card, 2, 0);
+        lv_obj_set_style_border_color(card, lv_color_hex(0x4ECDC4), 0);
+        lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+        /* 标题 = 发送者名字（不显示「收到消息」这类消息类型占位） */
+        s_msgpopup_name = lv_label_create(card);
+        lv_obj_set_width(s_msgpopup_name, 180);
+        lv_obj_set_pos(s_msgpopup_name, 12, 16);
+        lv_obj_set_style_text_align(s_msgpopup_name, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_text_font(s_msgpopup_name, &font_puhui_22_4, 0);
+        lv_obj_set_style_text_color(s_msgpopup_name, lv_color_hex(0xFFFFFF), 0);
+
+        /* 正文 = 消息内容 */
+        s_msgpopup_text = lv_label_create(card);
+        lv_obj_set_pos(s_msgpopup_text, 12, 50);
+        lv_obj_set_size(s_msgpopup_text, 180, 72);
+        lv_obj_set_style_text_font(s_msgpopup_text, &font_puhui_16_4, 0);
+        lv_obj_set_style_text_color(s_msgpopup_text, lv_color_hex(0xC9D8DE), 0);
+        lv_label_set_long_mode(s_msgpopup_text, LV_LABEL_LONG_DOT);
+
+        lv_obj_t *hint = lv_label_create(card);
+        lv_obj_set_width(hint, 180);
+        lv_obj_set_pos(hint, 12, 132);
+        lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_text_font(hint, &font_puhui_16_4, 0);
+        lv_obj_set_style_text_color(hint, lv_color_hex(0x8FA6B2), 0);
+        lv_label_set_text(hint, "按任意键关闭");
+    }
+    /* 文本统一在这里写入：首次创建时两个 label 若未赋值会显示 LVGL 默认的 "Text" */
+    if (s_msgpopup_name && lv_obj_is_valid(s_msgpopup_name))
+        lv_label_set_text(s_msgpopup_name, (name && name[0]) ? name : "好友");
+    if (s_msgpopup_text && lv_obj_is_valid(s_msgpopup_text))
+        lv_label_set_text(s_msgpopup_text, (text && text[0]) ? text : "");
+    lv_obj_move_foreground(s_msgpopup_root);
+    s_msgpopup_visible = true;
+    eeui_port_lvgl_unlock();
+}
+
+/* 调用方必须已持有 LVGL 锁 */
+static void msgpopup_hide_unlocked(void)
+{
+    if (s_msgpopup_root && lv_obj_is_valid(s_msgpopup_root)) {
+        lv_obj_del(s_msgpopup_root);
+    }
+    s_msgpopup_root = NULL;
+    s_msgpopup_name = NULL;
+    s_msgpopup_text = NULL;
+    s_msgpopup_visible = false;
+    s_msgpopup_hide_pending = false;
+}
+
+extern "C" void eeui_port_hide_msg_popup(void)
+{
+    /* 同未接弹窗：先清标志，避免取锁失败导致 keys_boot_owned_by_ui() 永久为真 */
+    s_msgpopup_visible = false;
+    if (s_msgpopup_root == NULL) {
+        s_msgpopup_hide_pending = false;
+        return;
+    }
+    if (!ic_lock_retry(300, "消息弹窗隐藏")) {
+        s_msgpopup_hide_pending = true;
+        return;
+    }
+    msgpopup_hide_unlocked();
+    eeui_port_lvgl_unlock();
+}
+
+/* LVGL 任务持锁时补执行"取锁失败被搁置的删除动作" */
+static void ui_pending_poll_locked(void)
+{
+    if (s_missed_hide_pending) missed_hide_unlocked();
+    if (s_msgpopup_hide_pending) msgpopup_hide_unlocked();
+}
+
+// ==================== 微信风格聊天页 ====================
+// 浅灰底 (#EDEDED) + 自己右侧绿气泡 (#95EC69) + 好友左侧白气泡 + 小头像，
+// 与微信观感一致；气泡区是 LVGL flex 纵向滚动容器，自动定位到最新一条。
+// 对象指针提前声明：聊天页挂在 s_ic_root 下，eeui_port_hide_intercom() 删父对象后要同步清空。
+
+/* 头像（24px 圆）：微信布局——好友头像在气泡左，自己头像在气泡右 */
+static void chat_build_avatar(lv_obj_t *row, bool mine)
+{
+    lv_obj_t *av = lv_obj_create(row);
+    lv_obj_remove_style_all(av);
+    lv_obj_set_size(av, 24, 24);
+    lv_obj_set_style_radius(av, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(av, lv_color_hex(mine ? 0x8BC34A : 0x4ECDC4), 0);
+    lv_obj_set_style_bg_opa(av, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(av, LV_OBJ_FLAG_SCROLLABLE);
+}
+
+static void chat_build_bubble(lv_obj_t *parent, const eeui_chat_bubble_t *item)
+{
+    /* 行：头像 + 气泡；自己的行右对齐（微信布局） */
+    lv_obj_t *row = lv_obj_create(parent);
+    lv_obj_remove_style_all(row);
+    lv_obj_set_size(row, 228, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row,
+                          item->mine ? LV_FLEX_ALIGN_END : LV_FLEX_ALIGN_START,
+                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(row, 6, 0);
+
+    /* 好友消息：头像在左，先建头像 */
+    if (!item->mine) {
+        chat_build_avatar(row, false);
+    }
+
+    /* 气泡：宽度贴内容、最长 150px 换行；固定 content 尺寸防止被默认样式撑大 */
+    lv_obj_t *bubble = lv_obj_create(row);
+    lv_obj_remove_style_all(bubble);
+    lv_obj_set_size(bubble, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_style_radius(bubble, 8, 0);
+    lv_obj_set_style_bg_color(bubble, lv_color_hex(item->mine ? 0x95EC69 : 0xFFFFFF), 0);
+    lv_obj_set_style_bg_opa(bubble, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_all(bubble, 6, 0);
+    lv_obj_clear_flag(bubble, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *lab = lv_label_create(bubble);
+    lv_label_set_long_mode(lab, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(lab, LV_SIZE_CONTENT);
+    lv_obj_set_style_max_width(lab, 150, 0);
+    lv_obj_set_style_text_font(lab, &font_puhui_16_4, 0);
+    lv_obj_set_style_text_color(lab, lv_color_hex(item->failed ? 0xB03A2E : 0x1A1A1A), 0);
+    if (item->failed) {
+        /* 未送达：正文后追加红色标记，气泡保留不丢 */
+        static char failed_buf[384];
+        snprintf(failed_buf, sizeof(failed_buf), "%s\n（未送达）", item->text ? item->text : "");
+        lv_label_set_text(lab, failed_buf);
+    } else {
+        lv_label_set_text(lab, item->text ? item->text : "");
+    }
+
+    /* 自己的消息：头像在右，后建头像 */
+    if (item->mine) {
+        chat_build_avatar(row, true);
+    }
+}
+
+extern "C" void eeui_port_show_intercom_chat(const char *title,
+                                             const eeui_chat_bubble_t *items,
+                                             int count, const char *input_text,
+                                             const char *hint)
+{
+    if (!ic_lock_retry(300, "聊天页渲染")) {
+        return;
+    }
+
+    if (s_chat_root == NULL || !lv_obj_is_valid(s_chat_root)) {
+        /* 关键：聊天页必须挂在对讲根容器内部。
+           对讲任务每 500ms 会把 s_ic_root 提到屏幕最前（防表情/状态文字覆盖），
+           若聊天页是屏幕级兄弟对象，会被这次置顶永久盖住 → 表现为"白闪后卡死"。 */
+        ic_ensure_locked();
+        if (s_ic_root == NULL) {
+            eeui_port_lvgl_unlock();
+            return;
+        }
+        s_chat_root = lv_obj_create(s_ic_root);
+        lv_obj_remove_style_all(s_chat_root);
+        lv_obj_set_pos(s_chat_root, 0, 0);
+        lv_obj_set_size(s_chat_root, LV_PCT(100), LV_PCT(100));
+        lv_obj_set_style_bg_color(s_chat_root, lv_color_hex(0xD9D9D9), 0);
+        lv_obj_set_style_bg_opa(s_chat_root, LV_OPA_COVER, 0);
+        lv_obj_clear_flag(s_chat_root, LV_OBJ_FLAG_SCROLLABLE);
+
+        /* 顶部标题栏（微信白底黑字） */
+        lv_obj_t *bar = lv_obj_create(s_chat_root);
+        lv_obj_remove_style_all(bar);
+        lv_obj_set_pos(bar, 0, 0);
+        lv_obj_set_size(bar, 240, 26);
+        lv_obj_set_style_bg_color(bar, lv_color_hex(0xF7F7F7), 0);
+        lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+        lv_obj_clear_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_t *t = lv_label_create(bar);
+        lv_obj_set_width(t, 240);
+        lv_obj_set_style_text_align(t, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_text_font(t, &font_puhui_16_4, 0);
+        lv_obj_set_style_text_color(t, lv_color_hex(0x1A1A1A), 0);
+        lv_label_set_text(t, title ? title : "聊天");
+        lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 5);
+
+        /* 气泡滚动区 */
+        s_chat_list = lv_obj_create(s_chat_root);
+        lv_obj_remove_style_all(s_chat_list);
+        lv_obj_set_pos(s_chat_list, 0, 28);
+        lv_obj_set_size(s_chat_list, 240, 166);
+        lv_obj_set_flex_flow(s_chat_list, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_flex_align(s_chat_list, LV_FLEX_ALIGN_START,
+                              LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+        lv_obj_set_style_pad_all(s_chat_list, 6, 0);
+        lv_obj_set_style_pad_row(s_chat_list, 8, 0);
+        lv_obj_add_flag(s_chat_list, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_scroll_dir(s_chat_list, LV_DIR_VER);
+        lv_obj_set_scrollbar_mode(s_chat_list, LV_SCROLLBAR_MODE_OFF);
+
+        /* 底部输入条（微信白底圆角）：提示行已移除，输入条下移独立占位 */
+        lv_obj_t *input = lv_obj_create(s_chat_root);
+        lv_obj_remove_style_all(input);
+        lv_obj_set_pos(input, 6, 198);
+        lv_obj_set_size(input, 228, 32);
+        lv_obj_set_style_radius(input, 10, 0);
+        lv_obj_set_style_bg_color(input, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_bg_opa(input, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(input, 1, 0);
+        lv_obj_set_style_border_color(input, lv_color_hex(0xCFCFCF), 0);
+        lv_obj_clear_flag(input, LV_OBJ_FLAG_SCROLLABLE);
+        s_chat_input_label = lv_label_create(input);
+        lv_obj_set_width(s_chat_input_label, 214);
+        lv_label_set_long_mode(s_chat_input_label, LV_LABEL_LONG_DOT);
+        lv_obj_set_style_text_font(s_chat_input_label, &font_puhui_16_4, 0);
+        lv_obj_set_style_text_color(s_chat_input_label, lv_color_hex(0x333333), 0);
+        lv_obj_align(s_chat_input_label, LV_ALIGN_LEFT_MID, 6, 0);
+    }
+
+    /* 重建气泡列表 */
+    lv_obj_clean(s_chat_list);
+    if (count <= 0) {
+        lv_obj_t *empty = lv_label_create(s_chat_list);
+        lv_label_set_text(empty, "暂无聊天记录");
+        lv_obj_set_style_text_font(empty, &font_puhui_16_4, 0);
+        lv_obj_set_style_text_color(empty, lv_color_hex(0xAAAAAA), 0);
+    } else {
+        int n = count;
+        for (int i = 0; i < n; i++) {
+            chat_build_bubble(s_chat_list, &items[i]);
+        }
+    }
+    /* 定位到最新一条（底部） */
+    lv_obj_update_layout(s_chat_list);
+    lv_obj_scroll_to_y(s_chat_list, LV_COORD_MAX, LV_ANIM_OFF);
+
+    if (s_chat_input_label && lv_obj_is_valid(s_chat_input_label)) {
+        lv_label_set_text(s_chat_input_label,
+                          (input_text && input_text[0]) ? input_text : "按 BOOT 说话");
+    }
+    /* hint 参数保留仅为接口兼容：操作说明不再常驻显示（交互靠界面自解释） */
+    (void)hint;
+    lv_obj_move_foreground(s_chat_root);
+    eeui_port_lvgl_unlock();
+}
+
+extern "C" void eeui_port_hide_intercom_chat(void)
+{
+    if (!ic_lock_retry(300, "聊天页关闭")) return;
+    if (s_chat_root && lv_obj_is_valid(s_chat_root)) {
+        lv_obj_del(s_chat_root);
+    }
+    s_chat_root = NULL;
+    s_chat_list = NULL;
+    s_chat_input_label = NULL;
+    eeui_port_lvgl_unlock();
+}
+
+extern "C" void eeui_port_chat_scroll(int dir)
+{
+    if (!s_chat_root || !lv_obj_is_valid(s_chat_root) ||
+        !s_chat_list || !lv_obj_is_valid(s_chat_list)) return;
+    if (!ic_lock_retry(100, "聊天页滚动")) return;
+    if (s_chat_list && lv_obj_is_valid(s_chat_list)) {
+        lv_obj_scroll_by(s_chat_list, 0, dir > 0 ? 110 : -110, LV_ANIM_OFF);
+    }
+    eeui_port_lvgl_unlock();
 }

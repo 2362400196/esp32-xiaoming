@@ -245,7 +245,7 @@ Pipeline 在 `pipeline.run` 中编排两层记忆，使每次推理都能利用�
 
 ## 记忆工具
 
-`builtin_tools.py` 暴露 5 个**记忆相关**内置工具，供 LLM 在对话中按需操作长期记忆。所有工具通过 `tool_manager` 访问对应设备的 `LongTermMemoryService` 实例。
+记忆工具由 **`memory` 插件**（`src/plugins/memory/plugin.py`）以 `@tool()` 注册，共 5 个，供 LLM 在对话中按需操作长期记忆。插件内通过 `tool_manager` 拿到对应设备的 `LongTermMemoryService` 实例，因此工具调用与 `auto_extract` 路径行为一致。
 
 | 工具名 | 参数 | 职责 |
 |---|---|---|

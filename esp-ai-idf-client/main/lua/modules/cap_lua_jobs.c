@@ -15,9 +15,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "board_compat.h"
 #include "cJSON.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"  /* xTaskCreatePinnedToCoreWithCaps */
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "lua_runtime.h"
@@ -40,10 +43,35 @@ typedef struct {
     TaskHandle_t task;
     uint32_t timeout_ms;
     char *args_json;
-    char output[CAP_LUA_JOB_OUTPUT_SIZE];
+    char *output;   /* 2KB 输出缓冲放 PSRAM，避免 4×2KB 常驻内部 RAM */
 } cap_lua_job_t;
 
 static cap_lua_job_t s_jobs[CAP_LUA_JOBS_MAX];
+
+/* 每个槽位的输出缓冲按需分配（优先 PSRAM，失败回退内部），槽位复用时保留 */
+static char *job_output_ensure(cap_lua_job_t *job)
+{
+    if (job->output == NULL) {
+        job->output = heap_caps_malloc(CAP_LUA_JOB_OUTPUT_SIZE,
+                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (job->output == NULL) {
+            job->output = heap_caps_malloc(CAP_LUA_JOB_OUTPUT_SIZE,
+                                           MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        }
+        if (job->output) job->output[0] = '\0';
+    }
+    return job->output;
+}
+
+/* 清空槽位字段但保留已分配的输出缓冲（避免 memset 丢失指针造成泄漏） */
+static void job_slot_reset(cap_lua_job_t *job)
+{
+    char *saved = job->output;
+    memset(job, 0, sizeof(*job));
+    job->output = saved;
+    job_output_ensure(job);
+    if (job->output) job->output[0] = '\0';
+}
 static SemaphoreHandle_t s_jobs_mutex;
 static uint32_t s_job_seq = 0;
 
@@ -107,18 +135,22 @@ static void cap_lua_job_task(void *arg)
         job->status = CAP_LUA_JOB_STOPPED;
     } else {
         job->status = CAP_LUA_JOB_RUNNING;
-        err = lua_runtime_run_file(job->path,
-                                   job->args_json,
-                                   job->timeout_ms,
-                                   job->output,
-                                   sizeof(job->output));
-
-        if (job->stop_requested) {
-            job->status = CAP_LUA_JOB_STOPPED;
-        } else if (err == ESP_OK) {
-            job->status = CAP_LUA_JOB_DONE;
-        } else {
+        char *out = job_output_ensure(job);
+        if (out == NULL) {
             job->status = CAP_LUA_JOB_FAILED;
+        } else {
+            err = lua_runtime_run_file(job->path,
+                                       job->args_json,
+                                       job->timeout_ms,
+                                       out,
+                                       CAP_LUA_JOB_OUTPUT_SIZE);
+            if (job->stop_requested) {
+                job->status = CAP_LUA_JOB_STOPPED;
+            } else if (err == ESP_OK) {
+                job->status = CAP_LUA_JOB_DONE;
+            } else {
+                job->status = CAP_LUA_JOB_FAILED;
+            }
         }
     }
 
@@ -200,7 +232,7 @@ esp_err_t cap_lua_run_script_async(const char *path,
     }
 
     job = &s_jobs[slot];
-    memset(job, 0, sizeof(*job));
+    job_slot_reset(job);
     job->in_use = true;
     job->status = CAP_LUA_JOB_QUEUED;
     job->timeout_ms = timeout_ms;
@@ -216,12 +248,25 @@ esp_err_t cap_lua_run_script_async(const char *path,
         job->args_json = strdup(args_json);
     }
 
-    BaseType_t ok = xTaskCreate(cap_lua_job_task, "lua_job", CAP_LUA_JOB_STACK_SIZE,
-                                job, tskIDLE_PRIORITY + 2, &job->task);
+    /* 栈优先放内部 RAM：Lua 作业同样可能写 SPIFFS/NVS，PSRAM 栈会触发
+       esp_task_stack_is_sane_cache_disabled 断言重启；内部连续块不足时
+       回退 PSRAM 栈，保证异步作业功能不因内存布局变化而失效 */
+    BaseType_t ok = xTaskCreatePinnedToCore(cap_lua_job_task, "lua_job",
+                                            CAP_LUA_JOB_STACK_SIZE, job,
+                                            tskIDLE_PRIORITY + 2, &job->task,
+                                            BOARD_TASK_CORE_0);
+    if (ok != pdPASS) {
+        ESP_LOGW(TAG, "内部栈不足，lua_job 回退 PSRAM 栈（Lua 写 flash 有风险）");
+        ok = xTaskCreatePinnedToCoreWithCaps(cap_lua_job_task, "lua_job",
+                                             CAP_LUA_JOB_STACK_SIZE, job,
+                                             tskIDLE_PRIORITY + 2, &job->task,
+                                             BOARD_TASK_CORE_0,
+                                             BOARD_STACK_CAPS_AUDIO);
+    }
     if (ok != pdPASS) {
         free(job->args_json);
         job->args_json = NULL;
-        memset(job, 0, sizeof(*job));
+        job_slot_reset(job);
         cap_lua_jobs_unlock();
         snprintf(output, output_size, "Error: failed to create job task");
         return ESP_ERR_NO_MEM;
@@ -302,7 +347,7 @@ esp_err_t cap_lua_get_job(const char *id_or_name, char *output, size_t output_si
             cJSON_AddStringToObject(item, "exclusive", job->exclusive);
             cJSON_AddStringToObject(item, "path", job->path);
             cJSON_AddStringToObject(item, "status", cap_lua_job_status_str(job->status));
-            cJSON_AddStringToObject(item, "output", job->output);
+            cJSON_AddStringToObject(item, "output", job->output ? job->output : "");
         }
     }
     cap_lua_jobs_unlock();

@@ -290,7 +290,6 @@ msvcrt / curses / tkinter / winreg / configparser / email / platform / gc / sign
 :::
 
 ::: warning 尚未进入沙箱 RPC 的 SDK 能力
-`get_device_registry`、`get_wechat_bot`、`get_remote_config_provider` 等基础设施封装仅内置插件可用（它们依赖进程内单例）。
 :::
 
 ---

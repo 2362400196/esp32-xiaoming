@@ -104,14 +104,6 @@ void register_volume_commands(void)
         .type = "instruct", .command_id = "set_volume",
         .handler = cmd_set_volume, .description = "设置音量"
     };
-    static command_entry_t cmd_volume_up_entry = {
-        .type = "instruct", .command_id = "volume_up",
-        .handler = cmd_add_volume, .description = "增加音量"
-    };
-    static command_entry_t cmd_volume_down_entry = {
-        .type = "instruct", .command_id = "volume_down",
-        .handler = cmd_subtract_volume, .description = "减少音量"
-    };
     static command_entry_t cmd_add_volume_entry = {
         .type = "instruct", .command_id = "add_volume",
         .handler = cmd_add_volume, .description = "增加音量"
@@ -126,8 +118,6 @@ void register_volume_commands(void)
     };
 
     command_registry_add(&cmd_set_volume_entry);
-    command_registry_add(&cmd_volume_up_entry);
-    command_registry_add(&cmd_volume_down_entry);
     command_registry_add(&cmd_add_volume_entry);
     command_registry_add(&cmd_subtract_volume_entry);
     command_registry_add(&cmd_get_volume_entry);

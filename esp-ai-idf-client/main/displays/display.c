@@ -19,6 +19,8 @@ static const char *TAG = "display";
 
 // 当前注册的驱动
 static const display_driver_t *s_driver = NULL;
+// 最近一次设置的亮度（省电模式据此保存/恢复原始亮度）
+static int s_brightness = 100;
 
 esp_err_t display_register_driver(const display_driver_t *driver)
 {
@@ -118,6 +120,9 @@ esp_err_t display_show_text(const char *text)
 
 esp_err_t display_set_brightness(int percent)
 {
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
+    s_brightness = percent;
     ESP_LOGI(TAG, "亮度: %d%%", percent);
 
     if (s_driver && s_driver->set_brightness) {
@@ -125,6 +130,11 @@ esp_err_t display_set_brightness(int percent)
     }
 
     return ESP_ERR_NOT_SUPPORTED;
+}
+
+int display_get_brightness(void)
+{
+    return s_brightness;
 }
 
 esp_err_t display_show_battery(int percent)
@@ -174,8 +184,29 @@ esp_err_t display_show_ota_progress(int percent)
     return ESP_ERR_NOT_SUPPORTED;
 }
 
-esp_err_t display_clear_ota_progress(void)
+esp_err_t display_show_ota_info(const char *text)
 {
+    if (display_has_graphic()) {
+        eeui_port_ota_set_info(text);
+        return ESP_OK;
+    }
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+esp_err_t display_show_ota_status(const char *text, bool failed)
+{
+    if (display_has_graphic()) {
+        eeui_port_ota_set_status(text, failed);
+        return ESP_OK;
+    }
+    // 无图形屏：退化为状态文字
+    if (s_driver && s_driver->show_status && text) {
+        return s_driver->show_status(text);
+    }
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+esp_err_t display_clear_ota_progress(void){
     if (display_has_graphic()) {
         eeui_port_clear_ota_progress();
         return ESP_OK;

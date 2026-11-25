@@ -34,6 +34,15 @@ choice AUDIO_CODEC
 
 endchoice
 
+# ==================== 功能裁剪 ====================
+config ENABLE_LUA
+    bool "启用 Lua 脚本引擎（语音画图 / execute_lua）"
+    default n
+    help
+        开启后编译 Lua 5.4 解释器与全部 lua 模块（LVGL/GPIO/HTTP/线程等），
+        设备可执行服务端 device_control 插件下发的 execute_lua 指令实现画图。
+        关闭可显著减小固件体积；关闭后 execute_lua/stop_lua 指令不可用。
+
 # ==================== 环境传感器（environmental_sensor Lua 模块）====================
 config LUA_MODULE_ENVIRONMENTAL_SENSOR_BACKEND_DHT
     bool "DHT11/DHT22 温湿度传感器 (GPIO 单总线)"

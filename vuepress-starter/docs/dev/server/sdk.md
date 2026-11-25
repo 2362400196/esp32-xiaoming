@@ -177,31 +177,27 @@ asyncio.run(main())
 
 ## 内置工具
 
-系统启动时自动注册以下内置工具（`src/use_cases/builtin_tools.py`）：
+内置工具不再集中写在单个 `builtin_tools.py`，而是由 **插件** 提供：每个插件在自己的 `plugin.py` 里用 `@tool()` 注册，插件被启用后工具自动进入该设备的工具列表。当前共 17 个内置插件、82 个工具，完整清单见[全功能总览 · 服务端功能](/guide/features)。
 
-| 工具 | 参数 | 功能 |
-|------|------|------|
-| `get_current_time` | 无 | 获取当前日期和时间 |
-| `get_current_date` | 无 | 获取今天的日期和星期几 |
-| `set_volume` | `level: int (0-100)` | 设置设备音量 |
-| `volume_up` | 无 | 音量调大 10% |
-| `volume_down` | 无 | 音量调小 10% |
-| `set_brightness` | `level: int (0-100)` | 设置屏幕亮度 |
-| `standby` | 无 | 进入待机状态 |
-| `play_music` | `song: str` | 搜索并播放歌曲 |
-| `test_device` | 无 | 设备自检 |
-| `execute_lua` | `code: str` | 在设备端执行 Lua 脚本 |
-| `stop_lua` | 无 | 停止正在执行的 Lua 脚本 |
-| `clear_screen` | 无 | 清除设备屏幕 Lua 绘图 |
-| `http_request` | `url, method=GET, headers="", body=""` | 发送 HTTP GET/POST 请求 |
-| `hello` | `name: str` | 向用户打招呼 |
-| `list_skills` | 无 | 列出设备可用技能 |
-| `read_skill_document` | `skill_id: str` | 读取指定技能文档 |
-| `memory_store` | `content, device_id="", tags="", keywords=""` | 存储长期记忆 |
-| `memory_recall` | `summary_labels="", device_id="", limit=8` | 按摘要标签检索记忆 |
-| `memory_list` | `device_id=""` | 列出所有记忆 |
-| `memory_update` | `memory_id, content="", tags="", keywords="", device_id=""` | 更新指定记忆 |
-| `memory_forget` | `memory_id, device_id=""` | 删除指定记忆 |
+按插件分组：
+
+| 插件 | 工具 |
+|------|------|
+| `system_basic`（系统基础，默认启用） | `get_current_time`、`get_current_date`、`set_volume`、`volume_up`、`volume_down`、`get_volume`、`set_brightness`、`get_brightness`、`standby`、`screen_off`、`screen_on`、`clear_screen`、`get_ip`、`get_battery`、`status_led_on`、`status_led_off`、`list_sd_files`、`read_sd_file`、`write_sd_file` |
+| `memory`（长期记忆） | `memory_store`、`memory_recall`、`memory_list`、`memory_update`、`memory_forget` |
+| `skill_system`（本领库） | `list_available_skills`、`get_skill_detail`、`create_new_skill`、`delete_existing_skill` |
+| `alarm`（闹钟定时） | `set_reminder`、`set_alarm`、`set_sleep_timer`、`list_alarms`、`cancel_alarm`、`smart_alarm`、`alarm_stats` |
+| `media_player`（音乐播放） | `play_music`、`media_search_music`、`media_play_url`、`media_get_now_playing`、`media_save_config`、`media_test_connection` |
+| `weather`（天气） | `get_weather`、`save_config`、`test_weather_query` |
+| `diary`（日记） | `read_diary`、`write_diary`、`search_diary` |
+| `growth`（成长系统） | `get_diary_entries`、`get_user_profile_analysis`、`get_emotion_trend`、`get_diary_summary`、`analyze_conversation_quality`、`get_self_learned_skills` |
+| `games`（小游戏/电子书） | `enter_game_menu`、`exit_game_mode`、`list_games`、`play_game`、`open_ebook`、`install_games`、`install_ebooks` |
+| `family_board`（家庭留言板） | `family_board_list_devices`、`family_board_send`、`family_board_read`、`family_board_manage` |
+| `device_config` / `device_control` | `read_device_config`、`write_device_config`；`test_device`、`execute_lua`、`stop_lua` |
+| `mcp_manager` / `http_tool` / `screen` / `dht11_sensor` | `list_mcp_servers`、`add_mcp_server`、`remove_mcp_server`、`toggle_mcp_server_status`；`http_request`；`set_screen_rotation`；`read_dht11` |
+| `wechat_bot`（微信集成） | `send_wechat_message`、`send_wechat_image`、`get_wechat_binding_status`、`list_wechat_bindings`、`get_wechat_qr_login_status` |
+
+> 想给所有设备加固定工具，可以写在 `src/use_cases/custom/`（`@tool()` 自动注册，不依赖插件启用状态）。
 
 ## 自定义工具开发
 

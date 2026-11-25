@@ -295,9 +295,12 @@ static void battery_task(void *arg)
             eeui_port_set_charging(show_charging);
 
             if (s_pct != last_pct) {
-                last_pct = s_pct;
-                eeui_port_render_battery(s_pct);
+                // LVGL 可能正忙（GIF 解码等），拿不到锁时本次不生效；
+                // 只有真正画上去了才推进 last_pct，否则下一轮继续重试，避免屏幕电量长期滞后
                 save_pct(s_pct);
+                if (eeui_port_render_battery(s_pct)) {
+                    last_pct = s_pct;
+                }
             }
             ESP_LOGI(TAG, "电池 %d mV (%d%%), %s%s%s",
                      (int)s_ema_mv, s_pct,

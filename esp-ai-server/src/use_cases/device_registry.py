@@ -24,6 +24,19 @@ logger = get_logger(__name__)
 _CHUNK_SIZE = 2048
 
 
+async def _notify_intercom_presence(device_id: str) -> None:
+    """设备上下线后通知其好友刷新好友名单（好友页/聊天页在线状态实时更新）。
+
+    延迟导入避免 use_cases 内部循环依赖；异常只记日志，不影响注册流程。
+    """
+    try:
+        from src.use_cases.intercom import get_intercom_manager
+
+        await get_intercom_manager().notify_presence(device_id)
+    except Exception as e:
+        logger.debug(f"[DeviceRegistry] 推送好友在线状态失败: {e}")
+
+
 class DeviceRegistry:
     """设备注册表（优化支持500+并发）- 使用高效索引和无锁读取"""
     
@@ -106,6 +119,11 @@ class DeviceRegistry:
         _t = asyncio.create_task(self._sync_online_state(device_id, True))
         self._bg_tasks.add(_t)
         _t.add_done_callback(self._bg_tasks.discard)
+
+        # 好友在线状态实时推送：上线后通知其好友刷新名单（不阻塞注册）
+        _tn = asyncio.create_task(_notify_intercom_presence(mac or device_id))
+        self._bg_tasks.add(_tn)
+        _tn.add_done_callback(self._bg_tasks.discard)
 
         # 注册成功 → 发布设备上线事件（publish 内部容错，不影响注册流程）
         publish(EVENT_DEVICE_ONLINE, device_id=device_id)
@@ -198,6 +216,11 @@ class DeviceRegistry:
             _t = asyncio.create_task(self._sync_online_state(device_id, False))
             self._bg_tasks.add(_t)
             _t.add_done_callback(self._bg_tasks.discard)
+
+            # 好友在线状态实时推送：下线后通知其好友刷新名单
+            _tn = asyncio.create_task(_notify_intercom_presence(mac or device_id))
+            self._bg_tasks.add(_tn)
+            _tn.add_done_callback(self._bg_tasks.discard)
 
     def get(self, device_id: str):
         self._stats["lookup_count"] += 1

@@ -16,12 +16,21 @@
 #include "command_registry.h"
 #include "sdcard.h"
 #include "esp_log.h"
+#include "esp_http_client.h"
+#include "esp_attr.h"
+#include "esp_heap_caps.h"
 #include "cJSON.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
+#include "freertos/task.h"
 #include <dirent.h>
 #include <sys/stat.h>
 #include <stdio.h>
+#include <stdbool.h>
+#include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <unistd.h>
 
 static const char *TAG = "cmd_sd";
 
@@ -31,7 +40,8 @@ static const char *TAG = "cmd_sd";
 #define SD_REPLY_BUF     3072
 
 // 指令按顺序执行，可用静态缓冲，避免占用 WebSocket 任务栈
-static char s_reply_buf[SD_REPLY_BUF];
+// 缓冲放 PSRAM：仅指令任务上下文使用，不参与 DMA，外置省内部 RAM
+static EXT_RAM_BSS_ATTR char s_reply_buf[SD_REPLY_BUF];
 
 static void reply_state(const char *data)
 {
@@ -251,6 +261,146 @@ static esp_err_t cmd_sd_write(cJSON *json)
     return ESP_OK;
 }
 
+/* sd_download: data = {"url":"/api/...","path":"/books/a.txt"}
+ * url 可写相对路径，自动拼接当前服务器 HTTP 地址。
+ * 大文件（电子书）走 HTTP 直下，避免 sd_write 分块往返过慢。
+ * 回复: sd_download=ok;path=/sdcard/books/a.txt;bytes=123 */
+typedef struct {
+    char url[320];
+    char path[192];
+    bool stack_in_psram;
+} sd_dl_job_t;
+
+static void sd_dl_task(void *arg)
+{
+    sd_dl_job_t *job = (sd_dl_job_t *)arg;
+    char msg[400];
+    size_t total = 0;
+    bool ok = false;
+    bool from_psram = job->stack_in_psram;
+
+    FILE *file = fopen(job->path, "wb");
+    if (!file) {
+        snprintf(msg, sizeof(msg), "sd_download=error:open failed %s", job->path);
+        reply_state(msg);
+        free(job);
+        if (from_psram) vTaskDeleteWithCaps(NULL); else vTaskDelete(NULL);
+        return;
+    }
+
+    esp_http_client_config_t cfg = {0};
+    cfg.url = job->url;
+    cfg.timeout_ms = 120000;
+    cfg.keep_alive_enable = false;
+    cfg.buffer_size = 4096;
+
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    int http_status = -1;
+    esp_err_t open_err = ESP_FAIL;
+    if (client) {
+        open_err = esp_http_client_open(client, 0);
+        if (open_err == ESP_OK) {
+            esp_http_client_fetch_headers(client);
+            http_status = esp_http_client_get_status_code(client);
+            if (http_status == 200) {
+                char *buf = malloc(4096);
+                if (buf) {
+                    ok = true;
+                    while (1) {
+                        int n = esp_http_client_read(client, buf, 4096);
+                        if (n < 0) { ok = false; break; }
+                        if (n == 0) break;
+                        if (fwrite(buf, 1, (size_t)n, file) != (size_t)n) { ok = false; break; }
+                        total += (size_t)n;
+                    }
+                    free(buf);
+                }
+            }
+            esp_http_client_close(client);
+        }
+        esp_http_client_cleanup(client);
+    }
+
+    if (fclose(file) != 0) ok = false;
+    if (ok) {
+        snprintf(msg, sizeof(msg), "sd_download=ok;path=%s;bytes=%u",
+                 job->path, (unsigned)total);
+    } else {
+        unlink(job->path);
+        snprintf(msg, sizeof(msg), "sd_download=error:st=%d;open=%s;n=%u;url=%s",
+                 http_status, esp_err_to_name(open_err), (unsigned)total, job->url);
+    }
+    ESP_LOGI(TAG, "%s", msg);
+    reply_state(msg);
+    free(job);
+    if (from_psram) vTaskDeleteWithCaps(NULL); else vTaskDelete(NULL);
+}
+
+static esp_err_t cmd_sd_download(cJSON *json)
+{
+    if (!sdcard_is_mounted()) {
+        reply_state("sd_download=unmounted");
+        return ESP_OK;
+    }
+    cJSON *req = cJSON_Parse(cmd_data_string(json));
+    if (!req) {
+        reply_state("sd_download=error:invalid request json");
+        return ESP_OK;
+    }
+    cJSON *u = cJSON_GetObjectItem(req, "url");
+    cJSON *p = cJSON_GetObjectItem(req, "path");
+    const char *url_ptr = (u && cJSON_IsString(u)) ? u->valuestring : "";
+    const char *path_in = (p && cJSON_IsString(p)) ? p->valuestring : "";
+
+    char path[192];
+    char url_in[320];
+    snprintf(url_in, sizeof(url_in), "%s", url_ptr);
+    bool path_ok = path_in[0] && resolve_sd_path(path_in, path, sizeof(path));
+    cJSON_Delete(req);   /* url_in/path 已拷贝，之后不再引用 cJSON 内存 */
+    if (!url_in[0] || !path_ok) {
+        reply_state("sd_download=error:invalid path or url");
+        return ESP_OK;
+    }
+
+    char parent[192];
+    snprintf(parent, sizeof(parent), "%s", path);
+    char *slash = strrchr(parent, '/');
+    if (slash && slash != parent) {
+        *slash = '\0';
+        mkdir(parent, 0777);
+    }
+
+    sd_dl_job_t *job = calloc(1, sizeof(*job));
+    if (!job) {
+        reply_state("sd_download=error:no memory");
+        return ESP_OK;
+    }
+    snprintf(job->path, sizeof(job->path), "%s", path);
+    if (url_in[0] == '/') {
+        extern const char *websocket_get_http_base(void);
+        const char *base = websocket_get_http_base();
+        if (!base || !base[0]) {
+            free(job);
+            reply_state("sd_download=error:no server base");
+            return ESP_OK;
+        }
+        snprintf(job->url, sizeof(job->url), "%s%s", base, url_in);
+    } else {
+        snprintf(job->url, sizeof(job->url), "%s", url_in);
+    }
+
+    if (xTaskCreate(sd_dl_task, "sd_dl", 6144, job, 4, NULL) != pdPASS) {
+        /* 内部 RAM 紧张时把任务栈放到 PSRAM */
+        job->stack_in_psram = true;
+        if (xTaskCreateWithCaps(sd_dl_task, "sd_dl", 8192, job, 4, NULL,
+                                MALLOC_CAP_SPIRAM) != pdPASS) {
+            free(job);
+            reply_state("sd_download=error:task create failed");
+        }
+    }
+    return ESP_OK;
+}
+
 void register_sd_commands(void)
 {
     extern void command_registry_add(command_entry_t *entry);
@@ -267,7 +417,12 @@ void register_sd_commands(void)
         .type = "instruct", .command_id = "sd_write",
         .handler = cmd_sd_write, .description = "写入 SD 卡文本文件"
     };
+    static command_entry_t cmd_sd_download_entry = {
+        .type = "instruct", .command_id = "sd_download",
+        .handler = cmd_sd_download, .description = "从服务器下载文件到 SD 卡"
+    };
     command_registry_add(&cmd_sd_list_entry);
     command_registry_add(&cmd_sd_read_entry);
     command_registry_add(&cmd_sd_write_entry);
+    command_registry_add(&cmd_sd_download_entry);
 }

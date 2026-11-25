@@ -121,11 +121,41 @@ class MessageLoopMixin:
                             ):
                                 tool_mgr._pending_command_ack_future.set_result(str(ack_data))
                                 tool_mgr._pending_command_ack_future = None
+                        elif t == "factory_reset":
+                            # 设备端"恢复出厂设置"：设备已清空本地 WiFi/后端配置，
+                            # 服务端同步解除账号绑定，使其回到未绑定状态
+                            # （下次联网会重新下发绑定码）。
+                            device_id = self.device_mac or self.device_key
+                            try:
+                                from sqlalchemy import select
+                                from src.infrastructure.db.session import get_session_ctx
+                                from src.infrastructure.db.models.device import DeviceModel
+
+                                async with get_session_ctx() as db:
+                                    result = await db.execute(
+                                        select(DeviceModel).where(DeviceModel.device_id == device_id)
+                                    )
+                                    dev = result.scalar_one_or_none()
+                                    if dev:
+                                        dev.user_id = None
+                                        dev.bound_at = None
+                                        dev.bind_code = None
+                                        dev.bind_code_expires = None
+                                        db.add(dev)
+                                logger.info(f"[WS] 设备 {device_id} 恢复出厂设置，已解除绑定")
+                            except Exception as e:
+                                logger.warning(f"[WS] 设备 {device_id} 恢复出厂设置解绑失败: {e}")
+                            channel.send_json_nowait({"type": "factory_reset_ack", "data": "ok"})
                         elif t == "start":
                             # 固件 VAD 实时打断带的标记：用户的话正在说，
                             # 唤醒问候语（"我在呢"）会让 iat_start 晚 1.4~2.1 秒，
                             # 这半句话全丢——打断必须直接开麦。
                             is_barge_in = data.get("source") == "vad_barge_in"
+                            # 好友文字消息的口述模式：跳过唤醒问候语直接进 ASR，
+                            # 识别结果经 instruct(intercom_iat_result) 回设备确认后转发
+                            is_dictation = data.get("source") == "intercom_dictation"
+                            if is_dictation:
+                                session.runtime.intercom_dictation = True
                             if session._waiting_wake_audio:
                                 # 唤醒提示音播放中设备又发来 start = AEC 实时打断。
                                 # 提示音被固件 audio_spk_hard_stop 掐断后不会回
@@ -136,7 +166,7 @@ class MessageLoopMixin:
                                 logger.info(f"[Session:{session.session_id}] Start during wake prompt: releasing wake audio wait")
                                 session._wake_audio_played.set()
                                 continue
-                            if self.wake_start_task and not self.wake_start_task.done() and not is_barge_in:
+                            if self.wake_start_task and not self.wake_start_task.done() and not is_barge_in and not is_dictation:
                                 logger.info(f"[Session:{session.session_id}] Duplicate start ignored: wake flow already running")
                                 continue
 
@@ -203,13 +233,13 @@ class MessageLoopMixin:
                                 session.cancel_pre_asr()
                                 background_task(session.pre_connect_asr(), name="pre_connect_asr")
 
-                            if _get_wake_enable_audio(settings, self.user_config) and not is_barge_in:
+                            if _get_wake_enable_audio(settings, self.user_config) and not is_barge_in and not is_dictation:
                                 # 取消旧的唤醒任务，避免多个 task 竞争 _waiting_wake_audio 标志
                                 if self.wake_start_task and not self.wake_start_task.done():
                                     self.wake_start_task.cancel()
                                 self.wake_start_task = background_task(self._do_wake_start(), name="wake_start")
                             else:
-                                if is_barge_in:
+                                if is_barge_in or is_dictation:
                                     # 打断可能落在唤醒问候语的等待窗口里：那个工作中的
                                     # _do_wake_start 会把问候语放完才开麦，这里直接掐掉，
                                     # 由本分支立刻进 ASR。
@@ -332,12 +362,21 @@ class MessageLoopMixin:
                             await fsm.set(SessionState.IDLE)
                             await channel.send_json({"type": "session_stop_ack", "session_id": "0001"})
 
+                        elif t.startswith("intercom_"):
+                            await self._handle_intercom(data, channel)
+
                     elif "bytes" in message:
                         # 业务指标：记录收到的 WebSocket 二进制（音频）消息
                         try:
                             get_metrics().track_ws_message_received("audio_bytes")
                         except Exception:
                             pass
+                        # 对讲通话中：上行音频直接转发给对端，绝不进入 ASR
+                        intercom_mac = self.device_mac or self.device_key
+                        from src.use_cases.intercom import get_intercom_manager
+                        if get_intercom_manager().is_talking(intercom_mac):
+                            await get_intercom_manager().relay(intercom_mac, message["bytes"])
+                            continue
                         if session.can_queue_audio():
                             audio_data = message["bytes"]
                             session.audio_processor.process_audio_chunk(audio_data)
@@ -357,4 +396,49 @@ class MessageLoopMixin:
             except Exception as e:
                 logger.error(f"[WS] Unknown error: {type(e).__name__}: {e}", exc_info=True)
                 break
+
+    async def _handle_intercom(self, data: dict, channel) -> None:
+        """处理设备对讲信令（好友列表 / 呼叫 / 接听 / 拒接 / 挂断）。"""
+        from src.use_cases.intercom import get_intercom_manager
+
+        mgr = get_intercom_manager()
+        mac = self.device_mac or self.device_key
+        t = data.get("type", "")
+        call_id = str(data.get("call_id", "") or "")
+
+        try:
+            if t == "intercom_join":
+                friends = await mgr.list_friends(mac)
+                await channel.send_json({"type": "intercom_friends", "friends": friends})
+                # 补投离线期间收到的文字消息（弹窗/未读计数由设备端处理）
+                background_task(mgr.deliver_pending(mac), name="intercom_pending")
+            elif t == "intercom_call":
+                target = str(data.get("device_id", "") or data.get("target", "") or "")
+                await mgr.start_call(mac, target)
+            elif t == "intercom_text":
+                d = data.get("data") or {}
+                target = str(d.get("to", "") or d.get("device_id", "") or "")
+                text = str(d.get("text", "") or "")
+                res = await mgr.send_text(mac, target, text)
+                await channel.send_json({"type": "intercom_text_ack", "data": {"ok": True, **res}})
+            elif t == "intercom_history":
+                d = data.get("data") or {}
+                peer = str(d.get("peer", "") or "")
+                count = d.get("count", 20)
+                items = await mgr.get_history(mac, peer, int(count if isinstance(count, (int, float)) else 20))
+                await channel.send_json({"type": "intercom_history", "data": {"peer": peer, "items": items}})
+            elif t == "intercom_accept":
+                if not await mgr.accept_call(mac, call_id):
+                    await channel.send_json({"type": "intercom_error", "message": "通话已结束"})
+            elif t == "intercom_reject":
+                await mgr.reject_call(mac, call_id)
+            elif t == "intercom_hangup":
+                await mgr.hangup(mac, call_id, reason="hangup")
+            else:
+                logger.debug(f"[Intercom] 未处理信令: {t}")
+        except ValueError as e:
+            await channel.send_json({"type": "intercom_error", "message": str(e)})
+        except Exception as e:
+            logger.error(f"[Intercom] 处理 {t} 异常: {e}", exc_info=True)
+            await channel.send_json({"type": "intercom_error", "message": "对讲处理失败"})
 

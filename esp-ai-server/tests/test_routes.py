@@ -312,7 +312,7 @@ class TestDevicesRoutes:
                 "llm_api_key": "sk-xxx",
                 "llm_base_url": "https://api.deepseek.com/v1",
                 "llm_model": "deepseek-v4-flash",
-                "llm_system_prompt": "你的名字叫小智",
+                "llm_system_prompt": "你的名字叫小明同学",
                 "tts_voice_type": "zh_female_wanwanxiaohe_moon_bigtts",
                 "rate_limit_rpm": 60,
                 "mcp_servers": {"amap-maps": {"type": "streamable_http", "url": "http://example.com"}},
@@ -416,6 +416,60 @@ class TestDevicesRoutes:
             })
         assert resp.json()["code"] == 0
         mock_auth.reload_users_config.assert_called_once()
+
+    # ============================================================
+    # 省电模式 / OTA 开关 API 测试
+    # ============================================================
+
+    def test_display_config_power_save(self, client):
+        """省电模式开关与两段延时写入 DB 并下发指令"""
+        mock_repo = MagicMock()
+        mock_repo.update_device_partial = AsyncMock(return_value={"ok": True})
+        with patch("src.infrastructure.db.repositories.device_repository.DeviceRepository", return_value=mock_repo):
+            resp = client.post("/api/v1/devices/AA:BB/display_config", json={
+                "power_save_enabled": True,
+                "power_save_dim_sec": 20,
+                "power_save_off_sec": 0,
+            })
+        assert resp.json()["code"] == 0
+        updates = mock_repo.update_device_partial.call_args[0][1]
+        assert updates == {
+            "power_save_enabled": "true",
+            "power_save_dim_sec": "20",
+            "power_save_off_sec": "0",
+        }
+
+    def test_display_config_power_save_clamped(self, client):
+        """省电延时参数超范围时被钳制"""
+        mock_repo = MagicMock()
+        mock_repo.update_device_partial = AsyncMock(return_value={"ok": True})
+        with patch("src.infrastructure.db.repositories.device_repository.DeviceRepository", return_value=mock_repo):
+            resp = client.post("/api/v1/devices/AA:BB/display_config", json={
+                "power_save_dim_sec": 1,
+                "power_save_off_sec": 99999,
+            })
+        assert resp.json()["code"] == 0
+        updates = mock_repo.update_device_partial.call_args[0][1]
+        assert updates["power_save_dim_sec"] == "5"
+        assert updates["power_save_off_sec"] == "3600"
+
+    def test_ota_config_disable(self, client):
+        """关闭 OTA 升级写入 ota.enabled=False"""
+        mock_repo = MagicMock()
+        mock_repo.update_device_partial = AsyncMock(return_value={"ok": True})
+        with patch("src.infrastructure.db.repositories.device_repository.DeviceRepository", return_value=mock_repo):
+            resp = client.post("/api/v1/devices/AA:BB/ota_config", json={"enabled": False})
+        assert resp.json()["code"] == 0
+        assert resp.json()["data"]["ota_enabled"] is False
+        assert mock_repo.update_device_partial.call_args[0][1] == {"ota": {"enabled": False}}
+
+    def test_ota_config_default_enabled(self, client):
+        """未传 enabled 时默认开启"""
+        mock_repo = MagicMock()
+        mock_repo.update_device_partial = AsyncMock(return_value={"ok": True})
+        with patch("src.infrastructure.db.repositories.device_repository.DeviceRepository", return_value=mock_repo):
+            resp = client.post("/api/v1/devices/AA:BB/ota_config", json={})
+        assert resp.json()["data"]["ota_enabled"] is True
 
     def test_create_device_no_auth(self, app):
         """未认证时拒绝访问"""

@@ -5,6 +5,7 @@
     "author":  "system",
     "description":  "存储和回忆对话中的重要信息和偏好",
     "api_version":  "1.0",
+    "optional":  true,
     "requires":  [
 
                  ],

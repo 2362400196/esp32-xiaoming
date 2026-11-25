@@ -96,6 +96,11 @@ class DeviceModel(Base, TimestampMixin):
     screensaver_enabled: Mapped[str] = mapped_column(String(8), default="true")
     screensaver_timeout: Mapped[str] = mapped_column(String(8), default="30")
 
+    # 省电模式（待机后分两段降低背光）：开关 / 变暗到 50% 的秒数 / 再灭屏的秒数
+    power_save_enabled: Mapped[str] = mapped_column(String(8), default="false")
+    power_save_dim_sec: Mapped[str] = mapped_column(String(8), default="30")
+    power_save_off_sec: Mapped[str] = mapped_column(String(8), default="60")
+
     # 唤醒灵敏度（WakeNet DET 阈值，字符串存储，0.4~0.9，越低越灵敏）
     wake_sensitivity: Mapped[str] = mapped_column(String(8), default="0.55")
 

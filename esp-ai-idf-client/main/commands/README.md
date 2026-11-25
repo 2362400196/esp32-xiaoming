@@ -92,7 +92,7 @@ I cmd_registry: ========== 共 N 条指令 ==========
 | `command_registry.c` | - | 注册系统核心（勿改） |
 | `volume_commands.c` | set_volume / add_volume / subtract_volume | 音量控制 |
 | `audio_commands.c` | play_music | 网络音乐播放 |
-| `display_commands.c` | set_brightness | 屏幕亮度 |
+| `display_commands.c` | set_brightness / get_brightness / screen_off / screen_on / show_card / refresh_emo / set_rotation | 屏幕亮度、关屏/亮屏、卡片、表情与旋转 |
 | `callback_commands.c` | on_iat_cb / on_llm_cb | 服务端回调 |
 
 ## 注意事项

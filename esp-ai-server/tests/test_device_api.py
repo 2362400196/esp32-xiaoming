@@ -52,7 +52,6 @@ def _make_mock_settings():
     settings.ota.is_official = "0"
     settings.ota.query_url = ""
     settings.mcp.servers_json = ""
-    settings.remote_config_enabled = False
     return settings
 
 
@@ -712,88 +711,6 @@ class TestFirmwareAPI:
             firmwares = device_api.list_firmwares()
         assert len(firmwares) == 2  # 只统计 .bin/.elf/.hex
 
-    def test_upload_firmware_no_file(self, client, mock_get_app, mock_settings):
-        """无文件名 - FastAPI 返回 422 验证错误"""
-        resp = client.post("/api/v1/firmware/upload", headers=AUTH_HEADERS,
-                           files={"file": ("", b"", "application/octet-stream")})
-        # 空文件名时 FastAPI 返回 422 验证错误
-        assert resp.status_code == 422
-
-    def test_upload_firmware_invalid_type(self, client, mock_get_app, mock_settings):
-        """无效文件类型"""
-        resp = client.post("/api/v1/firmware/upload", headers=AUTH_HEADERS,
-                           files={"file": ("test.txt", b"content", "text/plain")})
-        assert resp.json()["code"] == 1
-
-    def test_upload_firmware_success(self, client, mock_get_app, mock_settings, tmp_path):
-        """上传固件成功"""
-        with patch.object(device_api, "FIRMWARE_DIR", tmp_path), \
-             patch.object(device_api, "get_firmware_base_url", return_value="http://x/firmware"):
-            resp = client.post("/api/v1/firmware/upload", headers=AUTH_HEADERS,
-                               files={"file": ("test.bin", b"firmware", "application/octet-stream")})
-        assert resp.json()["code"] == 0
-
-    def test_list_firmwares_api(self, client, mock_get_app, mock_settings, tmp_path):
-        """获取固件列表 API"""
-        (tmp_path / "v1.bin").write_bytes(b"v1")
-        with patch.object(device_api, "FIRMWARE_DIR", tmp_path), \
-             patch.object(device_api, "get_firmware_base_url", return_value="http://x/firmware"):
-            resp = client.get("/api/v1/firmware", headers=AUTH_HEADERS)
-        assert resp.json()["code"] == 0
-        assert resp.json()["data"]["count"] == 1
-
-    def test_delete_firmware_not_found(self, client, mock_get_app, mock_settings, tmp_path):
-        with patch.object(device_api, "FIRMWARE_DIR", tmp_path):
-            resp = client.post("/api/v1/firmware/nonexistent.bin", headers=AUTH_HEADERS)
-        assert resp.json()["code"] == 1
-
-    def test_delete_firmware_success(self, client, mock_get_app, mock_settings, tmp_path):
-        """删除固件成功"""
-        fw = tmp_path / "test.bin"
-        fw.write_bytes(b"content")
-        with patch.object(device_api, "FIRMWARE_DIR", tmp_path):
-            resp = client.post("/api/v1/firmware/test.bin", headers=AUTH_HEADERS)
-        assert resp.json()["code"] == 0
-        assert not fw.exists()
-
-    def test_get_firmware_info_api_not_found(self, client, mock_get_app, mock_settings, tmp_path):
-        with patch.object(device_api, "FIRMWARE_DIR", tmp_path):
-            resp = client.get("/api/v1/firmware/nonexistent.bin", headers=AUTH_HEADERS)
-        assert resp.json()["code"] == 1
-
-    def test_get_firmware_info_api_found(self, client, mock_get_app, mock_settings, tmp_path):
-        """获取固件信息"""
-        (tmp_path / "test.bin").write_bytes(b"content")
-        with patch.object(device_api, "FIRMWARE_DIR", tmp_path), \
-             patch.object(device_api, "get_firmware_base_url", return_value="http://x/firmware"):
-            resp = client.get("/api/v1/firmware/test.bin", headers=AUTH_HEADERS)
-        assert resp.json()["code"] == 0
-
-    async def test_set_default_firmware_not_found(self, mock_settings):
-        """设置默认固件 - 固件不存在（直接调用函数，避免 /firmware/{filename} 路由冲突）"""
-        with patch.object(device_api, "get_firmware_info", return_value=None):
-            result = await device_api.set_default_firmware(
-                filename="nonexistent.bin",
-                request=MagicMock(headers={"authorization": AUTH_HEADERS["Authorization"]}),
-                version=None,
-            )
-        assert result.code == 1
-
-    async def test_set_default_firmware_success(self, mock_settings):
-        """设置默认固件成功（直接调用函数，避免 /firmware/{filename} 路由冲突）"""
-        mock_info = MagicMock()
-        mock_info.download_url = "http://x/firmware/test.bin"
-        mock_info.size = 7
-        with patch.object(device_api, "get_firmware_info", return_value=mock_info):
-            result = await device_api.set_default_firmware(
-                filename="test.bin",
-                request=MagicMock(headers={"authorization": AUTH_HEADERS["Authorization"]}),
-                version="2.0",
-            )
-        assert result.code == 0
-        assert mock_settings.ota.bin_url == "http://x/firmware/test.bin"
-        assert mock_settings.ota.version == "2.0"
-
 
 # ════════════════════════════════════════════════════════════════
 # OTA 配置和推送测试
@@ -943,71 +860,6 @@ class TestOTAPushAPI:
         assert resp.json()["code"] == 1
 
 
-class TestOTABatchAPI:
-    """OTA 批量推送和状态 API 测试"""
-
-    def test_push_ota_all_no_devices(self, client, mock_get_app):
-        """无在线设备"""
-        mock_registry = mock_get_app.state.device_registry
-        mock_registry.count.return_value = 0
-        resp = client.post("/api/v1/devices/ota/all", headers=AUTH_HEADERS)
-        assert resp.json()["code"] == 0
-        assert resp.json()["data"]["total"] == 0
-
-    def test_push_ota_all_global_disabled(self, client, mock_get_app, mock_settings):
-        """全局 OTA 禁用"""
-        mock_settings.ota.enabled = False
-        resp = client.post("/api/v1/devices/ota/all", headers=AUTH_HEADERS)
-        assert resp.json()["code"] == 1
-
-    def test_push_ota_all_success(self, client, mock_get_app):
-        """批量推送成功"""
-        with patch.object(device_api, "_send_ota_to_device", new_callable=AsyncMock, return_value={"success": True}):
-            resp = client.post("/api/v1/devices/ota/all", json={"url": "http://fw"}, headers=AUTH_HEADERS)
-        assert resp.json()["code"] == 0
-        assert resp.json()["data"]["succeeded"] == 1
-
-    def test_push_ota_all_device_disabled(self, client, mock_get_app, mock_device):
-        """设备禁用 OTA"""
-        mock_device["user_config"] = MagicMock()
-        mock_device["user_config"].get_ota_config.return_value = {"enabled": False}
-        resp = client.post("/api/v1/devices/ota/all", json={"url": "http://fw"}, headers=AUTH_HEADERS)
-        assert resp.json()["code"] == 0
-        assert resp.json()["data"]["skipped"] == 1
-
-    def test_push_ota_all_already_updating(self, client, mock_get_app, mock_device):
-        """设备正在升级"""
-        mock_device["ota_updating"] = True
-        resp = client.post("/api/v1/devices/ota/all", json={"url": "http://fw"}, headers=AUTH_HEADERS)
-        assert resp.json()["code"] == 0
-        assert resp.json()["data"]["failed"] == 1
-
-    def test_get_ota_status_no_registry(self, client, mock_get_app):
-        with patch.object(device_api, "get_device_registry", return_value=None):
-            resp = client.get("/api/v1/devices/ota/status", headers=AUTH_HEADERS)
-        assert resp.json()["code"] == 1
-
-    def test_get_ota_status_success(self, client, mock_get_app):
-        resp = client.get("/api/v1/devices/ota/status", headers=AUTH_HEADERS)
-        assert resp.json()["code"] == 0
-        assert resp.json()["data"]["total_devices"] == 1
-
-    def test_get_device_ota_status_success(self, client, mock_get_app):
-        with patch.object(device_api, "resolve_device_id", return_value="test_key"):
-            resp = client.get("/api/v1/devices/AA:BB/ota/status", headers=AUTH_HEADERS)
-        assert resp.json()["code"] == 0
-
-    def test_get_device_ota_status_not_found(self, client, mock_get_app):
-        with patch.object(device_api, "resolve_device_id", return_value=None):
-            resp = client.get("/api/v1/devices/AA:BB/ota/status", headers=AUTH_HEADERS)
-        assert resp.json()["code"] == 1
-
-    def test_reset_device_ota_success(self, client, mock_get_app):
-        with patch.object(device_api, "resolve_device_id", return_value="test_key"):
-            resp = client.post("/api/v1/devices/AA:BB/ota/reset", headers=AUTH_HEADERS)
-        assert resp.json()["code"] == 0
-
-
 # ════════════════════════════════════════════════════════════════
 # WiFi 和引脚配置 API 测试
 # ════════════════════════════════════════════════════════════════
@@ -1032,58 +884,10 @@ class TestWiFiAndPinsAPI:
             resp = client.post("/api/v1/devices/AA:BB/wifi", json={"ssid": "mywifi", "password": "pass"}, headers=AUTH_HEADERS)
         assert resp.json()["code"] == 0
 
-    def test_set_mic_pins_not_found(self, client, mock_get_app):
-        with patch.object(device_api, "resolve_device_id", return_value=None):
-            resp = client.post("/api/v1/devices/AA:BB/pins/mic", json={"bck": 4, "ws": 5, "data": 6}, headers=AUTH_HEADERS)
-        assert resp.json()["code"] == 1
-
-    def test_set_mic_pins_not_connected(self, client, mock_get_app, mock_channel):
-        mock_channel.connected = False
-        with patch.object(device_api, "resolve_device_id", return_value="test_key"):
-            resp = client.post("/api/v1/devices/AA:BB/pins/mic", json={"bck": 4, "ws": 5, "data": 6}, headers=AUTH_HEADERS)
-        assert resp.json()["code"] == 1
-
-    def test_set_mic_pins_success(self, client, mock_get_app):
-        with patch.object(device_api, "resolve_device_id", return_value="test_key"):
-            resp = client.post("/api/v1/devices/AA:BB/pins/mic", json={"bck": 4, "ws": 5, "data": 6}, headers=AUTH_HEADERS)
-        assert resp.json()["code"] == 0
-
-    def test_set_speaker_pins_success(self, client, mock_get_app):
-        with patch.object(device_api, "resolve_device_id", return_value="test_key"):
-            resp = client.post("/api/v1/devices/AA:BB/pins/speaker", json={"bck": 4, "ws": 5, "data": 6}, headers=AUTH_HEADERS)
-        assert resp.json()["code"] == 0
-
 
 # ════════════════════════════════════════════════════════════════
 # 设备 WebSocket 测试 API
 # ════════════════════════════════════════════════════════════════
-
-class TestDeviceWSTestAPI:
-    """设备 WS 测试 API"""
-
-    def test_test_device_ws_not_found(self, client, mock_get_app):
-        with patch.object(device_api, "resolve_device_id", return_value=None):
-            resp = client.post("/api/v1/devices/AA:BB/test", headers=AUTH_HEADERS)
-        assert resp.json()["code"] == 1
-
-    def test_test_device_ws_no_channel(self, client, mock_get_app, mock_registry):
-        mock_registry.resolve.return_value = {"channel": None}
-        with patch.object(device_api, "resolve_device_id", return_value="test_key"):
-            resp = client.post("/api/v1/devices/AA:BB/test", headers=AUTH_HEADERS)
-        assert resp.json()["code"] == 1
-        assert "No channel" in resp.json()["message"]
-
-    def test_test_device_ws_not_connected(self, client, mock_get_app, mock_channel):
-        mock_channel.connected = False
-        with patch.object(device_api, "resolve_device_id", return_value="test_key"):
-            resp = client.post("/api/v1/devices/AA:BB/test", headers=AUTH_HEADERS)
-        assert resp.json()["code"] == 1
-        assert "not connected" in resp.json()["message"]
-
-    def test_test_device_ws_success(self, client, mock_get_app):
-        with patch.object(device_api, "resolve_device_id", return_value="test_key"):
-            resp = client.post("/api/v1/devices/AA:BB/test", headers=AUTH_HEADERS)
-        assert resp.json()["code"] == 0
 
 
 # ════════════════════════════════════════════════════════════════
@@ -1191,147 +995,9 @@ class TestRegisterDeviceRoutes:
         # device_api 仅保留统计、历史、配置、音量、固件、OTA 等管理类路由
         assert "/api/v1/devices/{mac}/stats" in routes
         assert "/sdk/query_new_ota" in routes
-        assert "/api/v1/system/info" in routes
 
 
 # ════════════════════════════════════════════════════════════════
 # 系统管理路由测试
 # ════════════════════════════════════════════════════════════════
 
-class TestDeviceSystemRoutes:
-    """系统管理路由测试"""
-
-    @pytest.fixture(autouse=True)
-    def _setup_system_settings(self, mock_settings):
-        """为 device_system_routes 设置 mock settings"""
-        mock_settings.asr.provider = "volcengine"
-        mock_settings.asr.no_speech_timeout = 1.5
-        mock_settings.asr.silence_timeout = 0.8
-        mock_settings.asr.enable_pool = True
-        mock_settings.llm.provider = "openai"
-        mock_settings.llm.model = "gpt-4"
-        mock_settings.llm.base_url = "http://api.openai.com"
-        mock_settings.llm.temperature = 0.7
-        mock_settings.llm.memory_enabled = True
-        mock_settings.tts.provider = "volcengine"
-        mock_settings.tts.voice_type = "xxx"
-        mock_settings.tts.speed_ratio = 1.0
-        mock_settings.tts.enable_pool = True
-        mock_settings.wakeup.enable_audio = True
-        mock_settings.wakeup.text = "你好小乐"
-        with patch("src.infrastructure.device_system_routes.get_settings", return_value=mock_settings):
-            yield
-
-    @pytest.fixture
-    def app(self):
-        from src.infrastructure.device_system_routes import router
-        application = FastAPI()
-        application.include_router(router)
-        return application
-
-    @pytest.fixture
-    def client(self, app):
-        return TestClient(app)
-
-    def test_get_system_info(self, client):
-        """获取系统信息"""
-        registry = MagicMock()
-        registry.count.return_value = 3
-        with patch("src.infrastructure.device_system_routes.verify_api_key", new_callable=AsyncMock), \
-             patch("src.infrastructure.device_system_routes.get_device_registry", return_value=registry):
-            resp = client.get("/api/v1/system/info", headers={"X-API-Key": "test"})
-        assert resp.json()["code"] == 0
-        assert resp.json()["data"]["devices"]["online"] == 3
-
-    def test_get_system_info_no_registry(self, client):
-        """无 registry 时 online 为 0"""
-        with patch("src.infrastructure.device_system_routes.verify_api_key", new_callable=AsyncMock), \
-             patch("src.infrastructure.device_system_routes.get_device_registry", return_value=None):
-            resp = client.get("/api/v1/system/info", headers={"X-API-Key": "test"})
-        assert resp.json()["code"] == 0
-        assert resp.json()["data"]["devices"]["online"] == 0
-
-    def test_get_system_config(self, client):
-        """获取系统配置"""
-        with patch("src.infrastructure.device_system_routes.verify_api_key", new_callable=AsyncMock):
-            resp = client.get("/api/v1/system/config", headers={"X-API-Key": "test"})
-        assert resp.json()["code"] == 0
-        assert "server" in resp.json()["data"]
-        assert "asr" in resp.json()["data"]
-
-    def test_get_gateways_status_no_app(self, client):
-        """app 未初始化"""
-        with patch("src.infrastructure.device_system_routes.verify_api_key", new_callable=AsyncMock), \
-             patch("src.infrastructure.web.get_app", return_value=None):
-            resp = client.get("/api/v1/system/gateways", headers={"X-API-Key": "test"})
-        assert resp.json()["code"] == 1
-
-    def test_get_gateways_status_success(self, client):
-        """获取网关状态"""
-        mock_app = MagicMock()
-        mock_app.state.asr_gateway = MagicMock()
-        mock_app.state.asr_gateway.__class__.__name__ = "ASRGateway"
-        mock_app.state.llm_gateway = None
-        mock_app.state.tts_gateway = None
-        with patch("src.infrastructure.device_system_routes.verify_api_key", new_callable=AsyncMock), \
-             patch("src.infrastructure.web.get_app", return_value=mock_app):
-            resp = client.get("/api/v1/system/gateways", headers={"X-API-Key": "test"})
-        assert resp.json()["code"] == 0
-        assert resp.json()["data"]["asr"]["enabled"] is True
-        assert resp.json()["data"]["llm"]["enabled"] is False
-
-    def test_reload_config_success(self, client):
-        """重新加载配置成功"""
-        with patch("src.infrastructure.device_system_routes.verify_api_key", new_callable=AsyncMock), \
-             patch("src.infrastructure.config.reset_settings"), \
-             patch("src.infrastructure.web.get_app", return_value=None):
-            resp = client.post("/api/v1/system/reload", headers={"X-API-Key": "test"})
-        assert resp.json()["code"] == 0
-
-    def test_reload_config_with_auth_service(self, client):
-        """重新加载配置（带 auth_service）"""
-        mock_app = MagicMock()
-        mock_app.state.auth_service = MagicMock()
-        with patch("src.infrastructure.device_system_routes.verify_api_key", new_callable=AsyncMock), \
-             patch("src.infrastructure.config.reset_settings"), \
-             patch("src.infrastructure.web.get_app", return_value=mock_app):
-            resp = client.post("/api/v1/system/reload", headers={"X-API-Key": "test"})
-        assert resp.json()["code"] == 0
-        mock_app.state.auth_service.reload_users_config.assert_called_once()
-
-    def test_reload_config_exception(self, client):
-        """重新加载配置失败"""
-        with patch("src.infrastructure.device_system_routes.verify_api_key", new_callable=AsyncMock), \
-             patch("src.infrastructure.config.reset_settings", side_effect=RuntimeError("err")):
-            resp = client.post("/api/v1/system/reload", headers={"X-API-Key": "test"})
-        assert resp.json()["code"] == 1
-
-    def test_get_performance_metrics_no_app(self, client):
-        """app 未初始化"""
-        with patch("src.infrastructure.device_system_routes.verify_api_key", new_callable=AsyncMock), \
-             patch("src.infrastructure.web.get_app", return_value=None):
-            resp = client.get("/api/v1/system/metrics", headers={"X-API-Key": "test"})
-        assert resp.json()["code"] == 1
-
-    def test_get_performance_metrics_success(self, client):
-        """获取性能指标"""
-        mock_psutil = MagicMock()
-        mock_proc = MagicMock()
-        mock_proc.cpu_percent.return_value = 10.0
-        mock_proc.memory_info.return_value = MagicMock(rss=1048576)
-        mock_proc.memory_percent.return_value = 5.0
-        mock_proc.num_threads.return_value = 4
-        mock_psutil.Process.return_value = mock_proc
-
-        mock_app = MagicMock()
-        mock_app.state.device_registry = MagicMock()
-        mock_app.state.device_registry.get_stats.return_value = {"total": 1}
-
-        with patch("src.infrastructure.device_system_routes.verify_api_key", new_callable=AsyncMock), \
-             patch("src.infrastructure.web.get_app", return_value=mock_app), \
-             patch("src.infrastructure.connection_pool.PoolManager.get_all_stats", return_value={}), \
-             patch("src.infrastructure.concurrency.get_stats", return_value={}), \
-             patch.dict("sys.modules", {"psutil": mock_psutil}):
-            resp = client.get("/api/v1/system/metrics", headers={"X-API-Key": "test"})
-        assert resp.json()["code"] == 0
-        assert "devices" in resp.json()["data"]

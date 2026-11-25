@@ -109,6 +109,9 @@ class SetupMixin:
                 "robot_mode": "true" if str(getattr(user_config, "robot_mode", "false")) in ("true", "1") else "false",
                 "screensaver_enabled": "true" if str(getattr(user_config, "screensaver_enabled", "true")) in ("true", "1") else "false",
                 "screensaver_timeout": str(getattr(user_config, "screensaver_timeout", "30") or "30"),
+                "power_save_enabled": "true" if str(getattr(user_config, "power_save_enabled", "false")) in ("true", "1") else "false",
+                "power_save_dim_sec": str(getattr(user_config, "power_save_dim_sec", "30") or "30"),
+                "power_save_off_sec": str(getattr(user_config, "power_save_off_sec", "60") if getattr(user_config, "power_save_off_sec", None) is not None else "60"),
             }
             try:
                 from src.use_cases.sdk.device import send_device_command
@@ -364,6 +367,21 @@ class SetupMixin:
         async def _init_growth_system(ltm_svc):
             _growth = None
             try:
+                # 成长系统是可选插件：未加载或未加入设备插件白名单时不得运行，
+                # 否则即使后台显示「未安装」，也会照常自动总结日记/画像。
+                from src.infrastructure.plugin_loader import (
+                    get_loaded_plugins,
+                    is_optional_plugin,
+                    is_system_plugin,
+                )
+                if "growth" not in get_loaded_plugins():
+                    logger.info("[WS] 成长系统插件未加载，跳过初始化")
+                    return None
+                if is_optional_plugin("growth") and not is_system_plugin("growth"):
+                    _enabled = getattr(user_config, "enabled_plugins", None) if user_config else None
+                    if not _enabled or "growth" not in _enabled:
+                        logger.info("[WS] 成长系统插件未启用（不在设备插件白名单），跳过初始化")
+                        return None
                 from src.plugins.growth.engine import GrowthSystem
                 _growth = GrowthSystem(
                     data_dir="src/data",
@@ -377,6 +395,19 @@ class SetupMixin:
 
         def _precompute_skill_catalog():
             try:
+                # 技能系统是可选插件：未加载或不在设备插件白名单时，不注入技能目录
+                from src.infrastructure.plugin_loader import (
+                    get_loaded_plugins,
+                    is_optional_plugin,
+                    is_system_plugin,
+                )
+                if "skill_system" not in get_loaded_plugins():
+                    return ""
+                if is_optional_plugin("skill_system") and not is_system_plugin("skill_system"):
+                    _enabled = getattr(user_config, "enabled_plugins", None) if user_config else None
+                    if not _enabled or "skill_system" not in _enabled:
+                        logger.info("[WS] 技能系统插件未启用（不在设备插件白名单），跳过技能目录注入")
+                        return ""
                 from src.use_cases import skill_system
                 _skills = getattr(user_config, 'skills', None) if user_config else None
                 _disabled = getattr(user_config, 'disabled_skills', None) if user_config else None

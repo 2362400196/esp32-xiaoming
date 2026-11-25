@@ -1,0 +1,73 @@
+﻿==========================================
+  ESP-IDF: 6.0.2  (D:\idf\.espressif\v6.0.2)
+  Toolchain: xtensa-esp-elf 15.2.0
+  CMake: 4.0.3 | Ninja: 1.12.1
+  Port: COM3
+  Command: idf.py build
+==========================================
+Executing action: all (aliases: build)
+Running ninja in directory C:\Users\23624\Desktop\esp32-xiaoming\esp-ai-idf-client\build
+Executing "ninja all"...
+[0/1] Re-running CMake...
+
+-- Component directory D:/idf/.espressif/v6.0.2/esp-idf/components/mqtt does not contain a CMakeLists.txt file. No component will be added
+-- Minimal build - OFF
+-- Building ESP-IDF components for target esp32s3
+NOTICE: Skipping optional dependency: espressif/esp-dsp
+
+NOTICE: Using component placed at C:\Users\23624\Desktop\esp32-xiaoming\esp-ai-idf-client\components\lvgl__lvgl for dependency "lvgl/lvgl", specified in C:\Users\23624\Desktop\esp32-xiaoming\esp-ai-idf-client\main\idf_component.yml
+
+NOTICE: 
+
+Following dependencies have new versions available:
+
+Dependency "espressif/button": "4.2.2" -> "4.2.3"
+
+Dependency "espressif/cmake_utilities": "1.1.1" -> "1.4.1"
+
+Dependency "espressif/esp-dl": "3.3.14" -> "3.3.13"
+
+Dependency "espressif/esp-sr": "2.6.0" -> "2.6.2"
+
+Consider running "idf.py update-dependencies" to update your lock file.
+
+NOTICE: Processing 14 dependencies:
+
+NOTICE: [1/14] espressif/button (4.2.2)
+
+NOTICE: [2/14] espressif/cjson (1.7.19~2)
+
+NOTICE: [3/14] espressif/cmake_utilities (1.1.1)
+
+NOTICE: [4/14] espressif/dl_fft (0.8.0)
+
+NOTICE: [5/14] espressif/esp-dl (3.3.14)
+
+NOTICE: [6/14] espressif/esp-dsp (1.8.0)
+
+NOTICE: [7/14] espressif/esp-sr (2.6.0)
+
+NOTICE: [8/14] espressif/esp_audio_codec (2.6.2)
+
+NOTICE: [9/14] espressif/esp_new_jpeg (1.0.2)
+
+NOTICE: [10/14] espressif/esp_websocket_client (1.8.0)
+
+NOTICE: [11/14] espressif/i2c_bus (1.5.2)
+
+NOTICE: [12/14] lvgl/lvgl (9.2.2) (C:\Users\23624\Desktop\esp32-xiaoming\esp-ai-idf-client\components\lvgl__lvgl)
+
+NOTICE: [13/14] zorxx/dht (1.0.2)
+
+NOTICE: [14/14] idf (6.0.2)
+
+-- CONFIG_ESP32P4_SELECTS_REV_LESS_V3 is 
+-- IDF_VERSION_MAJOR is 6
+-- IDF_VERSION_MINOR is 0
+-- IDF_VERSION_PATCH is 2
+-- TARGET_LIB_PATH is set to: esp32s3
+-- ESP-TEE is currently supported only on the esp32c6;esp32h2;esp32c5;esp32c61 SoCs
+NOTICE: Skipping optional dependency: espressif/esp-dsp
+
+-- KCONFIG_REPORT_VERBOSITY not set, using default
+-- Project sdkconfig file C:/Users/23624/Desktop/esp32-xiaoming/esp-ai-idf-client/sdkconfig

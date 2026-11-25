@@ -198,8 +198,6 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning(f"[Alarm] 闹钟管理器启动失败: {e}")
 
-        # AI 主动推送系统已迁入 proactive_brain 插件（由插件 on_startup 钩子启动）
-
         logger.info("[Services] Auxiliary services initialized")
     except Exception as e:
         logger.warning(f"[Services] Auxiliary services initialization failed: {e}")
@@ -762,6 +760,10 @@ def _register_routes(app: FastAPI) -> None:
 
     from src.infrastructure.routes.devices import router as devices_router
     app.include_router(devices_router)
+
+    # 对讲好友管理（设备间打电话）
+    from src.infrastructure.routes.intercom import router as intercom_router
+    app.include_router(intercom_router)
 
     from src.infrastructure.routes.skills import router as skills_router
     app.include_router(skills_router)

@@ -188,6 +188,37 @@ OTA 升级失败通知，服务端会清除设备的 OTA 升级中状态。
 
 设备端 Lua 脚本执行完成后返回结果给服务端。服务端通过 `tool_manager._pending_lua_future` 将结果传递给等待中的工具调用。
 
+#### `device_state_result` — 设备状态回执
+
+```json
+{"type": "instruct", "command_id": "device_state_result", "data": "battery=88,voltage=4227,charging=1,full=0"}
+```
+
+查询类指令（电量 / IP / 音量 / 亮度 / 状态灯 / SD 卡）的统一回执，`data` 为 `key=value` 逗号分隔串。对应关系见[固件指令参考](/dev/client/idf-commands)。
+
+#### 对讲信令（`intercom_*`）
+
+```json
+// 连接后加入对讲，服务端回 intercom_friends 并补投离线留言
+{"type": "intercom_join"}
+
+// 呼叫好友
+{"type": "intercom_call", "device_id": "a1b2c3d4e5f6"}
+
+// 接听 / 拒接 / 挂断（call_id 可省略，省略时取当前呼叫）
+{"type": "intercom_accept",  "call_id": "1a2b3c4d5e6f"}
+{"type": "intercom_reject",  "call_id": "1a2b3c4d5e6f"}
+{"type": "intercom_hangup",  "call_id": "1a2b3c4d5e6f"}
+
+// 发文字留言
+{"type": "intercom_text", "data": {"to": "a1b2c3d4e5f6", "text": "晚饭好了"}}
+
+// 拉取与某个好友的历史
+{"type": "intercom_history", "data": {"peer": "a1b2c3d4e5f6", "count": 20}}
+```
+
+通话建立后，设备采集的二进制音频帧会被服务端**直接中继**给对方设备（不经过 ASR/LLM/TTS），见下方「对讲协议」。
+
 #### 二进制音频数据
 
 ```
@@ -280,6 +311,57 @@ bytes: <原始 PCM 音频数据>
 > - `on_llm_cb` 携带 LLM 生成的文本，会进入 TTS 合成流程
 > - `on_tool_status` 携带工具调用状态提示，仅显示在设备状态栏（top_left），不进入 TTS
 > - 两者分离是为了避免工具状态提示干扰 TTS 文字同步
+
+设备侧共有 44 条 `command_id` 可用，完整清单（含 data 格式与回执）见[固件指令参考 · 指令清单](/dev/client/idf-commands#指令清单)，常用的有：
+
+| command_id | 用途 |
+|-----------|------|
+| `on_iat_cb` / `on_llm_cb` / `tts_subtitle` | 识别结果、LLM 文本、字级字幕 |
+| `update_config` | 远程改配置（音量/机器人模式/唤醒灵敏度/实时打断/服务器地址…）|
+| `show_card` / `refresh_emo` / `set_rotation` | 卡片、表情刷新、屏幕旋转 |
+| `play_music` / `stop_music` / `lyric_line` | 音乐与歌词 |
+| `execute_lua` / `execute_lua_file` / `stop_lua` / `game_mode` | Lua 与游戏 |
+| `sd_list` / `sd_read` / `sd_write` / `sd_download` | SD 卡读写 |
+| `get_battery` / `get_ip` / `get_volume` / `get_brightness` | 状态查询（回 `device_state_result`）|
+| `ota_update` / `restart` / `factory_reset` | 运维类 |
+| `intercom_iat_result` | 对讲听写识别结果 |
+
+#### 对讲信令（服务端 → 设备）
+
+```json
+// 好友列表（含在线状态）
+{"type": "intercom_friends", "friends": [{"device_id": "...", "name": "客厅", "online": true}]}
+
+// 来电（被叫方收到，from_name 是「被叫给主叫起的备注」）
+{"type": "intercom_incoming", "call_id": "...", "from": "a1b2...", "from_name": "书房"}
+
+// 主叫方：正在呼叫
+{"type": "intercom_calling", "call_id": "...", "to": "c3d4...", "to_name": "客厅"}
+
+// 主叫方：对方已接听
+{"type": "intercom_accepted", "call_id": "..."}
+
+// 被叫方：通话已建立
+{"type": "intercom_talking", "call_id": "...", "peer": "a1b2...", "peer_name": "书房"}
+
+// 主叫方：对方拒接 / 响铃超时
+{"type": "intercom_rejected", "call_id": "...", "reason": "rejected"}
+
+// 对方挂断或取消呼叫（reason: hangup / rejected / timeout）
+{"type": "intercom_ended", "call_id": "...", "reason": "hangup"}
+
+// 文字留言（在线即时送达，离线则补投时带 pending: true）
+{"type": "intercom_text_in", "data": {"from": "a1b2...", "text": "晚饭好了"}, "pending": true}
+
+// 留言发送回执
+{"type": "intercom_text_ack", "data": {"ok": true, "id": "..."}}
+
+// 历史记录
+{"type": "intercom_history", "data": {"peer": "a1b2...", "items": [...]}}
+
+// 对讲异常（如「对方不在好友列表中」「对方正在通话中」）
+{"type": "intercom_error", "message": "对方不在好友列表中，请先在后台添加好友"}
+```
 
 #### `play_audio` — TTS 音频开始
 
@@ -378,6 +460,46 @@ session_end
 ```
 
 设备收到后确认连接问候阶段结束，进入待命状态。
+
+## 对讲协议
+
+设备之间的对讲由服务端做信令 + 音频中继，**不经过 ASR/LLM/TTS**，因此延迟只取决于两端网络。
+
+```
+主叫 A                服务端                   被叫 B
+  │ intercom_join ────▶│◀──── intercom_join
+  │◀── intercom_friends│──── intercom_friends ──▶
+  │                    │
+  │ intercom_call ────▶│── intercom_incoming ──▶│  响铃
+  │◀─ intercom_calling │                        │
+  │                    │◀──── intercom_accept ──│
+  │◀─ intercom_accepted│── intercom_talking ───▶│
+  │                    │                        │
+  │══ 二进制音频帧 ═══▶│══ 原样中继（带帧头）══▶│
+  │◀══ 二进制音频帧 ═══│◀═══════════════════════│
+  │                    │                        │
+  │ intercom_hangup ──▶│── intercom_ended ─────▶│
+```
+
+### 音频中继帧
+
+对讲音频沿用 TTS 音频帧格式（会话ID + 状态 + PCM），会话 ID 固定为 `3000`：
+
+```
+"3000" + "00" + <PCM 音频数据>
+```
+
+设备端收到 `3000` 开头的二进制帧即按对讲音频播放，不进入 TTS 播放队列。
+
+### 约束
+
+| 规则 | 说明 |
+|------|------|
+| 好友校验 | 只能呼叫自己的好友，否则回 `intercom_error` |
+| 独占通话 | 一端同时只能有一个通话，忙时回 `intercom_error` |
+| 对方在线 | 被叫不在线直接失败（提示「对方设备不在线」）|
+| 断线自动挂断 | 任一端断线，服务端结束通话并给对方发 `intercom_ended`（`reason=peer_offline`）|
+| 留言离线投递 | 文字留言离线暂存 `data/intercom_messages.json`，设备 `intercom_join` 时补投（`pending: true`）|
 
 ## 完整对话流程
 

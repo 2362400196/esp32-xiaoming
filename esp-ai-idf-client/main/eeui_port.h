@@ -53,8 +53,9 @@ void eeui_port_set_brightness(int percent);
 /**
  * 渲染电量图标
  * @param percent 0-100
+ * @return 1 已更新到界面；0 未更新（LVGL 未就绪或加锁失败，调用方应稍后重试）
  */
-void eeui_port_render_battery(int percent);
+int eeui_port_render_battery(int percent);
 
 /**
  * 隐藏电量图标
@@ -102,11 +103,50 @@ void eeui_port_clear_tool_status(void);
  * @param percent 0-100
  */
 void eeui_port_render_ota_percent(int percent);
-
 /**
  * 清除 OTA 进度条（升级完成或失败后调用）
  */
 void eeui_port_clear_ota_progress(void);
+
+/** 升级页是否在前台（无锁读取；功能菜单/按键据此让位） */
+bool eeui_port_ota_visible(void);
+
+/**
+ * 更新升级页底部状态文字
+ * @param text   状态文案，如"升级完成，正在重启"
+ * @param failed true 时进度环与百分比变红（失败态）
+ */
+void eeui_port_ota_set_status(const char *text, bool failed);
+
+/**
+ * 更新升级进度页的版本/文件名提示行（下载开始后调用，覆盖默认文案）
+ */
+void eeui_port_ota_set_info(const char *text);
+
+/**
+ * 显示"发现新版本"询问弹窗（确定 / 取消）
+ * @param version   新版本标识（bin_id 前 8 位或版本名）
+ * @param size_text 文件大小文本，如 "5.7 MB"，传空则不显示该行
+ * @param notes     升级内容说明，传空则用通用文案
+ */
+void eeui_port_ota_prompt_show(const char *version, const char *size_text, const char *notes);
+/** 高亮选项：0=确定 1=取消 */
+void eeui_port_ota_prompt_choice(int idx);
+/** 关闭询问弹窗（不改动底层界面） */
+void eeui_port_ota_prompt_hide(void);
+
+/**
+ * 显示绑定码提示弹窗（确认 / 取消），交互与升级询问弹窗一致：
+ * 短按 BOOT 切换选项，长按 BOOT 确认；两个选项都只收起弹窗。
+ * @param code 绑定码文本（为空时显示占位提示）
+ */
+void eeui_port_bind_prompt_show(const char *code);
+/** 高亮选项：0=确认 1=取消 */
+void eeui_port_bind_prompt_choice(int idx);
+/** 关闭绑定码提示弹窗 */
+void eeui_port_bind_prompt_hide(void);
+/** 弹窗打开期间绑定码过期换新码时刷新显示（仅改文字，不重建弹窗） */
+void eeui_port_bind_prompt_update_code(const char *code);
 
 /**
  * 显示音乐播放器覆盖层（白色全屏，音符 + "正在播放音乐"）
@@ -216,6 +256,124 @@ void eeui_port_set_robot_mode(bool enabled);
  * @return true=机器人模式
  */
 bool eeui_port_is_robot_mode(void);
+
+/**
+ * 显示开机选择菜单（AI 聊天 / 游戏 / 电子书 / 对讲）
+ * @param selected 0=AI 聊天，1=游戏，2=电子书，3=对讲
+ */
+void eeui_port_show_launcher(int selected);
+
+/**
+ * 关闭开机选择菜单并销毁其控件
+ */
+void eeui_port_hide_launcher(void);
+
+/**
+ * 暂停/恢复后台 UI 刷新（表情、状态文字、字幕、电量、音量、信号、表情下载进度、音乐播放器）
+ * 开机功能选择菜单和游戏模式期间置 true，避免后台任务盖住主界面。
+ */
+void eeui_port_set_ui_suspended(bool suspended);
+
+// ==================== 对讲 UI（好友列表 / 来电 / 通话） ====================
+/**
+ * 显示好友列表
+ * @param title  标题（如 "好友"）
+ * @param names  好友名称数组
+ * @param online 在线状态数组
+ * @param count  好友数量（最多 8 条展示）
+ * @param selected 当前高亮的索引
+ */
+void eeui_port_show_intercom_list(const char *title, const char *const *names,
+                                  const bool *online, int count, int selected);
+
+/** 显示通知状态页（对方未接听 / 网络断开等，无头像） */
+void eeui_port_show_intercom_status(const char *title, const char *subtitle);
+
+/** 显示对讲操作菜单（复用列表行样式，行尾不显示在线状态）：语音通话/发消息/返回 */
+void eeui_port_show_intercom_menu(const char *const *items, int count, int selected);
+
+/**
+ * 显示好友文字消息编辑页（复用对讲页框架）
+ * @param title 标题（如 "发消息 · 小明"）
+ * @param text  已识别的口述文本（空则显示占位提示）
+ * @param hint  底部按键提示
+ */
+void eeui_port_show_intercom_msg(const char *title, const char *text, const char *hint);
+
+// ==================== 微信风格聊天页 ====================
+typedef struct {
+    bool mine;        // true=自己发的（右侧绿色气泡），false=好友发的（左侧白色气泡）
+    bool failed;      // true=未送达（气泡内追加红色「未送达」标记）
+    const char *text; // 消息内容（UTF-8）
+} eeui_chat_bubble_t;
+
+/**
+ * 显示微信风格聊天页：浅灰底 (#D9D9D9) + 绿色右气泡 (#95EC69) + 白色左气泡，
+ * 底部输入条显示口述文本与按键提示。气泡区自动滚动到最新一条。
+ * @param title      标题（好友备注名 + 在线状态）
+ * @param items      气泡数组（时间正序）
+ * @param count      气泡数（0 显示"暂无消息"）
+ * @param input_text 输入条文本（空则显示占位"按 BOOT 说话"）
+ * @param hint       最底部按键提示行
+ */
+void eeui_port_show_intercom_chat(const char *title, const eeui_chat_bubble_t *items,
+                                  int count, const char *input_text, const char *hint);
+
+/** 关闭聊天页（离开聊天状态时必须调用，否则浅灰页会盖住其它界面） */
+void eeui_port_hide_intercom_chat(void);
+
+/** 聊天记录滚动：dir>0 向上翻（更新的消息），dir<0 向下翻（更早的消息） */
+void eeui_port_chat_scroll(int dir);
+
+/**
+ * 显示电话风格页（来电 / 呼叫中 / 通话中）：头像圆 + 大名字 + 状态行
+ * @param status 状态文字（"来电" / "呼叫中…" / "通话中 · 00:12"）
+ * @param name   对方名字（取首字画头像）
+ * @param hint   底部按键提示
+ * @param pulse  头像呼吸动画（来电时开启）
+ */
+void eeui_port_show_intercom_call(const char *status, const char *name,
+                                  const char *hint, bool pulse);
+
+/** 关闭对讲界面 */
+void eeui_port_hide_intercom(void);
+
+/** 对讲页对象是否已创建（供按键任务检测首帧渲染丢失并补绘） */
+bool eeui_port_intercom_visible(void);
+
+/** 对讲页周期性置顶（后台 UI 刷新会盖住来电弹窗） */
+void eeui_port_raise_intercom(void);
+
+// ==================== 未接来电全局弹窗 ====================
+/**
+ * 显示未接来电提示（红色感叹号 + “未接电话” + 来电人名字）。
+ * 不进入对讲界面，只是覆盖在当前界面之上；关闭后原界面保持不变。
+ * @param name  来电人名字（传空则外部应传 MAC 兜底）
+ * @param count 合并后的未接次数（>1 时显示“未接电话 ×N”）
+ */
+void eeui_port_show_missed_call(const char *name, int count);
+
+/** 关闭未接来电弹窗（销毁对象，原界面自动恢复） */
+void eeui_port_hide_missed_call(void);
+
+/** 未接弹窗是否可见（无锁读取，可在按键轮询/热路径里调用） */
+bool eeui_port_missed_call_visible(void);
+
+/** 未接弹窗周期性置顶（功能菜单等界面会周期性置顶自己，需要反向压回去） */
+void eeui_port_raise_missed_call(void);
+
+// ==================== 好友文字消息全局弹窗 ====================
+/** 显示新消息弹窗（深色卡片：名字 + 消息内容，最多 3 行，超出截断） */
+void eeui_port_show_msg_popup(const char *name, const char *text);
+
+/** 关闭新消息弹窗 */
+void eeui_port_hide_msg_popup(void);
+
+/** 新消息弹窗是否可见（无锁读取，可在按键轮询/热路径里调用） */
+bool eeui_port_msg_popup_visible(void);
+
+/** 新消息弹窗周期性置顶 */
+void eeui_port_raise_msg_popup(void);
 
 #ifdef __cplusplus
 }

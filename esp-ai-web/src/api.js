@@ -48,6 +48,19 @@ export const api = {
   deviceStop: (id) => request('/api/v1/devices/' + encodeURIComponent(id) + '/stop', 'POST'),
   deviceHistory: (id) => request('/api/v1/devices/' + encodeURIComponent(id) + '/history'),
   deviceUnbind: (id) => request('/api/v1/devices/' + encodeURIComponent(id) + '/unbind', 'POST'),
+  // 语音对讲好友（按设备 MAC 维护）
+  intercomFriends: (deviceId) =>
+    request('/api/v1/intercom/friends?device_id=' + encodeURIComponent(deviceId)),
+  intercomCandidates: (deviceId) =>
+    request('/api/v1/intercom/candidates?device_id=' + encodeURIComponent(deviceId)),
+  intercomAddFriend: (deviceId, friendDeviceId, name = '') =>
+    request('/api/v1/intercom/friends', 'POST', { device_id: deviceId, friend_device_id: friendDeviceId, name }),
+  intercomRemoveFriend: (deviceId, friendDeviceId) =>
+    request('/api/v1/intercom/friends/' + encodeURIComponent(friendDeviceId) + '?device_id=' + encodeURIComponent(deviceId), 'DELETE'),
+  intercomRenameFriend: (deviceId, friendDeviceId, name) =>
+    request('/api/v1/intercom/friends/' + encodeURIComponent(friendDeviceId), 'PUT', { device_id: deviceId, name }),
+  intercomState: (deviceId) =>
+    request('/api/v1/intercom/state?device_id=' + encodeURIComponent(deviceId)),
     bindDeviceByCode: (bindCode, name = '') => request('/api/v1/bind', 'POST', { bind_code: bindCode, name }),
   // 插件商店（设备级启用控制）
   plugins: (deviceId) => request('/api/v1/devices/' + encodeURIComponent(deviceId) + '/plugins'),
@@ -179,6 +192,7 @@ getActiveEmoPack: (deviceId) => request('/api/v1/emos/active/' + encodeURICompon
     request('/api/v1/devices/' + encodeURIComponent(id) + '/action', 'POST', { action, text }),
   setRobotMode: (mac, enabled) => request('/api/v1/devices/' + encodeURIComponent(mac) + '/robot_mode', 'POST', { enabled }),
   setDisplayConfig: (mac, config) => request('/api/v1/devices/' + encodeURIComponent(mac) + '/display_config', 'POST', config),
+  setOtaConfig: (mac, enabled) => request('/api/v1/devices/' + encodeURIComponent(mac) + '/ota_config', 'POST', { enabled }),
   setWakeSensitivity: (mac, value) => request('/api/v1/devices/' + encodeURIComponent(mac) + '/wake_sensitivity', 'POST', { value }),
   setVadBargeIn: (mac, enabled) => request('/api/v1/devices/' + encodeURIComponent(mac) + '/vad_barge_in_enabled', 'POST', { enabled }),
   setServerUrl: (mac, serverUrl) => request('/api/v1/devices/' + encodeURIComponent(mac) + '/server_url', 'POST', { server_url: serverUrl }),

@@ -183,6 +183,8 @@ async def _create_device(body: CreateDeviceRequest) -> dict:
         "disabled_mcp_tools": {},
         "disabled_skills": [],
         "skills": [],
+        # 新设备默认只启用基础插件，其余插件由用户在后台按需安装
+        "enabled_plugins": ["system_basic"],
     }
 
     llm: dict = {}
@@ -842,6 +844,24 @@ async def api_set_display_config(mac: str, body: dict = Body(...), user: UserMod
         updates["screensaver_timeout"] = str(timeout)
         commands["screensaver_timeout"] = str(timeout)
 
+    # 省电模式：开关 + 变暗延时 + 灭屏延时
+    if "power_save_enabled" in body:
+        val = "true" if body["power_save_enabled"] else "false"
+        updates["power_save_enabled"] = val
+        commands["power_save_enabled"] = val
+
+    if "power_save_dim_sec" in body:
+        dim_sec = int(body["power_save_dim_sec"])
+        dim_sec = max(5, min(3600, dim_sec))
+        updates["power_save_dim_sec"] = str(dim_sec)
+        commands["power_save_dim_sec"] = str(dim_sec)
+
+    if "power_save_off_sec" in body:
+        off_sec = int(body["power_save_off_sec"])
+        off_sec = max(0, min(3600, off_sec))
+        updates["power_save_off_sec"] = str(off_sec)
+        commands["power_save_off_sec"] = str(off_sec)
+
     if not updates:
         return {"code": 1, "message": "No config to update", "data": None}
 
@@ -867,6 +887,33 @@ async def api_set_display_config(mac: str, body: dict = Body(...), user: UserMod
             logger.warning(f"[API] 下发 display_config 指令失败: {e}")
 
     return {"code": 0, "message": "ok", "data": updates}
+
+
+# ============================================================
+#  设备 OTA 开关 API
+# ============================================================
+@router.post("/devices/{mac}/ota_config")
+async def api_set_ota_config(mac: str, body: dict = Body(...), user: UserModel = Depends(get_current_user)):
+    """开关设备的 OTA 升级（默认开启）。
+
+    关闭后设备仍会查询升级，但服务端直接回复无新版本，不会下载/切换固件；
+    重新打开后设备下次启动/查询即可恢复升级。
+    """
+    if not await _check_device_owner(mac, user):
+        raise HTTPException(403, "Device not bound to you")
+
+    from src.infrastructure.db.repositories.device_repository import DeviceRepository
+    repo = DeviceRepository()
+
+    enabled = bool(body.get("enabled", True))
+    # ota 为嵌套配置，走 {"ota": {"enabled": ...}} 的深度合并
+    result = await repo.update_device_partial(mac, {"ota": {"enabled": enabled}})
+    if result is None:
+        logger.warning(f"[API] ota_config 更新失败，设备 {mac} 未找到")
+        return {"code": 1, "message": "Device not found", "data": None}
+
+    logger.info(f"[API] 设备 {mac} OTA 升级已{'开启' if enabled else '关闭'}")
+    return {"code": 0, "message": "ok", "data": {"ota_enabled": enabled}}
 
 
 # ============================================================

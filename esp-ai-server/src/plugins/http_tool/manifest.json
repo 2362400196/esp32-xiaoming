@@ -5,6 +5,7 @@
     "author":  "system",
     "description":  "发起 GET/POST 网络请求获取接口数据",
     "api_version":  "1.0",
+    "optional":  true,
     "requires":  [
 
                  ],

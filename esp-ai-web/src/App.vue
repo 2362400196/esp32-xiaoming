@@ -22,6 +22,9 @@
           <EmotionView v-else-if="tab === 'emotion'" :key="'emotion'" :current-device="currentDevice"
             :devices="devices"
             @toast="toast" @select-device="selectDevice" />
+          <FriendsView v-else-if="tab === 'friends'" :key="'friends'" :current-device="currentDevice"
+            :devices="devices"
+            @toast="toast" @select-device="selectDevice" />
           <ToolView v-else-if="tab === 'tool'" :key="'tool'" @toast="toast" />
           <PluginPageView v-else-if="tab.startsWith('plugin_')" :key="tab" :plugin-name="currentPluginPage?.name || ''" :plugin-title="currentPluginPage?.title || ''" :plugin-entry="currentPluginPage?.entry || ''" :current-device="currentDevice" @toast="toast" />
           <AdminView v-else-if="tab === 'admin'" :key="'admin'" @toast="toast" @back="switchTab('devices')" />
@@ -48,6 +51,7 @@ import StoreView from './views/StoreView.vue'
 import DeveloperView from './views/DeveloperView.vue'
 import ControlView from './views/ControlView.vue'
 import EmotionView from './views/EmotionView.vue'
+import FriendsView from './views/FriendsView.vue'
 import ToolView from './views/ToolView.vue'
 import ProfileView from './views/ProfileView.vue'
 import PluginPageView from './views/PluginPageView.vue'
@@ -92,6 +96,7 @@ const navItems = ref([
   { id: 'developer', label: '开发者' },
   { id: 'control', label: '控制' },
   { id: 'emotion', label: '表情' },
+  { id: 'friends', label: '好友' },
   { id: 'tool', label: '工具' },
 ])
 

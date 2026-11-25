@@ -1497,7 +1497,6 @@ _sub_ids = [
 ```python
 from src.use_cases.sdk.infrastructure import (
     get_settings, get_logger, get_device_registry,
-    get_wechat_bot, get_wechat_binding_mgr, get_remote_config_provider,
 )
 
 logger = get_logger("my_builtin")
@@ -1512,7 +1511,6 @@ def show_env():
 
 - `get_settings()`：系统配置（pydantic settings，含 .env）；`get_logger(name)`：命名日志器。
 - `get_device_registry()`：设备注册表；`get_wechat_bot()` / `get_wechat_binding_mgr()`：微信机器人与其绑定管理（进程级单例）。
-- `get_remote_config_provider()`：远程配置提供者。
 - 无需权限声明，内置插件专用。
 
 ### C. 新式设备回执封装（sdk.device.lua_execute / get_device_state / device_command_ack）

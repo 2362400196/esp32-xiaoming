@@ -74,6 +74,32 @@ static void apply_config_immediate(const char *key, const char *value)
             ESP_LOGW(TAG, "屏保超时值 %s 超出范围 [5, 600]，跳过", value);
         }
     }
+    // 省电模式开关：立即生效
+    if (strcmp(key, "power_save_enabled") == 0) {
+        bool enabled = (strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
+        power_manager_set_power_save_config(enabled ? 1 : 0, -1, -1);
+        ESP_LOGI(TAG, "省电模式已即时调整: %s", enabled ? "开启" : "关闭");
+    }
+    // 省电模式：待机多少秒后变暗
+    if (strcmp(key, "power_save_dim_sec") == 0) {
+        int sec = atoi(value);
+        if (sec >= 5 && sec <= 3600) {
+            power_manager_set_power_save_config(-1, sec, -1);
+            ESP_LOGI(TAG, "省电变暗延时已即时调整为: %d秒", sec);
+        } else {
+            ESP_LOGW(TAG, "省电变暗延时 %s 超出范围 [5, 3600]，跳过", value);
+        }
+    }
+    // 省电模式：变暗后再过多少秒灭屏
+    if (strcmp(key, "power_save_off_sec") == 0) {
+        int sec = atoi(value);
+        if (sec >= 0 && sec <= 3600) {
+            power_manager_set_power_save_config(-1, -1, sec);
+            ESP_LOGI(TAG, "省电灭屏延时已即时调整为: %d秒", sec);
+        } else {
+            ESP_LOGW(TAG, "省电灭屏延时 %s 超出范围 [0, 3600]，跳过", value);
+        }
+    }
 }
 
 // update_config: 解析 data 对象中的键值对，全部写入 NVS
@@ -144,6 +170,9 @@ static esp_err_t cmd_update_config(cJSON *json)
         else if (strcmp(key, "screensaver_timeout") == 0) nvs_key = "ss_timeout";
         else if (strcmp(key, "wake_sensitivity") == 0) nvs_key = "wake_sens";
         else if (strcmp(key, "vad_barge_in_enabled") == 0) nvs_key = "barge_in";
+        else if (strcmp(key, "power_save_enabled") == 0) nvs_key = "ps_enabled";
+        else if (strcmp(key, "power_save_dim_sec") == 0) nvs_key = "ps_dim_sec";
+        else if (strcmp(key, "power_save_off_sec") == 0) nvs_key = "ps_off_sec";
         else if (strlen(key) > 15) {
             ESP_LOGD(TAG, "NVS 键名超长(>15)且无映射，跳过持久化: %s", key);
             continue;

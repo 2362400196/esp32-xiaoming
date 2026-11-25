@@ -603,6 +603,7 @@ async def admin_list_firmwares(_: UserModel = Depends(require_admin)):
             "fw_board": (m.get("fw_sig") or {}).get("board", ""),
             "fw_slot": firmware_slot_key(m, f.filename),
             "fw_sig": m.get("fw_sig", {}),
+            "notes": m.get("notes", ""),
             "uploaded_by": m.get("uploaded_by", ""),
             "uploaded_at": m.get("uploaded_at"),
             "active": bool(m.get("active")),
@@ -619,6 +620,7 @@ async def admin_upload_firmware(
     bin_id: str = Form(""),
     bin_id_mode: str = Form("auto"),
     version: str = Form(""),
+    notes: str = Form(""),
     admin: UserModel = Depends(require_admin),
 ):
     # 上传固件并登记 bin_id/版本（上传后自动设为启用中，作为设备 OTA 回退目标）
@@ -680,6 +682,8 @@ async def admin_upload_firmware(
             meta[safe_filename] = {
                 "bin_id": resolved_bin_id,
                 "version": version.strip(),
+                # 固件说明：设备升级弹窗里展示的"大概升级内容"（可为空，设备侧有兜底文案）
+                "notes": notes.strip()[:200],
                 "fw_type": fw_type,
                 "fw_sig": fw_sig,  # 结构化签名（prov/board/display/ver...），后台展示与后续扩展用
                 "uploaded_by": admin.email,

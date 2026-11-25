@@ -111,6 +111,8 @@ class SessionRuntime:
         self.asr_duration_ms = 0  # 计费：ASR 音频时长（毫秒），取自响应 audio_info.duration
         self.asr_stop_event: asyncio.Event | None = None
         self.asr_task: asyncio.Task | None = None
+        # 好友文字消息口述模式：本轮 ASR 结果直接回设备确认，不走 LLM/TTS
+        self.intercom_dictation = False
         self.audio_queue: asyncio.Queue | None = None
         self.pre_asr_ws = None
         self._pre_asr_time = 0

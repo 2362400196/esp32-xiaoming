@@ -98,9 +98,6 @@ extern "C" {
 #elif CONFIG_WAKE_WORD_HIJESON
     #define WAKE_WORD_NAME     "嗨杰森"
     #define WAKENET_MODEL_NAME "wn9_hijeson_tts2"
-#elif CONFIG_WAKE_WORD_NIHAOXIAOZHI
-    #define WAKE_WORD_NAME     "你好小智"
-    #define WAKENET_MODEL_NAME "wn9_nihaoxiaozhi_tts2"
 #else
     #define WAKE_WORD_NAME     "小明同学"
     #define WAKENET_MODEL_NAME "wn9_xiaomingtongxue_tts2"
@@ -155,6 +152,11 @@ esp_err_t wifi_init(void);
 void wifi_set_power_save(bool enable);   // 待机省电开关（power_manager 调用）
 bool wifi_is_connected(void);            // 真实连接状态（查 AP 记录，不依赖事件位）
 void wifi_force_reconnect(void);         // 强制重建连接（websocket 断线自愈调用）
+void wifi_provisioning_begin(void);      // 设置页进入 AP 配网：置配网标志+断开 STA+释放 WS 客户端内存
+esp_err_t wifi_reinit_for_ap(void);      // 配网专用：停止并重建 WiFi 驱动，改用极小缓冲，挤出内部 RAM
+esp_err_t wifi_reinit_normal(void);      // 退出配网：重建为正常缓冲配置并恢复 STA 模式
+void wifi_provisioning_end(void);        // 取消 AP 配网：清标志+恢复 STA 连接（WS 由 on_network_up 重建）
+esp_err_t wifi_switch_to(const char *ssid, const char *password);  // 切换到指定 WiFi（设置页）
 bool wifi_get_ip_str(char *buf, size_t buf_len);  // 当前 IPv4 地址（未连接返回 false）
 int wifi_get_rssi(void);                 // 信号强度 dBm（-127 = 未连接）
 bool wifi_get_ssid(char *buf, size_t buf_len);    // 当前路由器名称（未连接返回 false）
@@ -183,6 +185,15 @@ void websocket_cache_release(const uint8_t *data);
 const char *websocket_get_http_base(void);
 void websocket_reset_conversation_state(void);
 void websocket_force_reconnect(void);
+/** 是否已停止自动重连（连续失败达上限，离线等用户主动触发/下次开机） */
+bool websocket_is_offline(void);
+/** 用户主动触发重连：退出离线状态并重新连接 */
+void websocket_reconnect_now(void);
+/** WiFi 拿到 IP 后调用：若 WebSocket 尚未连上，立即重建客户端（上电时网络可能还没就绪） */
+void websocket_on_network_up(void);
+/** 配网前销毁 WebSocket 客户端并释放其内存（6KB 任务栈+传输缓冲，内部 RAM）。
+    取消配网、WiFi 恢复后由 websocket_on_network_up 自动重建客户端。 */
+void websocket_shutdown_for_provisioning(void);
 void websocket_mark_wakeup_sent(void);
 void websocket_clear_wakeup_pending(void);
 // 播放异常终止上报（audio.c 看门狗调用；websocket.c 组装完整格式，含
@@ -196,6 +207,16 @@ esp_err_t audio_mic_start(void);
 esp_err_t audio_mic_stop(void);
 bool audio_mic_is_running(void);
 esp_err_t audio_spk_write(const uint8_t *data, size_t len);
+// 对讲（好友打电话）：PCM 直通播放，16kHz/16bit/mono，不经过 MP3 解码
+esp_err_t audio_spk_intercom_start(void);
+esp_err_t audio_spk_intercom_stop(void);
+esp_err_t audio_spk_write_pcm(const uint8_t *data, size_t len);
+// 对讲麦克风：AFE 做 AEC 后把上行 PCM 交给内部发送任务
+esp_err_t audio_intercom_start(void);
+/* 开机预创建对讲发送任务（常驻，通话间复用） */
+void audio_intercom_prewarm(void);
+esp_err_t audio_intercom_stop(void);
+bool audio_intercom_is_active(void);
 void audio_spk_reset_decoder(void);
 esp_err_t audio_spk_play(void);
 bool audio_spk_is_playing(void);
@@ -213,25 +234,46 @@ bool audio_spk_check_drain_done(void);
 // 音量控制（移植自 Arduino esp_ai.setVolume）
 esp_err_t audio_set_volume(float volume);
 float audio_get_volume(void);
+/* 游戏音效：播一段本地合成的方波（vol_pct<=0 用当前音量） */
+esp_err_t audio_play_tone(int freq_hz, int ms, int vol_pct);
 
 esp_err_t display_init(void);
 esp_err_t display_show_emotion(const char *emotion);
 esp_err_t display_show_status(const char *status);
 esp_err_t display_show_text(const char *text);
 esp_err_t display_set_brightness(int percent);
+int display_get_brightness(void);
+/* 用户保存的亮度（NVS bl_level，默认 100）：按键唤醒时用于恢复被关掉的背光 */
+int display_read_saved_brightness(void);
 esp_err_t display_clear(void);
 bool display_has_graphic(void);
 
 // OTA 进度条显示（圆形进度环 + 百分比文字）
 esp_err_t display_show_ota_progress(int percent);
+/** 更新 OTA 进度页底部状态文案（failed=true 表示失败态，红色） */
+esp_err_t display_show_ota_status(const char *text, bool failed);
+
+/* 更新升级进度页的版本/文件名提示行（默认"正在下载新固件"） */
+esp_err_t display_show_ota_info(const char *text);
 esp_err_t display_clear_ota_progress(void);
 
 esp_err_t wakeup_init(void);
 esp_err_t wakeup_start(void);
 esp_err_t wakeup_stop(void);
+
+/* 设备是否处于待绑定状态（服务端已下发 show_bind_code，尚未收到绑定成功）。
+   待绑定期间不启动表情下载，避免绑定界面/WS 重连同时下载把内存打爆。 */
+bool device_bind_pending(void);
+/* 连接稳定保持后清除待绑定标记（服务端接纳连接即说明已完成绑定） */
+void device_bind_clear(void);
+/* 最近一次下发的绑定码（未绑定时有效，空串表示暂无） */
+const char *device_bind_code(void);
+/* 取走“尚未弹窗提示过”的绑定码：true=有新码并已写入 out（同一次下发只返回一次） */
+bool device_bind_popup_pending(char *out, size_t size);
 void wakeup_pause(void);
 void wakeup_resume(void);
 void wakeup_clear_cooldown(void);   // 唤醒发送失败时清除冷却（网络恢复后立即可唤醒）
+void wakeup_suppress_button_wakeup(uint32_t ms);  // 抑制 BOOT 按键唤醒窗口（退出对讲回菜单等场景）
 bool wakeup_is_paused(void);
 bool wakeup_take_barge_in(void);    // 取走并清零"本次唤醒来自 VAD 实时打断"标志
 // 打断预缓冲：播放期间滚动保存 AEC 输出，VAD 实时打断开麦时先回灌这一段
@@ -245,7 +287,10 @@ bool wakeup_take_barge_in(void);    // 取走并清零"本次唤醒来自 VAD �
 // 回灌起点 = 本段连续人声的第一帧，再往前推这么多毫秒。
 // 旧实现固定回灌"最后 1.5 秒"：起点落在整段语音之前，把自家 TTS 尾音一起喂给 ASR
 // （实测识别出"嗯那还可以…"），而用户话头被挤到缓冲末尾、开头一两个字被截掉。
-#define WAKEUP_PREROLL_LEAD_MS 300
+// 【300 → 800】打断判据（dt 4 倍 + 连续 5 帧）往往在用户开口后 0.6~1 秒才成立，
+// 只回推 300ms 时实测"只能收到一半，前几个字没了"；800ms 仍在 2.5 秒缓冲内，
+// 起点按人声起点算，不会像旧实现那样把整段 TTS 尾音捎进来。
+#define WAKEUP_PREROLL_LEAD_MS 800
 void wakeup_preroll_push(const int16_t *samples, int num);
 void wakeup_preroll_clear(void);
 void wakeup_preroll_mark_onset(int frames);   // 记录本段连续人声起点（frames = 已连续帧数）
@@ -259,6 +304,14 @@ void wakeup_spk_ref_push(const int16_t *samples, int num);
 // 下一轮 ASR 开始前重新拿锁（保护 mic_task 独占 RX）
 void wakeup_i2s_mutex_release(void);
 void wakeup_i2s_mutex_reacquire(void);
+// ==================== 对讲：AFE 常开采集 ====================
+// 对讲期间 AFE（AEC）保持运行，AEC 后的 16kHz PCM 通过 wakeup_intercom_take
+// 交给 audio.c 的发送任务。active=false 后恢复原有唤醒/打断判定流程。
+void wakeup_intercom_set_active(bool active);
+bool wakeup_intercom_is_active(void);
+int  wakeup_intercom_take(int16_t *dst, int max_samples);
+/* 开机预热：堆最充裕时创建对讲采集流并常驻，避免通话时才分配失败 */
+void wakeup_intercom_prewarm(void);
 
 // ==================== 硬件 IO 控制（移植自 Arduino hardware-fns）====================
 #include "cJSON.h"

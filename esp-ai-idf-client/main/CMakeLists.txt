@@ -28,51 +28,39 @@ endif()
 # 中文字库按目标选择：C3（4MB flash、无屏）用空壳版省 2.1MB，其余目标用全量版
 if(IDF_TARGET STREQUAL "esp32c3")
     set(FONT_PUHUI_SRC "fonts/font_puhui_16_4_stub.c")
+    set(FONT_PUHUI_22_SRC)   # C3 不带阅读大字体
 else()
     set(FONT_PUHUI_SRC "fonts/font_puhui_16_4.c")
+    set(FONT_PUHUI_22_SRC "fonts/font_puhui_22_4.c")   # 电子书阅读 22px 大字体（常用字集 + 16px fallback）
 endif()
 
-idf_component_register(
-    SRCS "main.c" "device_id.c" "wifi.c" "websocket.c" "audio.c" "wakeup.c"
-         "provisioning.c" "captive_portal.c"
-         "hardware_io.c" "network_audio.c" "ota_update.c"
-         "power_manager.c"
-         "battery.c" "keys.c" "sdcard.c"
-         # 板级包核心（board_select.h 自动选择板型，无需手动添加板型源文件）
-         "boards/board.c"
-         # 板级扩展组件（extras，各板型按需挂载到 BOARD_CONFIG.extras）
-         "boards/extras/extras_led.c"
-         # 显示模块（驱动架构）
-         "displays/display.c"
-         "displays/display_lcd.cpp"
-         "displays/display_uart.c"
-         # EEUI 移植层
-         "eeui_port.cpp" "gif_downloader.cpp"
-         # 中文字库按目标选择：4MB flash 无屏板型（C3）用空壳版省 2.1MB
-         ${FONT_PUHUI_SRC}
-         "fonts/weather_icons.c"
-         # 音频编解码器（menuconfig → 音频编解码器 选择，未选 ES8311 时函数不被调用）
-         "audio_codec/es8311.c"
-         ${COMMAND_SOURCES}
-         # Lua 5.4 解释器
-         "lua/all.c"
-         "lua/runtime/lua_runtime.c"
-         "lua/lua_lvgl.c"
+# ==================== Lua 脚本引擎（功能裁剪）====================
+# 默认关闭；需要语音画图 / execute_lua 时在 menuconfig 打开。
+# 注意：本文件也会被 component_get_requirements 以 script 模式解析（无 CONFIG_*），
+# 因此这里直接读 sdkconfig 判断，不能使用 if(CONFIG_xxx)。
+set(_SDKCONFIG_FILE "${CMAKE_CURRENT_SOURCE_DIR}/../sdkconfig")
+file(STRINGS "${_SDKCONFIG_FILE}" _LUA_ENABLED REGEX "^CONFIG_ENABLE_LUA=y$")
+set(LUA_SRCS)
+if(_LUA_ENABLED)
+    set(DHT_REQUIRES dht)
+    list(APPEND LUA_SRCS
+        "lua/all.c"
+        "lua/runtime/lua_runtime.c"
+        "lua/lua_lvgl.c"
         "lua/modules/lua_module_delay.c"
         "lua/modules/lua_module_system.c"
         "lua/modules/lua_module_json.c"
         "lua/modules/lua_module_gpio.c"
         "lua/modules/lua_module_led.c"
         "lua/modules/lua_module_environmental_sensor.c"
-        # 新移植模块（触摸/MCPWM/PCNT 驱动按芯片条件加入）
         "lua/modules/lua_driver_adc.c"
-        ${LUA_PCNT_SRCS}
-        ${EXTRA_LUA_DRIVER_SRCS}
         "lua/modules/lua_driver_uart.c"
         "lua/modules/lua_module_ledc.c"
         "lua/modules/lua_module_storage.c"
         "lua/modules/lua_driver_i2c.c"
         "lua/modules/lua_module_button.c"
+        "lua/modules/lua_module_keys.c"
+        "lua/modules/lua_module_sound.c"
         "lua/modules/lua_driver_rmt.c"
         "lua/modules/lua_module_http.c"
         "lua/modules/lua_module_sci.c"
@@ -80,6 +68,66 @@ idf_component_register(
         "lua/modules/thread_job.c"
         "lua/modules/thread_sync.c"
         "lua/modules/cap_lua_jobs.c"
+        ${LUA_PCNT_SRCS}
+        ${EXTRA_LUA_DRIVER_SRCS}
+    )
+else()
+    # Lua 关闭时不再依赖 lua 驱动组件与 DHT 传感器组件
+    set(EXTRA_LUA_DRIVER_SRCS)
+    set(EXTRA_LUA_DRIVER_REQS)
+    set(LUA_PCNT_SRCS)
+    set(LUA_PCNT_REQS)
+    set(DHT_REQUIRES)
+endif()
+
+# 蓝牙配网（NimBLE）仅在 BLE 版固件中链接；AP 版不引入 bt 组件，省 Flash/RAM
+file(STRINGS "${_SDKCONFIG_FILE}" _PROV_BLE_ENABLED REGEX "^CONFIG_PROV_TYPE_BLE=y$")
+set(PROV_REQUIRES)
+if(_PROV_BLE_ENABLED)
+    list(APPEND PROV_REQUIRES bt)
+endif()
+
+idf_component_register(
+    SRCS "main.c" "device_id.c" "wifi.c" "websocket.c" "audio.c" "wakeup.c"
+         "provisioning.c" "captive_portal.c"
+         "hardware_io.c" "network_audio.c" "ota_update.c"
+         "power_manager.c"
+         "battery.c" "keys.c" "sdcard.c" "game_mode.c" "launcher.c" "intercom.c"
+         # 板级包核心（board_select.h 自动选择板型，无需手动添加板型源文件）
+         "boards/board.c"
+         # 板级扩展组件（extras，各板型按需挂载到 BOARD_CONFIG.extras）
+         "boards/extras/extras_led.c"
+         "boards/extras/extras_status_led.c"
+         # 显示模块（驱动架构）
+         "displays/display.c"
+         "displays/display_lcd.cpp"
+         "displays/display_uart.c"
+         # EEUI 移植层
+         "eeui_port.cpp" "gif_downloader.cpp"
+         # 菜单图标位图（阿里图标库 PNG 转 LVGL RGB565A8 数组）
+         "assets/launcher_games_icon.c"
+         "assets/launcher_ai_icon.c"
+         "assets/launcher_ebook_icon.c"
+         "assets/launcher_friend_icon.c"
+         "assets/launcher_settings_icon.c"
+         # 关于页抖音二维码（200x200 RGB565 不透明）
+         "assets/about_qr.c"
+         # 设置页（WiFi 网络 / 关于）与 WiFi 记录持久化
+         "settings_mode.c"
+         "wifi_store.c"
+         # 系统配色主题（深色薄荷青 / 米白浅色 / 纯黑极简）
+         "ui_theme.c"
+         # 统一样式基础件（头部 / 列表行 / 卡片 / 弹窗 / 状态集群）
+         "ui_kit.c"
+         # 中文字库按目标选择：4MB flash 无屏板型（C3）用空壳版省 2.1MB
+         ${FONT_PUHUI_SRC}
+         ${FONT_PUHUI_22_SRC}
+         "fonts/weather_icons.c"
+         # 音频编解码器（menuconfig → 音频编解码器 选择，未选 ES8311 时函数不被调用）
+         "audio_codec/es8311.c"
+         ${COMMAND_SOURCES}
+         # Lua 5.4 解释器（CONFIG_ENABLE_LUA 控制，默认不编译）
+         ${LUA_SRCS}
          # MP3 解码器
          "helix_mp3/mp3dec.c" "helix_mp3/bitstream.c" "helix_mp3/buffers.c"
          "helix_mp3/dct32.c" "helix_mp3/dequant.c" "helix_mp3/dqchan.c"
@@ -91,13 +139,13 @@ idf_component_register(
                  "audio_codec"
                  "lua" "lua/include" "lua/runtime" "lua/modules"
     REQUIRES esp_wifi esp_event nvs_flash esp_netif esp_http_client
-             esp_websocket_client esp_lcd esp_timer cjson esp-sr bt esp_http_server
+             esp_websocket_client esp_lcd esp_timer cjson esp-sr esp_http_server
+             ${PROV_REQUIRES}
              esp_adc app_update spiffs
              fatfs sdmmc esp_driver_sdmmc
              esp_driver_gpio esp_driver_i2s esp_driver_spi esp_driver_ledc esp_driver_rmt esp_driver_uart
              esp_driver_usb_serial_jtag
-             ${EXTRA_LUA_DRIVER_REQS} ${LUA_PCNT_REQS} esp_driver_i2c
-             dht
+             ${EXTRA_LUA_DRIVER_REQS} ${LUA_PCNT_REQS} ${DHT_REQUIRES} esp_driver_i2c
             )
 
 # Kconfig.gen 由 gen_boards.py 自动生成，通过 Kconfig.projbuild source 引入

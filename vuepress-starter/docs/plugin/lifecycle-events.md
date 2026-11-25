@@ -152,4 +152,3 @@ async def run_check(tool_manager=None) -> str:
 | `src/use_cases/sdk/events.py` | 事件系统实现 |
 | `src/infrastructure/plugin_loader.py` | 生命周期钩子的调用方（加载/卸载） |
 | `src/plugins/alarm/plugin.py` | 钩子真实示例（闹钟引擎启停） |
-| `src/plugins/proactive_brain/engine.py` | 后台循环真实示例（主动推送引擎） |

@@ -136,7 +136,6 @@ from src.use_cases.sdk.infrastructure import (  # noqa: F401
     speak_to_device,
     get_wechat_bot,
     get_wechat_binding_mgr,
-    get_remote_config_provider,
 )
 
 # ════════════════════════════════════════════════════════════

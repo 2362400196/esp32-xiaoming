@@ -18,7 +18,12 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "eeui_port.h"  /* eeui_port_screensaver_set：待机屏保 */
+#include "keys.h"       /* keys_game_mode_active：游戏模式不进入屏保/省电 */
 #include "network_audio.h"  /* network_audio_is_playing：音乐播放状态检测 */
+#include "nvs.h"
+#include "nvs_flash.h"
+#include <stdlib.h>
+#include <string.h>
 
 #if defined(AUDIO_SCHEME_ES8311)
 #include "audio_codec/es8311.h"
@@ -36,6 +41,17 @@ static const char *TAG = "power_mgr";
 // 屏保配置（默认关闭，30 秒超时）
 static bool s_screensaver_enabled = false;
 static int s_screensaver_timeout_sec = 30;
+
+// 省电模式配置（默认关闭）：待机 dim 秒后降到 50%，再过 off 秒降到 0%
+static bool s_power_save_enabled = false;
+// 省电/屏保临时挂起（OTA 升级等场景）：不影响 s_power_save_enabled 与用户保存的配置
+static bool s_ps_suspended = false;
+static int s_power_save_dim_sec = 30;
+static int s_power_save_off_sec = 60;
+// 0=正常 1=已变暗 2=已灭屏
+static int s_ps_stage = 0;
+// 进入省电前的亮度，唤醒时恢复
+static int s_ps_restore_brightness = 100;
 
 static esp_timer_handle_t s_timer = NULL;
 static SemaphoreHandle_t s_mutex = NULL;
@@ -114,6 +130,24 @@ static void power_check_callback(void *arg)
     // 非阻塞获取互斥锁：如果 enable/disable 正在进行，跳过本次检查
     if (xSemaphoreTake(s_mutex, pdMS_TO_TICKS(100)) != pdTRUE) return;
 
+    // 游戏模式：不进入屏保/省电，必要时恢复亮度（玩家正在看屏幕和按 A/B 键）
+    if (keys_game_mode_active()) {
+        if (s_screensaver_shown) {
+            if (eeui_port_screensaver_set(false)) {
+                s_screensaver_shown = false;
+                ESP_LOGI(TAG, "游戏模式：退出屏保");
+            }
+        }
+        if (s_ps_stage != 0) {
+            int restore = s_ps_restore_brightness > 0 ? s_ps_restore_brightness : 80;
+            display_set_brightness(restore);
+            ESP_LOGI(TAG, "游戏模式：恢复亮度 %d%%（跳过省电）", restore);
+            s_ps_stage = 0;
+        }
+        xSemaphoreGive(s_mutex);
+        return;
+    }
+
     if (s_output_enabled) {
         TickType_t now = xTaskGetTickCount();
         uint32_t idle_ms = (now - s_last_output_tick) * portTICK_PERIOD_MS;
@@ -127,11 +161,11 @@ static void power_check_callback(void *arg)
     // 不依赖 s_screensaver_shown 标志（该标志可能在会话结束时被误置为 false，
     // 导致屏保 UI 仍在显示但软件无法退出），eeui_port_screensaver_set(false)
     // 内部是幂等的——屏保已退出时立即返回 true。
-    if (!s_screensaver_enabled) {
+    if (!s_screensaver_enabled || s_ps_suspended) {
         if (eeui_port_screensaver_set(false)) {
             if (s_screensaver_shown) {
                 s_screensaver_shown = false;
-                ESP_LOGI(TAG, "屏保已禁用，在定时器中成功退出");
+                ESP_LOGI(TAG, "屏保已禁用/挂起，在定时器中成功退出");
             }
         } else {
             ESP_LOGW(TAG, "屏保已禁用但退出失败（LVGL 锁竞争），下次重试");
@@ -143,7 +177,7 @@ static void power_check_callback(void *arg)
     // 注意：音乐播放时不进入屏保（用户听歌时需要看到歌词/进度等信息）
     // 可通过 screensaver_enabled 配置完全禁用屏保
     // 注意：此条件中的 s_screensaver_shown 仅在上述兜底退出成功后才可能为 false
-    if (!s_active && !s_screensaver_shown && s_screensaver_enabled) {
+    if (!s_active && !s_screensaver_shown && s_screensaver_enabled && !s_ps_suspended) {
         TickType_t now = xTaskGetTickCount();
         uint32_t idle_ms = (now - s_idle_since_tick) * portTICK_PERIOD_MS;
         uint32_t timeout_ms = (uint32_t)s_screensaver_timeout_sec * 1000;
@@ -155,6 +189,31 @@ static void power_check_callback(void *arg)
             } else {
                 ESP_LOGW(TAG, "进入屏保失败（LVGL 锁竞争），下次重试");
             }
+        }
+    }
+
+    // 省电模式：待机后先降到 50%，再过 off_sec 降到 0%（唤醒由 set_active 恢复）
+    if (s_power_save_enabled && !s_active && !s_ps_suspended && !network_audio_is_playing()) {
+        TickType_t now = xTaskGetTickCount();
+        uint32_t idle_ms = (now - s_idle_since_tick) * portTICK_PERIOD_MS;
+        uint32_t dim_ms = (uint32_t)s_power_save_dim_sec * 1000;
+        uint32_t off_ms = dim_ms + (uint32_t)s_power_save_off_sec * 1000;
+
+        if (s_ps_stage == 0 && idle_ms >= dim_ms) {
+            int cur = display_get_brightness();
+            s_ps_restore_brightness = cur;
+            if (cur <= 0) {
+                // 已经处于关屏状态，直接视为灭屏阶段，唤醒时保持关闭
+                s_ps_stage = 2;
+            } else {
+                display_set_brightness(cur * 50 / 100 > 0 ? cur * 50 / 100 : 1);
+                s_ps_stage = 1;
+                ESP_LOGI(TAG, "省电模式: 待机 %ums，亮度降至原来的一半（%d%%）", idle_ms, cur * 50 / 100);
+            }
+        } else if (s_ps_stage == 1 && s_power_save_off_sec > 0 && idle_ms >= off_ms) {
+            display_set_brightness(0);
+            s_ps_stage = 2;
+            ESP_LOGI(TAG, "省电模式: 变暗后 %d 秒，关闭屏幕背光", s_power_save_off_sec);
         }
     }
 
@@ -260,12 +319,42 @@ esp_err_t power_manager_start(void)
     s_idle_since_tick = xTaskGetTickCount();
     s_screensaver_shown = false;
 
+    // 从 NVS 恢复省电配置（配置键名在 update_config 中映射为 <=15 字符的短键）
+    nvs_handle_t h;
+    if (nvs_open("esp-ai-kv", NVS_READONLY, &h) == ESP_OK) {
+        char buf[16];
+        size_t len = sizeof(buf);
+        if (nvs_get_str(h, "ps_enabled", buf, &len) == ESP_OK) {
+            s_power_save_enabled = (strcmp(buf, "true") == 0 || strcmp(buf, "1") == 0);
+        }
+        len = sizeof(buf);
+        if (nvs_get_str(h, "ps_dim_sec", buf, &len) == ESP_OK) {
+            int v = atoi(buf);
+            if (v >= 5 && v <= 3600) s_power_save_dim_sec = v;
+        }
+        len = sizeof(buf);
+        if (nvs_get_str(h, "ps_off_sec", buf, &len) == ESP_OK) {
+            int v = atoi(buf);
+            if (v >= 0 && v <= 3600) s_power_save_off_sec = v;
+        }
+        nvs_close(h);
+        ESP_LOGI(TAG, "省电配置: %s, 变暗=%ds, 灭屏=+%ds",
+                 s_power_save_enabled ? "开启" : "关闭",
+                 s_power_save_dim_sec, s_power_save_off_sec);
+    }
+
     ESP_LOGI(TAG, "功耗管理定时器已启动（每 %ds 检查）", POWER_CHECK_INTERVAL_MS / 1000);
     return ESP_OK;
 }
 
 void power_manager_notify_output(void)
 {
+    // 省电模式下只要有音频输出（主动播报/音乐等，可能不经过唤醒流程），
+    // 立即恢复屏幕亮度，避免音响了但屏幕还是黑的
+    if (s_ps_stage != 0) {
+        display_set_brightness(s_ps_restore_brightness);
+        s_ps_stage = 0;
+    }
     // 原子写 TickType_t，无需互斥锁
     // 仅在输出已使能时刷新（禁用状态下不刷新，避免定时器误判）
     s_last_output_tick = xTaskGetTickCount();
@@ -298,8 +387,7 @@ bool power_manager_is_active(void)
 }
 
 void power_manager_set_active(bool active)
-{
-    if (s_active == active) return;
+{    if (s_active == active) return;
     s_active = active;
     wifi_set_power_save(!active);  // 待机开省电，活跃关省电
     // 会话边界清除 show_card 卡片（唤醒=新会话开始、回待机=会话结束，
@@ -314,6 +402,12 @@ void power_manager_set_active(bool active)
         } else {
             ESP_LOGW(TAG, "活跃时退出屏保失败（LVGL 锁竞争），下次重试");
         }
+        // 省电模式：唤醒立即恢复进入省电前的亮度
+        if (s_ps_stage != 0) {
+            display_set_brightness(s_ps_restore_brightness);
+            s_ps_stage = 0;
+            ESP_LOGI(TAG, "唤醒恢复屏幕亮度: %d%%", s_ps_restore_brightness);
+        }
         s_idle_since_tick = xTaskGetTickCount();
     } else {
         // 待机：不立即进屏保，记录待机起始时间（延迟 SCREENSAVER_DELAY_MS 由定时器触发）
@@ -323,6 +417,37 @@ void power_manager_set_active(bool active)
         // 将其置为 false 会导致后续关闭屏保时无法触发退出逻辑。
     }
     ESP_LOGI(TAG, "会话状态: %s", active ? "活跃" : "待机");
+}
+
+void power_manager_notify_user_activity(void)
+{
+    TickType_t now = xTaskGetTickCount();
+    s_last_output_tick = now;
+    s_idle_since_tick = now;
+
+    if (!s_mutex) return;
+    if (xSemaphoreTake(s_mutex, pdMS_TO_TICKS(200)) != pdTRUE) return;
+    if (s_ps_stage != 0) {
+        int restore = s_ps_restore_brightness > 0 ? s_ps_restore_brightness : 80;
+        display_set_brightness(restore);
+        s_ps_stage = 0;
+        ESP_LOGI(TAG, "用户交互：恢复屏幕亮度 %d%%", restore);
+    }
+    xSemaphoreGive(s_mutex);
+
+    /* 兜底：背光被 screen_off 等其它路径写成 0 时，任何按键都恢复用户亮度，
+       避免"熄了之后怎么按都不亮、只能重启" */
+    if (display_get_brightness() <= 0) {
+        int level = display_read_saved_brightness();
+        display_set_brightness(level);
+        ESP_LOGI(TAG, "用户交互：恢复被关闭的背光 %d%%", level);
+    }
+
+    /* 屏保黑屏层也要撤掉：只把背光调回来画面仍是全黑，用户会以为没点亮 */
+    if (eeui_port_screensaver_set(false) && s_screensaver_shown) {
+        s_screensaver_shown = false;
+        ESP_LOGI(TAG, "用户交互：退出屏保");
+    }
 }
 
 void power_manager_set_screensaver_config(int enabled, int timeout_sec)
@@ -347,4 +472,66 @@ void power_manager_set_screensaver_config(int enabled, int timeout_sec)
     }
     ESP_LOGI(TAG, "屏保配置已更新: %s, 超时=%ds",
              s_screensaver_enabled ? "开启" : "关闭", s_screensaver_timeout_sec);
+}
+
+void power_manager_set_power_save_config(int enabled, int dim_sec, int off_sec)
+{
+    if (enabled >= 0) {
+        bool was_enabled = s_power_save_enabled;
+        s_power_save_enabled = (enabled == 1);
+        // 关闭省电时立即恢复亮度（避免停留在变暗/灭屏状态）
+        if (was_enabled && !s_power_save_enabled && s_ps_stage != 0) {
+            display_set_brightness(s_ps_restore_brightness);
+            s_ps_stage = 0;
+            ESP_LOGI(TAG, "省电模式已关闭，恢复亮度 %d%%", s_ps_restore_brightness);
+        }
+    }
+    if (dim_sec >= 0) {
+        s_power_save_dim_sec = dim_sec;
+    }
+    if (off_sec >= 0) {
+        s_power_save_off_sec = off_sec;
+    }
+    // 参数变化后重新计时，避免沿用旧超时立即触发
+    s_idle_since_tick = xTaskGetTickCount();
+    ESP_LOGI(TAG, "省电配置已更新: %s, 变暗=%ds, 灭屏=+%ds",
+             s_power_save_enabled ? "开启" : "关闭",
+             s_power_save_dim_sec, s_power_save_off_sec);
+}
+
+bool power_manager_is_power_save_enabled(void)
+{
+    return s_power_save_enabled;
+}
+
+// ==================== 省电临时挂起（OTA 升级等） ====================
+// 与 s_power_save_enabled 分开：不动用户配置，只在挂起期间让省电/屏保逻辑整体跳过。
+bool power_manager_is_power_save_suspended(void)
+{
+    return s_ps_suspended;
+}
+
+void power_manager_suspend_power_save(bool suspend)
+{
+    if (s_ps_suspended == suspend) return;
+    s_ps_suspended = suspend;
+
+    if (suspend) {
+        // 进入挂起：立刻退出屏保并恢复进入省电前的亮度，避免弹窗一出现就是暗屏
+        if (s_mutex) xSemaphoreTake(s_mutex, portMAX_DELAY);
+        if (s_ps_stage != 0) {
+            display_set_brightness(s_ps_restore_brightness);
+            s_ps_stage = 0;
+        }
+        if (s_mutex) xSemaphoreGive(s_mutex);
+        if (eeui_port_screensaver_set(false)) {
+            s_screensaver_shown = false;
+        }
+        ESP_LOGI(TAG, "省电/屏保已挂起（升级流程），用户配置保持 %s", s_power_save_enabled ? "开启" : "关闭");
+    } else {
+        // 恢复：重置空闲计时，避免刚显示完就又立刻变暗
+        s_idle_since_tick = xTaskGetTickCount();
+        s_last_output_tick = s_idle_since_tick;
+        ESP_LOGI(TAG, "省电/屏保已恢复（沿用原配置：%s）", s_power_save_enabled ? "开启" : "关闭");
+    }
 }

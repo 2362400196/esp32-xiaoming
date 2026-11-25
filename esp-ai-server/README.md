@@ -406,7 +406,7 @@ MCP (Model Context Protocol) 允许连接外部工具服务。在 `users.json` �
 
 ## 内置工具
 
-启动时自动从 `src/use_cases/builtin_tools.py` 和 `src/use_cases/custom/` 目录发现工具：
+启动时从 `src/plugins/` 加载内置插件工具（详见插件开发文档）：
 
 | 工具名 | 功能 |
 |---|---|
@@ -465,7 +465,6 @@ esp-ai-server/
 │   │   │   └── types.py        #     PipelineState / Config / Result
 │   │   ├── session_fsm.py      #   会话状态机 + WSChannel
 │   │   ├── tools_system.py     #   工具框架：@tool 装饰器 + ToolManager + MCP
-│   │   ├── builtin_tools.py    #   内置工具（音量/音乐/待机/时间...）
 │   │   ├── custom/             #   自定义工具目录
 │   │   ├── sdk/                #   插件 SDK（tools/storage/http/device/events...）
 │   │   ├── queues.py           #   三级背压队列
@@ -520,7 +519,6 @@ esp-ai-server/
 │   │   ├── connection_pool.py  #   通用连接池
 │   │   ├── concurrency.py      #   并发控制
 │   │   ├── monitoring.py       #   Prometheus 监控指标
-│   │   └── remote_config.py    #   远程配置
 │   ├── plugins/                # 内置插件（闹钟/天气/音乐/记忆/微信...）
 │   ├── data/                   # 运行时设备数据
 │   ├── emos/                   # 表情包资源

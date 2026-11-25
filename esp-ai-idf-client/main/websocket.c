@@ -1,5 +1,6 @@
 #include "config.h"
 #include "boards/board_interface.h"
+#include "boards/extras/extras_status_led.h"
 #include "board_compat.h"  /* BOARD_STACK_CAPS_AUDIO / BOARD_TASK_CORE_1 */
 #include "esp_websocket_client.h"
 #include "esp_wifi.h"
@@ -16,6 +17,8 @@
 #include "ota_update.h"
 #include "gif_downloader.h"
 #include "device_id.h"
+#include "intercom.h"
+#include "launcher.h"
 #include <time.h>
 #include <sys/time.h>  /* settimeofday（stc_time 同步系统时间，屏保时钟用） */
 
@@ -39,6 +42,22 @@ static const char *TAG = "websocket";
 static int s_disconnect_count = 0;
 static int64_t s_last_success_ms = 0;   /* 上次成功连接的时刻（esp_timer 时基） */
 #define WS_RESTART_AFTER_MS  (5 * 60 * 1000)   /* 断联 5 分钟仍连不上才整机重启兜底 */
+
+/* 重连上限：连续失败 WS_MAX_RECONNECT_FAILS 次后停止自动重连（不再刷日志/耗电），
+   置离线状态；之后由用户主动触发（唤醒/配置变更）或下次开机再试 */
+#define WS_MAX_RECONNECT_FAILS 10
+static volatile bool s_gave_up = false;
+
+/* 绑定等待期标记（bind_retry_task 运行中）：此期间由探测任务独占 WS 启停，
+   其它重连路径必须让路。定义提前，供 websocket_force_reconnect 判断。 */
+static volatile bool s_bind_retry_running = false;
+
+/* 网络是否已拿到 IP（用于区分"上电时序未就绪"和"服务端不可达"） */
+static bool net_has_ip(void)
+{
+    char ip[16];
+    return wifi_get_ip_str(ip, sizeof(ip));
+}
 
 static esp_websocket_client_handle_t s_client = NULL;
 static bool s_is_connected = false;
@@ -72,21 +91,123 @@ static void reconnect_task(void *arg)
 // 对已连接的连接,esp_websocket_client_start() 会先 stop 再 connect,触发完整重连流程。
 void websocket_force_reconnect(void)
 {
-    if (!s_client) return;
+    // 绑定等待期由 bind_retry_task 统一控制探测节奏，其它路径不得抢着重连
+    if (s_bind_retry_running) return;
+    if (!s_client) {
+        // 客户端不存在（配网期间被销毁 / 初始化失败 / 未配置服务端）：
+        // 重建走 websocket_init，内部按服务器配置决定是否真的创建客户端。
+        // 唤醒失败等用户触发路径都会走到这里，不能因客户端为空而静默返回。
+        websocket_init();
+        return;
+    }
     if (s_ws_mutex) xSemaphoreTake(s_ws_mutex, portMAX_DELAY);
     if (s_reconnect_pending) {
         if (s_ws_mutex) xSemaphoreGive(s_ws_mutex);
         return;
     }
+    // 用户主动触发 / 配置变更：退出"重连已停止"状态，重新开始计数
+    if (s_gave_up) {
+        s_gave_up = false;
+        s_disconnect_count = 0;
+        ESP_LOGW(TAG, "退出离线状态，重新尝试连接");
+    }
     s_reconnect_pending = true;
     s_is_connected = false;
     if (s_ws_mutex) xSemaphoreGive(s_ws_mutex);
     ESP_LOGW(TAG, "配置已更新,强制重连 WebSocket 使新配置生效");
-    xTaskCreate(reconnect_task, "ws_recon", 2048, NULL, 3, NULL);
+    // 栈放 PSRAM（内部 RAM 只剩几 KB 时，动态 2KB 内部栈会创建失败）
+    BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(
+        reconnect_task, "ws_recon", 2048, NULL, 3, NULL,
+        BOARD_TASK_CORE_1, BOARD_STACK_CAPS_AUDIO);
+    if (ok != pdPASS) {
+        // 内存不足建不了任务：必须清 pending，否则以后所有重连请求被这个
+        // 标志永久卡死（表现为"服务端重连再也不动"）
+        ESP_LOGE(TAG, "创建重连任务失败（内存不足），重置重连标志");
+        if (s_ws_mutex) xSemaphoreTake(s_ws_mutex, portMAX_DELAY);
+        s_reconnect_pending = false;
+        if (s_ws_mutex) xSemaphoreGive(s_ws_mutex);
+    }
+}
+
+bool websocket_is_offline(void)
+{
+    return s_gave_up;
+}
+
+// 用户主动触发重连（唤醒失败、界面操作等）：清计数并从离线状态恢复
+void websocket_reconnect_now(void)
+{
+    websocket_force_reconnect();
+}
+
+/* 配网前销毁 WS 客户端：释放 6KB 任务栈 + 传输缓冲（内部 RAM）。
+   设置页 AP 配网在满负荷状态（音频/唤醒已运行，内部 RAM 仅 ~9KB）下进入，
+   AP 热点 + HTTP 服务（8KB 栈）拿不到内存 → "开不了热点"。
+   取消配网、WiFi 恢复后由 websocket_on_network_up 自动重建客户端并重连。 */
+void websocket_shutdown_for_provisioning(void)
+{
+    esp_websocket_client_handle_t c;
+    if (s_ws_mutex) xSemaphoreTake(s_ws_mutex, portMAX_DELAY);
+    c = s_client;
+    s_client = NULL;          // 先摘除：事件处理器与重连路径立即失效，防止 use-after-free
+    s_is_connected = false;
+    s_gave_up = false;        // 重建后从干净状态开始（之前"离线"状态不再有意义）
+    if (s_ws_mutex) xSemaphoreGive(s_ws_mutex);
+    if (c) {
+        ESP_LOGW(TAG, "销毁 WebSocket 客户端，释放内存");
+        esp_websocket_client_destroy(c);
+    }
+}
+
+/* WiFi 拿到 IP 后调用。
+   上电时 WebSocket 客户端可能先于 DHCP 创建（保证开机菜单不被联网阻塞），
+   首次连接失败后库任务可能停摆；网络就绪时主动重建一次，避免"永远连不上"。 */
+void websocket_on_network_up(void)
+{
+    if (!s_client) {
+        // 配网期间客户端被销毁，或用户未配置服务端地址（websocket_init
+        // 内部会按配置决定是否创建客户端）；WiFi 恢复后在这里重建并连接
+        websocket_init();
+        return;
+    }
+    if (s_is_connected || s_gave_up || s_reconnect_pending) return;
+    ESP_LOGI(TAG, "网络已就绪，立即重建 WebSocket 连接");
+    websocket_force_reconnect();
+}
+
+// 停止客户端（不能在 websocket 事件任务上下文调用 stop）
+static void ws_stop_task(void *arg)
+{
+    (void)arg;
+    if (s_client) {
+        esp_websocket_client_stop(s_client);
+    }
+    if (s_ws_mutex) xSemaphoreTake(s_ws_mutex, portMAX_DELAY);
+    s_reconnect_pending = false;
+    if (s_ws_mutex) xSemaphoreGive(s_ws_mutex);
+    vTaskDelete(NULL);
+}
+
+/* 连续重连失败达到上限：停止自动重连，保留离线状态（供 UI 显示），
+   不再周期刷新日志/耗电。重启或用户主动触发才会再试。 */
+static void ws_enter_offline(void)
+{
+    if (s_gave_up) return;
+    s_gave_up = true;
+    ESP_LOGE(TAG, "连续 %d 次重连失败，停止自动重连（离线，等待用户主动触发或下次开机）",
+             WS_MAX_RECONNECT_FAILS);
+    display_show_status("离线：重连已停止");
+    xTaskCreate(ws_stop_task, "ws_stop", 2048, NULL, 3, NULL);
 }
 static bool s_music_streaming = false;    // 音乐推流模式(play_audio + tts_task_id="play_music")
 static char s_server_http_base[256] = {0}; // HTTP 基础 URL（用于 OTA 查询）
 static bool s_ota_checked = false;         // OTA 是否已检查过（仅首次连接检查）
+// OTA 检查任务栈：编译期静态预留（BSS，内部 RAM 天然连续）。
+// 动态创建 6KB 内部栈在开机 ~5 秒后必然失败（内部剩余 11-17KB 但最大连续块
+// 只有 4-5KB，重试 30 秒也拿不到）。静态预留彻底绕开堆碎片；任务为一次性
+// 自删除，栈内存保留复用（每台设备只需 6KB，换取 OTA 检查/表情下载稳定可用）。
+static StackType_t s_ota_task_stack[6144 / sizeof(StackType_t)];
+static StaticTask_t s_ota_task_tcb;
 // OTA 检查任务创建失败后的重试定时器（上电初期内存紧张，8KB 任务栈可能分配失败）
 static esp_timer_handle_t s_ota_check_retry_timer = NULL;
 #define OTA_CHECK_RETRY_DELAY_US (30 * 1000 * 1000)  // 30 秒后重试
@@ -149,6 +270,7 @@ static void drain_check_timer_cb(void *arg)
 	        display_show_status("聆听中");
         display_show_emotion("聆听中");
         display_show_text("");
+        status_led_set_mode(STATUS_LED_MODE_LISTENING);
     } else if (action == DRAIN_ACTION_SESSION_END) {
         // 二进制 "03" (SID_TTS_END)：会话结束，与 Arduino SID_TTS_END 一致
         // Arduino 流程：wait_mp3_player_done → send over("03") → clear tts_task_id → session_end
@@ -356,6 +478,7 @@ static void send_audio_over(void)
     display_show_status("等待唤醒...");
     display_show_emotion("休息中");
     display_show_text("");  // 清除底部字幕
+    status_led_set_mode(STATUS_LED_MODE_OFF);
 }
 
 static void handle_audio_binary_message(const uint8_t *payload, size_t len)
@@ -380,6 +503,15 @@ static void handle_audio_binary_message(const uint8_t *payload, size_t len)
 
     const uint8_t *audio_data = payload + 6;
     size_t audio_len = len - 6;
+
+    // 对讲 PCM 帧（session_id="3000"）：对端麦克风的 16kHz/16bit/mono 原始 PCM，
+    // 直接写入扬声器（不经过 MP3 解码），与 status 无关
+    if (memcmp(session_id, "3000", 4) == 0) {
+        if (audio_len > 0) {
+            audio_spk_write_pcm(audio_data, audio_len);
+        }
+        return;
+    }
 
     // 唤醒提示音缓存帧（对齐 Arduino SID_TONE_CACHE="1000" / SID_WAKEUP_REP_CACHE="1001"）：
     // 服务端连接时下发，存入缓存供唤醒时播放，不直接播放（否则会混入连接提示音乱响）
@@ -552,16 +684,206 @@ static void handle_audio_binary_event(const esp_websocket_event_data_t *data)
     }
 }
 
+/* 表情下载延后重试：设备待绑定、会话进行中或内部内存不足时，30 秒后再看一次。
+   门槛 5000/2500（与 ota_check_task 一致）：下载崩溃的真正根因是 SPIFFS 队列
+   类型错误（代码字节被当函数指针），memfix19 已修；HTTP 缓冲压到 2KB 后
+   3KB 最大连续块即可下载。 */
+static volatile bool s_emoji_retry_running = false;
+
+static void emoji_retry_task(void *arg)
+{
+    (void)arg;
+    for (int i = 0; i < 10; i++) {
+        vTaskDelay(pdMS_TO_TICKS(30000));
+        if (device_bind_pending()) {
+            ESP_LOGI(TAG, "表情下载延后(%d/10)：等待绑定完成", i + 1);
+            continue;
+        }
+        if (audio_mic_is_running() || audio_spk_is_playing() || ota_is_updating()) {
+            ESP_LOGI(TAG, "表情下载延后(%d/10)：会话/OTA 进行中", i + 1);
+            continue;
+        }
+        long fi = (long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+        long lb = (long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+        if (fi < 5000 || lb < 2500) {
+            ESP_LOGW(TAG, "表情下载延后(%d/10)：内部RAM不足 free=%ld largest=%ld",
+                     i + 1, fi, lb);
+            continue;
+        }
+        ESP_LOGI(TAG, "重试表情下载(%d/10)", i + 1);
+        download_gifs();
+        if (gif_download_is_busy()) {
+            // 等下载结束后补做 OTA 检查：首次启动时因内存不足跳过了 OTA，
+            // 只下表情不查 OTA 会让设备永远收不到升级提示。
+            for (int w = 0; w < 360 && gif_download_is_busy(); w++) {
+                vTaskDelay(pdMS_TO_TICKS(500));
+            }
+            if (!gif_download_is_busy()) {
+                ESP_LOGI(TAG, "表情重试下载结束，补做 OTA 检查");
+                if (s_ws_mutex) xSemaphoreTake(s_ws_mutex, portMAX_DELAY);
+                s_ota_checked = false;
+                if (s_ws_mutex) xSemaphoreGive(s_ws_mutex);
+                websocket_trigger_ota_check();
+            }
+            break;
+        }
+    }
+    s_emoji_retry_running = false;
+    vTaskDelete(NULL);
+}
+
+/* 绑定模式：服务端发完绑定码会主动关闭连接（code=1000 Need binding），库的
+   自动重连会每 3 秒连一次、再被关一次，形成“服务已关闭，自动重连中”刷屏。
+   这里不再销毁客户端（销毁/重建会释放并被表情下载任务复用，实测触发
+   InstrFetchProhibited 崩溃），改为 stop 暂停库任务，每 30 秒 start 探测一次。
+   必须在非 websocket 任务上下文调用 stop。 */
+static void ws_stop_keep_client(void)
+{
+    if (s_ws_mutex) xSemaphoreTake(s_ws_mutex, portMAX_DELAY);
+    esp_websocket_client_handle_t c = s_client;
+    s_is_connected = false;
+    if (s_ws_mutex) xSemaphoreGive(s_ws_mutex);
+    if (c) {
+        esp_err_t e = esp_websocket_client_stop(c);
+        if (e != ESP_OK) {
+            ESP_LOGW(TAG, "绑定等待：暂停 WS 失败 %s", esp_err_to_name(e));
+        }
+    }
+}
+
+static void bind_retry_task(void *arg)
+{
+    (void)arg;
+    // 等 CLOSED 回调（在库任务里执行）返回后再 stop
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    ws_stop_keep_client();
+    ESP_LOGW(TAG, "绑定模式：暂停 WS 自动重连，等待绑定；每 30 秒探测一次");
+
+    esp_err_t start_err = ESP_OK;
+    for (int i = 0; i < 20; i++) {
+        vTaskDelay(pdMS_TO_TICKS(30000));
+        if (!device_bind_pending()) {
+            // 已通过其它路径完成绑定：恢复正常连接
+            ESP_LOGI(TAG, "待绑定标记已清除，恢复 WS 连接");
+            break;
+        }
+        if (websocket_is_connected()) break;
+        ESP_LOGI(TAG, "绑定探测(%d/20)：重连服务端", i + 1);
+        if (s_ws_mutex) xSemaphoreTake(s_ws_mutex, portMAX_DELAY);
+        start_err = s_client ? esp_websocket_client_start(s_client) : ESP_FAIL;
+        if (s_ws_mutex) xSemaphoreGive(s_ws_mutex);
+        if (start_err != ESP_OK) {
+            ESP_LOGW(TAG, "绑定探测启动失败: %s", esp_err_to_name(start_err));
+            continue;
+        }
+        vTaskDelay(pdMS_TO_TICKS(3000));
+        if (websocket_is_connected()) {
+            ESP_LOGI(TAG, "服务端已接纳连接（绑定完成），恢复会话");
+            break;
+        }
+        if (device_bind_pending()) ws_stop_keep_client();
+    }
+
+    s_bind_retry_running = false;
+    // 兜底：退出探测循环时确保连接处于工作状态（已连接则无需处理）
+    if (!websocket_is_connected()) {
+        if (s_ws_mutex) xSemaphoreTake(s_ws_mutex, portMAX_DELAY);
+        if (s_client) esp_websocket_client_start(s_client);
+        if (s_ws_mutex) xSemaphoreGive(s_ws_mutex);
+    }
+    vTaskDelete(NULL);
+}
+
 // OTA 检查任务（与 Arduino on_ready → auto_update 一致）
 // 在独立任务中执行，避免阻塞 WebSocket 事件处理
 static void ota_check_task(void *arg)
 {
     ESP_LOGI(TAG, "OTA 检查任务启动");
-    // 等待 WebSocket 连接稳定，让初始握手和配置同步完成
-    vTaskDelay(pdMS_TO_TICKS(2000));
+    // 任务在开机早期（websocket_init）预创建，此时 WiFi/WS 尚未连接。
+    // 等待 WebSocket 连接（最多 90 秒，每 500ms 查一次），连上后再稳 2 秒
+    // 让初始握手和配置同步完成。
+    // 90 秒仍没连上 WS 但 WiFi 已联网（服务器不可达场景）也可继续——STA
+    // 网络接口存在时 DNS 是安全的。但若 WiFi 根本没联网（开机配网热点
+    // 模式，flash-all 新设备必现），绝不能发起 OTA HTTP：STA netif 不存在，
+    // lwIP getaddrinfo → netconn_gethostbyname 会 LoadProhibited 崩溃重启
+    // （memfix5 实测：新设备开机自动进配网，30 秒超时路径照常发 HTTP，
+    // 无限重启循环）。此时放弃本轮检查，下次开机或 WS 连接事件再触发。
+    for (int i = 0; i < 180 && !websocket_is_connected(); i++) {
+        // 绑定等待：WS 按设计被关闭，不能傻等 90 秒；立刻走表情优先下载
+        if (device_bind_pending()) break;
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+    if (websocket_is_connected()) {
+        // 6 秒：给绑定码/首屏状态留出时间，避免绑定界面与表情下载并发
+        vTaskDelay(pdMS_TO_TICKS(6000));
+    } else if (device_bind_pending() && wifi_is_connected()) {
+        // 绑定等待：WS 按设计断开，不再干等 90 秒，直接走下面的跳过分支
+        ESP_LOGI(TAG, "绑定等待中：本轮不做表情下载/OTA");
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    } else if (!wifi_is_connected()) {
+        ESP_LOGW(TAG, "90 秒内未联网（可能处于配网模式），放弃本轮 OTA 检查与表情下载");
+        vTaskDelete(NULL);
+        return;  // 不会执行到这里
+    } else {
+        vTaskDelay(pdMS_TO_TICKS(2000));  // WiFi 刚连上（WS 未通），稳住 DHCP/DNS
+    }
 
-    // 会话进行中（麦克风采集/音频播放）不做 OTA：写 flash 会卡顿音频、打断会话
+    // 待绑定：不下表情、不查 OTA。memfix14 实测在绑定等待期下载表情，HTTP/JSON
+    // 分配会在内部 RAM 枯竭时踩坏任务栈（InstrFetchProhibited）导致十几秒重启。
+    // 清掉 s_ota_checked，绑定成功后由 bind_clear_task 重新触发本任务。
+    if (device_bind_pending()) {
+        ESP_LOGW(TAG, "设备待绑定：跳过表情下载与 OTA，绑定完成后自动重试");
+        if (s_ws_mutex) xSemaphoreTake(s_ws_mutex, portMAX_DELAY);
+        s_ota_checked = false;
+        if (s_ws_mutex) xSemaphoreGive(s_ws_mutex);
+        vTaskDelete(NULL);
+        return;
+    }
+
+    // 注意：不要在这里 wakeup_stop() 换内存——stop 会销毁 AFE/模型/I2S，
+    // 而 wakeup_resume() 在 AFE 模式下不会重建（只清参考数据），会导致唤醒
+    // 永久失效。内存改由 WiFi cache tx 减半 + WS 缓冲收紧来腾。
+
+    // 表情优先：先下载表情，再检查 OTA。未配置服务端地址时不下载。
+    if (display_has_graphic() && s_server_http_base[0] != '\0') {
+        long fi = (long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+        long lb = (long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+        if (audio_mic_is_running() || audio_spk_is_playing()) {
+            ESP_LOGW(TAG, "会话进行中，延后表情下载");
+        } else if (fi < 5000 || lb < 2500) {
+            // 门槛 5000/2500：HTTP 客户端接收缓冲已压到 2KB（memfix23），
+            // 3KB 最大连续块即可完成下载；崩溃根因（SPIFFS 队列类型）已修。
+            ESP_LOGW(TAG, "内部RAM不足，延后表情下载 free=%ld largest=%ld", fi, lb);
+        } else if (!gif_download_is_busy()) {
+            ESP_LOGI(TAG, "触发表情下载 free=%ld largest=%ld", fi, lb);
+            download_gifs();
+        } else {
+            ESP_LOGI(TAG, "表情下载已在进行中，跳过");
+        }
+        /* 本次没下起来（内存不足/失败）→ 30 秒后再试，最多 10 次 */
+        if (!gif_download_is_busy() && !s_emoji_retry_running) {
+            s_emoji_retry_running = true;
+            BaseType_t r = xTaskCreatePinnedToCoreWithCaps(
+                emoji_retry_task, "emo_retry", 3072, NULL, 1, NULL,
+                BOARD_TASK_CORE_1, BOARD_STACK_CAPS_AUDIO);
+            if (r != pdPASS) {
+                s_emoji_retry_running = false;
+                ESP_LOGW(TAG, "创建表情重试任务失败，本次放弃");
+            }
+        }
+        /* 等本次下载结束再查 OTA（表情优先），最多 180 秒 */
+        for (int w = 0; w < 360 && gif_download_is_busy(); w++) {
+            vTaskDelay(pdMS_TO_TICKS(500));
+        }
+        ESP_LOGI(TAG, "表情下载阶段结束（busy=%d）", gif_download_is_busy());
+    } else {
+        // headless（无图形显示，如 ESP32-C3 无屏板型）：跳过 GIF 下载，避免占用 RAM
+        ESP_LOGI(TAG, "无图形显示（headless），跳过 GIF 下载");
+    }
+
+    // OTA 放在表情之后
     if (audio_mic_is_running() || audio_spk_is_playing()) {
+        // 会话进行中（麦克风采集/音频播放）不做 OTA：写 flash 会卡顿音频、打断会话
         ESP_LOGW(TAG, "会话进行中（mic=%d spk=%d），跳过本次 OTA 检查",
                  audio_mic_is_running(), audio_spk_is_playing());
     } else if (s_server_http_base[0] == '\0') {
@@ -576,26 +898,28 @@ static void ota_check_task(void *arg)
         }
     }
 
-    // 先版本后表情：OTA 检查完成（无论是否升级）后再启动表情下载。
-    // OTA 成功路径会 esp_restart，不会执行到这里
-    if (display_has_graphic()) {
-        if (!gif_download_is_busy()) {
-            ESP_LOGI(TAG, "OTA 检查完成，触发表情下载");
-            download_gifs();
-        } else {
-            ESP_LOGI(TAG, "表情下载已在进行中，跳过");
-        }
-    } else {
-        // headless（无图形显示，如 ESP32-C3 无屏板型）：跳过 GIF 下载，避免占用 RAM
-        ESP_LOGI(TAG, "无图形显示（headless），跳过 GIF 下载");
-    }
+    // 下载/OTA 结束（OTA 若已请求重启则不会走到这里）
+    ESP_LOGI(TAG, "下载/OTA 阶段结束：free=%ld",
+             (long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 
-    vTaskDeleteWithCaps(NULL);  /* 配合 xTaskCreatePinnedToCoreWithCaps 释放 PSRAM 栈 */
+    vTaskDelete(NULL);  /* 栈/TCB 为静态预留（s_ota_task_stack），删除时不需要释放 */
+}
+
+// 创建 OTA 检查任务（须持有 s_ws_mutex；成功时置 s_ota_checked）。
+// 栈/TCB 用编译期静态预留（见 s_ota_task_stack 注释）：内部 RAM 堆在开机
+// 数秒后碎片化，动态分配 6KB 连续栈不再可行。静态预留天然落在内部 RAM，
+// 满足 flash mmap 期间缓存禁用对栈位置的硬性要求。
+static bool ota_check_create_task_locked(void)
+{
+    TaskHandle_t h = xTaskCreateStaticPinnedToCore(
+        ota_check_task, "ota_check", sizeof(s_ota_task_stack), NULL, 3,
+        s_ota_task_stack, &s_ota_task_tcb, BOARD_TASK_CORE_1);
+    if (h == NULL) return false;
+    s_ota_checked = true;
+    return true;
 }
 
 // OTA 检查任务创建失败后的重试：一次性定时器，30 秒后重试。
-// 上电初期 WakeNet/音频/WiFi 已占用大量内存，8KB 任务栈可能分配失败；
-// 稍后内存释放后再试，避免 OTA 检查与表情下载永久缺失。
 static void ota_check_retry_cb(void *arg)
 {
     if (s_ws_mutex) xSemaphoreTake(s_ws_mutex, portMAX_DELAY);
@@ -603,17 +927,7 @@ static void ota_check_retry_cb(void *arg)
         if (s_ws_mutex) xSemaphoreGive(s_ws_mutex);
         return;
     }
-    // ota_check_task 必须用内部 RAM 栈：ota_confirm_current_app 内部调用
-    // esp_ota_get_state_partition → esp_partition_mmap 会冻结缓存，
-    // 栈在 PSRAM 会触发 s_task_stack_is_sane_when_cache_frozen 断言。
-    // 注意：MALLOC_CAP_8BIT 单独使用不保证内部 RAM（PSRAM 也满足该能力），
-    // 必须显式加 MALLOC_CAP_INTERNAL 强制栈落在内部 RAM。
-    // 内部 RAM 紧张，栈收紧到 6KB（HTTP 查询 + flash mmap 调用链约 3-4KB）。
-    BaseType_t ret = xTaskCreatePinnedToCoreWithCaps(
-        ota_check_task, "ota_check", 6144, NULL, 3, NULL,
-        BOARD_TASK_CORE_1, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (ret == pdPASS) {
-        s_ota_checked = true;
+    if (ota_check_create_task_locked()) {
         ESP_LOGI(TAG, "OTA 检查任务重试创建成功");
     } else {
         ESP_LOGW(TAG, "OTA 检查任务重试创建失败，30 秒后再次重试");
@@ -652,23 +966,31 @@ void websocket_trigger_ota_check(void)
         if (s_ws_mutex) xSemaphoreGive(s_ws_mutex);
         return;
     }
-    // ota_check_task 必须用内部 RAM 栈：ota_confirm_current_app 内部调用
-    // esp_ota_get_state_partition → esp_partition_mmap 会冻结缓存，
-    // 栈在 PSRAM 会触发 s_task_stack_is_sane_when_cache_frozen 断言。
-    // 注意：MALLOC_CAP_8BIT 单独使用不保证内部 RAM（PSRAM 也满足该能力），
-    // 必须显式加 MALLOC_CAP_INTERNAL 强制栈落在内部 RAM。
-    // 内部 RAM 紧张，栈收紧到 6KB（HTTP 查询 + flash mmap 调用链约 3-4KB）。
-    BaseType_t ret = xTaskCreatePinnedToCoreWithCaps(
-        ota_check_task, "ota_check", 6144, NULL, 3, NULL,
-        BOARD_TASK_CORE_1, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (ret == pdPASS) {
-        s_ota_checked = true;
+    if (ota_check_create_task_locked()) {
         ESP_LOGI(TAG, "已创建 OTA 检查任务");
     } else {
         ESP_LOGW(TAG, "创建 OTA 检查任务失败，30 秒后重试");
         schedule_ota_check_retry();
     }
     if (s_ws_mutex) xSemaphoreGive(s_ws_mutex);
+}
+
+/* 连接保持 5 秒仍在线 = 服务端已接纳（已绑定）。
+   未绑定时服务端发完绑定码会立即关闭，等不到 5 秒。 */
+static void bind_clear_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(5000));
+    if (websocket_is_connected() && device_bind_pending()) {
+        device_bind_clear();
+        // 绑定完成后立即补做表情下载与 OTA（绑定期间这两项都被跳过）
+        if (s_ws_mutex) xSemaphoreTake(s_ws_mutex, portMAX_DELAY);
+        s_ota_checked = false;
+        if (s_ws_mutex) xSemaphoreGive(s_ws_mutex);
+        ESP_LOGI(TAG, "绑定完成：重新触发表情下载与 OTA 检查");
+        websocket_trigger_ota_check();
+    }
+    vTaskDelete(NULL);
 }
 
 static void websocket_event_handler(void *handler_args, esp_event_base_t base,
@@ -705,10 +1027,18 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
         }
         // 首次连接时检查 OTA 升级（与 Arduino on_ready → auto_update 一致）
         websocket_trigger_ota_check();
+        // 若仍处于待绑定：5 秒后仍在线则说明服务端已接纳，清除待绑定标记
+        if (device_bind_pending()) {
+            xTaskCreatePinnedToCoreWithCaps(bind_clear_task, "bind_clear", 2048,
+                                            NULL, 1, NULL, BOARD_TASK_CORE_1,
+                                            BOARD_STACK_CAPS_AUDIO);
+        }
         break;
 
     case WEBSOCKET_EVENT_DISCONNECTED:
         ESP_LOGI(TAG, "EVENT_DISCONNECTED");
+        // 对讲：连接断开立即结束通话/界面，避免停在"通话中"却没有音频
+        intercom_on_disconnected();
         // 清缓存必须在持锁前调用：websocket_cache_clear 内部会取 s_ws_mutex，
         // 持锁调用会死锁（非递归互斥锁），事件循环任务卡死后断开检测/重连全部失效
         websocket_cache_clear();
@@ -726,10 +1056,17 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
         // ===== 断线自愈 =====
         // 服务端重启窗口内：库的自动重连（reconnect_timeout_ms=3000）自行恢复，
         // 这里只在 WiFi 真实掉线时拉 WiFi、断联超 5 分钟时整机重启兜底
-        s_disconnect_count++;
         int64_t now_ms = esp_timer_get_time() / 1000;
+        /* 上电阶段 DHCP 未完成时的连接失败不计入"服务端不可达"上限：
+           那是开机时序，WiFi 侧本身已有 10 次重试上限 */
+        if (net_has_ip()) s_disconnect_count++;
         ESP_LOGW(TAG, "EVENT_DISCONNECTED (连续第 %d 次)", s_disconnect_count);
-        if (!wifi_is_connected()) {
+        if (s_gave_up) {
+            // 已停止自动重连：只做本地状态清理，不再刷日志/拉起重连
+        } else if (s_disconnect_count >= WS_MAX_RECONNECT_FAILS) {
+            // 累计失败达上限：停掉客户端，进入离线状态（等用户主动触发或下次开机）
+            ws_enter_offline();
+        } else if (!wifi_is_connected()) {
             // WiFi 真实掉线（查 AP 记录而非事件位），自动重连救不了 WiFi，需主动重连
             ESP_LOGW(TAG, "检测到 WiFi 已掉线，触发 WiFi 重连");
             wifi_force_reconnect();
@@ -748,7 +1085,7 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
         // 恢复语音唤醒，断线期间仍可检测唤醒词
         wakeup_resume();
         power_manager_set_active(false);  // 回待机省电（WiFi modem sleep）
-        display_show_status("服务断开，自动重连中...");
+        if (!s_gave_up) display_show_status("服务断开，自动重连中...");
         break;
 
     case WEBSOCKET_EVENT_CLOSED:
@@ -775,7 +1112,23 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
         // 恢复语音唤醒，断线期间仍可检测唤醒词
         wakeup_resume();
         power_manager_set_active(false);  // 回待机省电（WiFi modem sleep）
-        display_show_status("服务已关闭，自动重连中...");
+        if (device_bind_pending()) {
+            /* 服务端发完绑定码就按设计关闭连接。不要显示“服务已关闭，自动
+               重连中”，也不让库 3 秒一次狂重连；改为释放 WS 内存、30 秒探测。 */
+            display_show_status("等待绑定，请输入验证码");
+            if (!s_bind_retry_running) {
+                s_bind_retry_running = true;
+                BaseType_t r = xTaskCreatePinnedToCoreWithCaps(
+                    bind_retry_task, "bind_retry", 4096, NULL, 1, NULL,
+                    BOARD_TASK_CORE_1, BOARD_STACK_CAPS_AUDIO);
+                if (r != pdPASS) {
+                    s_bind_retry_running = false;
+                    ESP_LOGW(TAG, "创建绑定探测任务失败，保持库自动重连");
+                }
+            }
+        } else {
+            display_show_status("服务已关闭，自动重连中...");
+        }
         break;
 
     case WEBSOCKET_EVENT_ERROR:
@@ -828,10 +1181,12 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
                 ESP_LOGI(TAG, "收到 session_end 纯文本");
                 // 与 Arduino 一致：如果 drain 动作已在等待，跳过
                 if (s_ws_mutex) xSemaphoreTake(s_ws_mutex, portMAX_DELAY);
-                if (s_drain_action != DRAIN_ACTION_NONE) {
+                if (s_drain_action == DRAIN_ACTION_SESSION_END) {
                     if (s_ws_mutex) xSemaphoreGive(s_ws_mutex);
                     return;
                 }
+                /* CONTINUE 残留不能挡住权威的 session_end（否则卡聆听中） */
+                s_drain_action = DRAIN_ACTION_NONE;
                 // 与 Arduino 一致：清除 session_id、tts_task_id、停止麦克风
                 s_current_session_id[0] = '\0';
                 s_current_tts_task_id[0] = '\0';
@@ -841,9 +1196,15 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
                 if (s_drain_check_timer) {
                     esp_timer_stop(s_drain_check_timer);
                 }
-                display_show_status("等待唤醒...");
-                display_show_emotion("休息中");
-                display_show_text("");
+                /* 对讲听写等场景可能只收到 session_end、没有识别结果：
+                   复位卡住的"聆听中"，避免消息页永久无响应 */
+                intercom_on_session_end();
+                if (!intercom_is_active()) {
+                    display_show_status("等待唤醒...");
+                    display_show_emotion("休息中");
+                    display_show_text("");
+                }
+                status_led_set_mode(STATUS_LED_MODE_OFF);
                 audio_spk_stop();
                 wakeup_resume();
                 power_manager_set_active(false);  // 回待机省电（WiFi modem sleep）
@@ -859,6 +1220,10 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
                     if (strcmp(type->valuestring, "play_audio_ws_conntceed") == 0) {
                         ESP_LOGI(TAG, "收到服务端连接确认，回复确认消息");
                         websocket_send_text("{\"type\":\"play_audio_ws_conntceed\"}");
+                    }
+                    // 对讲信令（好友列表 / 呼叫 / 来电 / 接听 / 挂断）
+                    else if (strncmp(type->valuestring, "intercom_", 9) == 0) {
+                        intercom_handle_json(json);
                     }
                     // 处理 stc_time - 服务端时间戳：设置系统时间（屏保时钟用），回复 cts_time
                     else if (strcmp(type->valuestring, "stc_time") == 0) {
@@ -914,9 +1279,13 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
                                 // 启动会话看门狗：记录 iat_start 时间，若服务端后续未及时
                                 // 发送唤醒音频/数据，10 秒内触发超时重连，避免设备卡死
                                 session_watchdog_start();
-                                display_show_status("聆听中");
-                                display_show_emotion("聆听中");
-                                display_show_text("");  // 新对话开始，清除上轮字幕
+                                /* 对讲/消息页在前台时不覆盖界面（听写中由消息页显示"聆听中"） */
+                                if (!intercom_is_active()) {
+                                    display_show_status("聆听中");
+                                    display_show_emotion("聆听中");
+                                    display_show_text("");  // 新对话开始，清除上轮字幕
+                                }
+                                status_led_set_mode(STATUS_LED_MODE_LISTENING);
                                 // Arduino: esp_ai_start_send_audio = true
                                 // 与 Arduino 一致：iat_start 时启动麦克风采集发送
                                 // Arduino 在 iat_start 设 esp_ai_start_send_audio = true，
@@ -971,6 +1340,7 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
                                 }
                                 display_show_status("说话中");
                                 display_show_emotion("说话中");
+                                status_led_set_mode(STATUS_LED_MODE_SPEAKING);
                             } else if (strcmp(status->valuestring, "tts_chunk_end") == 0) {
                                 ESP_LOGI(TAG, "TTS 音频块结束");
                             } else if (strcmp(status->valuestring, "tts_real_end") == 0) {
@@ -1005,10 +1375,11 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
                                     return;
                                 }
                                 if (cur_drain == DRAIN_ACTION_CONTINUE) {
-                                    if (s_ws_mutex) xSemaphoreGive(s_ws_mutex);
-                                    ESP_LOGI(TAG, "连续对话中，忽略 session_end");
-                                    cJSON_Delete(json);
-                                    return;
+                                    /* 02 的 drain 若卡在等音频排空，会一直保持 CONTINUE；
+                                       此时服务端因 ASR 超时发来的 session_end 是权威结束信号，
+                                       不能再忽略，否则 UI 永久停在"聆听中"、BOOT 也失去响应。 */
+                                    s_drain_action = DRAIN_ACTION_NONE;
+                                    ESP_LOGW(TAG, "连续对话中收到 session_end，按会话结束处理（清 drain 残留）");
                                 }
                                 // 与 Arduino 一致：清除 session_id、tts_task_id、停止麦克风
                                 s_current_session_id[0] = '\0';
@@ -1019,11 +1390,20 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
                                 if (s_drain_check_timer) {
                                     esp_timer_stop(s_drain_check_timer);
                                 }
-                                display_show_status("等待唤醒...");
-                                display_show_emotion("休息中");
-                                display_show_text("");
+                                /* 听写可能只收到 session_end、没有识别结果：
+                                   必须复位"聆听中"，否则消息页卡死且 BOOT 无响应 */
+                                intercom_on_session_end();
+                                /* 对讲/消息页在前台时不覆盖界面（听写结束回执由对讲页自己渲染） */
+                                if (!intercom_is_active()) {
+                                    display_show_status("等待唤醒...");
+                                    display_show_emotion("休息中");
+                                    display_show_text("");
+                                }
+                                status_led_set_mode(STATUS_LED_MODE_OFF);
                                 audio_spk_stop();
                                 wakeup_resume();
+                                /* 菜单被语音唤醒打断的会话结束后，回到功能选择菜单 */
+                                launcher_resume_after_session();
                                 power_manager_set_active(false);  // 回待机省电（WiFi modem sleep）
                             }
                         }
@@ -1033,7 +1413,10 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
                         cJSON *emotion_data = cJSON_GetObjectItem(json, "data");
                         if (emotion_data && cJSON_IsString(emotion_data)) {
                             ESP_LOGI(TAG, "收到情绪: %s", emotion_data->valuestring);
-                            display_show_emotion(emotion_data->valuestring);
+                            /* 对讲/消息页在前台时不让表情刷新覆盖界面 */
+                            if (!intercom_is_active()) {
+                                display_show_emotion(emotion_data->valuestring);
+                            }
                         }
                     }
                     // 处理指令（分发到 commands/ 目录中注册的处理函数）
@@ -1144,7 +1527,16 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
                         // 与 Arduino 一致：重置喇叭状态，准备接收 TTS
                         s_audio_playing = false;
                         if (s_ws_mutex) xSemaphoreGive(s_ws_mutex);
-                        // 不 wakeup_pause：Arduino 只在 iat_start 时才暂停
+                        // 服务端主动唤醒（后台/远程唤醒）也走会话开始。
+                        // 菜单/游戏/电子书在前台时保持画面不动、会话在后台进行；
+                        // 其余情况让位给 AI 会话（会话结束回菜单）。
+                        // 两种情况都要暂停唤醒检测，避免 iat_start 后 mic_task 与 afe_task 抢同一个 I2S RX。
+                        if (!launcher_keep_foreground()) {
+                            launcher_dismiss_for_wake();
+                        }
+                        wakeup_pause();
+                        display_show_status("聆听中");
+                        display_show_emotion("聆听中");
                     }
                     // 处理会话停止（Arduino 的 session_stop）
                     else if (strcmp(type->valuestring, "session_stop") == 0) {
@@ -1219,9 +1611,64 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
     }
 }
 
+/* 归一化服务器地址（配网页可填 IP:端口 / 域名 / 完整 URL）：
+   - "192.168.31.176:8088"       → ws://192.168.31.176:8088
+   - "example.com"               → ws://example.com:80（https 协议则 wss://…:443）
+   - "https://example.com"       → wss://example.com:443
+   - "wss://api.example.com/ws"  → wss://api.example.com:443（路径以设备固定路径为准）
+   端口留空时按协议补默认端口（http/ws=80，https/wss=443）。 */
+static void build_server_url(const char *proto, const char *addr, const char *port,
+                             char *out, size_t out_size)
+{
+    bool https = (proto && strcmp(proto, "https") == 0);
+    const char *p = addr ? addr : "";
+    while (*p == ' ' || *p == '\t') p++;
+
+    if (strncmp(p, "wss://", 6) == 0) { https = true; p += 6; }
+    else if (strncmp(p, "ws://", 5) == 0) { https = false; p += 5; }
+    else if (strncmp(p, "https://", 8) == 0) { https = true; p += 8; }
+    else if (strncmp(p, "http://", 7) == 0) { https = false; p += 7; }
+
+    // 只取 host[:port]，路径丢弃（WebSocket 路径固定为 SERVER_PATH）
+    char host[96] = {0};
+    size_t n = 0;
+    while (*p && *p != '/' && n < sizeof(host) - 1) {
+        host[n++] = *p++;
+    }
+    while (n > 0 && (host[n - 1] == ' ' || host[n - 1] == '\t')) {
+        host[--n] = '\0';
+    }
+    host[n] = '\0';
+    if (host[0] == '\0') {
+        strlcpy(out, SERVER_URL_DEFAULT, out_size);
+        return;
+    }
+
+    // host 本身已带端口（最后一个 ':' 之后全是数字）时忽略端口输入框
+    bool has_port = false;
+    const char *colon = strrchr(host, ':');
+    if (colon && colon[1]) {
+        has_port = true;
+        for (const char *q = colon + 1; *q; q++) {
+            if (*q < '0' || *q > '9') { has_port = false; break; }
+        }
+    }
+
+    const char *scheme = https ? "wss" : "ws";
+    if (has_port) {
+        snprintf(out, out_size, "%s://%s", scheme, host);
+    } else if (port && port[0]) {
+        snprintf(out, out_size, "%s://%s:%s", scheme, host, port);
+    } else {
+        snprintf(out, out_size, "%s://%s:%d", scheme, host, https ? 443 : 80);
+    }
+}
+
 esp_err_t websocket_init(void)
 {
     ESP_LOGI(TAG, "初始化WebSocket...");
+    s_gave_up = false;
+    s_disconnect_count = 0;
 
     // 获取设备MAC地址（DEVICE_ID 可能是 32 字符的 UUID，缓冲区需足够大）
     char device_mac[64];
@@ -1236,27 +1683,33 @@ esp_err_t websocket_init(void)
         // 从 ext4/ext5/ext6 组合构建服务器地址
         char ext4[8] = {0}, ext5[64] = {0}, ext6[8] = {0};
         size_t len = sizeof(ext4);
-        bool has_ext4 = (nvs_get_str(nvs_handle, "ext4", ext4, &len) == ESP_OK);
+        (void)(nvs_get_str(nvs_handle, "ext4", ext4, &len) == ESP_OK);
         len = sizeof(ext5);
         bool has_ext5 = (nvs_get_str(nvs_handle, "ext5", ext5, &len) == ESP_OK);
         len = sizeof(ext6);
-        bool has_ext6 = (nvs_get_str(nvs_handle, "ext6", ext6, &len) == ESP_OK);
+        (void)(nvs_get_str(nvs_handle, "ext6", ext6, &len) == ESP_OK);
 
-        if (has_ext4 && has_ext5 && has_ext6) {
-            // 自定义服务器: ext4(协议)+ext5(地址)+ext6(端口) → ws://addr:port
-            snprintf(server_url, sizeof(server_url), "%s://%s:%s",
-                     strcmp(ext4, "https") == 0 ? "wss" : "ws", ext5, ext6);
+        if (has_ext5 && ext5[0]) {
+            // 自定义服务器：支持域名/完整 URL，端口可留空（自动用 80/443）
+            build_server_url(ext4[0] ? ext4 : "http", ext5, ext6,
+                             server_url, sizeof(server_url));
             ESP_LOGI(TAG, "使用自定义服务器: %s", server_url);
         } else {
-            // 无完整服务器配置，使用本地默认地址
-            ESP_LOGW(TAG, "NVS 无完整服务器配置，使用默认地址: %s", SERVER_URL_DEFAULT);
-            strlcpy(server_url, SERVER_URL_DEFAULT, sizeof(server_url));
+            // 用户未配置服务端地址：不连接服务端（用户要求"没配服务端就不连"）。
+            // 配网页填好地址保存重启后、或运行时改配置触发 force_reconnect，
+            // 都会重新走到这里读取新配置。
+            ESP_LOGI(TAG, "未配置服务端地址（ext5 为空），跳过 WebSocket 连接");
+            s_server_http_base[0] = '\0';
+            nvs_close(nvs_handle);
+            return ESP_OK;
         }
 
         nvs_close(nvs_handle);
     } else {
-        // NVS 打开失败，使用默认值
-        strlcpy(server_url, SERVER_URL_DEFAULT, sizeof(server_url));
+        // NVS 打开失败：视为未配置服务端，不连接
+        ESP_LOGW(TAG, "NVS 打开失败，视为未配置服务端，跳过 WebSocket 连接");
+        s_server_http_base[0] = '\0';
+        return ESP_OK;
     }
 
     ESP_LOGD(TAG, "服务器地址: %s", server_url);
@@ -1294,8 +1747,14 @@ esp_err_t websocket_init(void)
         .buffer_size = 2048,       // C3 无 PSRAM：静态模式分配 2×buffer，降到 2KB 才能过初始化
         .task_stack = 6144,        // C3 收紧任务栈
 #else
-        .buffer_size = 16384,      // 16KB，防止 TTS 音频大二进制帧分片导致数据丢失
-        .task_stack = 8192,        // 8192：WebSocket 握手 + HTTP 解析需要足够栈
+        // memfix17：8KB → 4KB。非动态缓冲模式下 rx/tx 各占一份（共 8KB），
+        // 常驻 AFE 后内部最大连续块只有 4KB，表情下载/OTA 全被内存门槛挡住；
+        // 大帧分片由 s_bin_msg 重组逻辑按 payload_offset 拼接，收小不会丢数据。
+        .buffer_size = 4096,
+        // memfix24：5120 → 7168。唤醒后发送 start + 会话 JSON 处理会把栈打满，
+        // 实测 5120 触发 "stack overflow in task websocket_task" 立即重启。
+        // 8192 曾因内部最大连续块不足导致 WS 初始化失败，7168 是当前内存下的折中。
+        .task_stack = 7168,
 #endif
         .disable_auto_reconnect = false,   // 使用库自带的自动重连
         .enable_close_reconnect = true,    // 服务端关闭连接后由库自动重连（否则库任务退出后需手动重启，易卡死）
@@ -1331,6 +1790,12 @@ esp_err_t websocket_init(void)
         ESP_LOGE(TAG, "WebSocket启动失败: %s", esp_err_to_name(err));
         return err;
     }
+
+    // 预创建 OTA 检查任务（6KB 内部栈）：此刻处于开机早期，音频/SD/表情下载
+    // 尚未吃掉内部 RAM，最大连续块足够分配。之前等到首次 WS 连接事件（约 5 秒，
+    // 音频初始化之后）才创建，内部 RAM 碎片化后 6KB 连续块拿不到，OTA 检查与
+    // 表情下载全部缺失。任务内部会自行等待 WS 连接再执行检查。
+    websocket_trigger_ota_check();
 
     ESP_LOGI(TAG, "WebSocket初始化完成");
     return ESP_OK;
@@ -1434,6 +1899,9 @@ void websocket_reset_conversation_state(void)
 // keepalive 超时检测：如果超过 45 秒没收到 keepalive，主动断开
 void websocket_check_keepalive(void)
 {
+    // 已停止自动重连（离线）：不再做唤醒超时重连、复活、整机重启兜底
+    if (s_gave_up) return;
+
     int64_t now_ms = esp_timer_get_time() / 1000;
 
     // 唤醒响应超时检测（必须放在连接状态判断之前：即使 s_is_connected 为 false，
@@ -1457,6 +1925,31 @@ void websocket_check_keepalive(void)
     }
 
     if (!s_is_connected) {
+        /* 上电时 WebSocket 早于 DHCP 创建：首次连接失败后库任务可能停摆，
+           而 s_last_success_ms 仍为 0，原有 30s 复活逻辑不会触发。
+           这里对"从未连上"的情况补一条兜底：每 15 秒重建一次客户端。 */
+        static int64_t s_last_revive_ms = 0;
+        if (s_client && s_last_success_ms == 0 && wifi_is_connected()) {
+            if (s_last_revive_ms == 0) {
+                s_last_revive_ms = now_ms;
+            } else if (now_ms - s_last_revive_ms > 15000) {
+                s_last_revive_ms = now_ms;
+                if (s_ws_mutex) xSemaphoreTake(s_ws_mutex, portMAX_DELAY);
+                bool need_revive = !s_reconnect_pending;
+                if (need_revive) s_reconnect_pending = true;
+                if (s_ws_mutex) xSemaphoreGive(s_ws_mutex);
+                if (need_revive) {
+                    ESP_LOGW(TAG, "服务从未连上，重建 WebSocket 客户端");
+                    if (xTaskCreate(reconnect_task, "ws_recon", 2048, NULL, 3, NULL) != pdPASS) {
+                        // 建任务失败必须清 pending，否则复活逻辑被永久卡死
+                        if (s_ws_mutex) xSemaphoreTake(s_ws_mutex, portMAX_DELAY);
+                        s_reconnect_pending = false;
+                        if (s_ws_mutex) xSemaphoreGive(s_ws_mutex);
+                        ESP_LOGW(TAG, "创建重连任务失败（内存不足），稍后重试");
+                    }
+                }
+            }
+        }
         // 复活保障：手动 start/stop 与库的自动重连竞态可能让客户端彻底停摆
         // （状态机停在 STOPPED，自动重连不再工作），断联 30s 后强制重建一次
         if (s_client && s_last_success_ms != 0 &&
@@ -1467,7 +1960,13 @@ void websocket_check_keepalive(void)
             if (s_ws_mutex) xSemaphoreGive(s_ws_mutex);
             if (need_revive) {
                 ESP_LOGW(TAG, "断联超 30s 且客户端未恢复，强制重建连接");
-                xTaskCreate(reconnect_task, "ws_recon", 2048, NULL, 3, NULL);
+                if (xTaskCreate(reconnect_task, "ws_recon", 2048, NULL, 3, NULL) != pdPASS) {
+                    // 建任务失败必须清 pending，否则复活逻辑被永久卡死
+                    if (s_ws_mutex) xSemaphoreTake(s_ws_mutex, portMAX_DELAY);
+                    s_reconnect_pending = false;
+                    if (s_ws_mutex) xSemaphoreGive(s_ws_mutex);
+                    ESP_LOGW(TAG, "创建重连任务失败（内存不足），稍后重试");
+                }
             }
         }
         // 整机重启兜底：库自动重连 + 复活保障都失效时，断联超 5 分钟整机重启

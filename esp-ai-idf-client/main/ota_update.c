@@ -24,6 +24,11 @@
 #include "freertos/task.h"
 
 #include "device_id.h"
+#include "board_compat.h"
+#include "driver/gpio.h"
+#include "esp_timer.h"
+#include "power_manager.h"
+#include "eeui_port.h"
 
 static const char *TAG = "ota_update";
 
@@ -50,9 +55,11 @@ static void send_ota_progress(int percent)
     websocket_send_text(msg);
 }
 
-// 解析服务端响应，提取 bin_url
+// 解析服务端响应，提取 bin_url 及升级说明
 // 返回：1=需要更新，0=已是最新，-1=错误
-static int parse_ota_response(const char *json_str, char *bin_url, size_t url_size)
+static int parse_ota_response(const char *json_str, char *bin_url, size_t url_size,
+                              char *new_ver, size_t ver_size, int *size_bytes,
+                              char *notes, size_t notes_size)
 {
     cJSON *root = cJSON_Parse(json_str);
     if (!root) {
@@ -70,6 +77,28 @@ static int parse_ota_response(const char *json_str, char *bin_url, size_t url_si
                 cJSON *url = cJSON_GetObjectItem(data, "bin_url");
                 if (url && cJSON_IsString(url) && strlen(url->valuestring) > 0) {
                     strlcpy(bin_url, url->valuestring, url_size);
+                    // 版本标识：优先后台填写的版本名，缺失时用 bin_id 前 8 位
+                    cJSON *ver = cJSON_GetObjectItem(data, "version");
+                    cJSON *bid = cJSON_GetObjectItem(data, "bin_id");
+                    if (ver && cJSON_IsString(ver) && ver->valuestring[0] &&
+                        strcmp(ver->valuestring, FIRMWARE_VERSION) != 0) {
+                        strlcpy(new_ver, ver->valuestring, ver_size);
+                    } else if (bid && cJSON_IsString(bid) && bid->valuestring[0]) {
+                        snprintf(new_ver, ver_size, "%.8s", bid->valuestring);
+                    } else {
+                        new_ver[0] = '\0';
+                    }
+                    cJSON *sz = cJSON_GetObjectItem(data, "size");
+                    if (size_bytes) {
+                        *size_bytes = (sz && cJSON_IsNumber(sz)) ? sz->valueint : 0;
+                    }
+                    cJSON *nt = cJSON_GetObjectItem(data, "notes");
+                    if (notes && notes_size) {
+                        strlcpy(notes,
+                                (nt && cJSON_IsString(nt) && nt->valuestring[0])
+                                    ? nt->valuestring : "",
+                                notes_size);
+                    }
                     result = 1;  // 需要更新
                 } else {
                     ESP_LOGW(TAG, "bin_url 为空，无需更新");
@@ -84,6 +113,81 @@ static int parse_ota_response(const char *json_str, char *bin_url, size_t url_si
 
     cJSON_Delete(root);
     return result;
+}
+
+// ==================== 升级询问弹窗 + 省电挂起 ====================
+// 全程（询问 → 下载 → 完成/失败）挂起省电与屏保，不修改用户保存的省电配置
+static void ota_ps_suspend(void)
+{
+    power_manager_suspend_power_save(true);
+}
+
+static void ota_ps_resume(void)
+{
+    power_manager_suspend_power_save(false);
+}
+
+/**
+ * 弹出"发现新版本"确认框，阻塞等待用户选择
+ * 短按 BOOT 切换选项，长按 BOOT（≥800ms）确认当前选项；长按不会再触发切换
+ * @return true=确定升级；false=取消
+ */
+static bool ota_ask_user(const char *ver, int size_bytes, const char *notes)
+{
+    const board_config_t *cfg = board_get_config();
+    // 无图形屏或无确认键：保持原来自动升级行为
+    if (!display_has_graphic() || !cfg || cfg->wake_button_gpio < 0) return true;
+
+    char size_text[24] = {0};
+    if (size_bytes > 0) {
+        snprintf(size_text, sizeof(size_text), "%.1f MB", size_bytes / 1048576.0);
+    }
+
+    ESP_LOGW(TAG, "发现新版本 %s（%s）：等待用户确认", ver, size_text[0] ? size_text : "大小未知");
+    eeui_port_ota_prompt_show(ver, size_text, notes);
+
+    int gpio = cfg->wake_button_gpio;
+    int sel = 0;                               // 0=确定 1=取消
+    bool boot_prev = gpio_get_level(gpio) == 0;  // 弹窗出现时已按住的键不算
+    int64_t press_us = 0;
+    bool long_done = false;
+    bool confirm = false;
+
+    for (;;) {
+        bool boot = gpio_get_level(gpio) == 0;
+        int64_t now = esp_timer_get_time();
+
+        if (boot && !boot_prev) {
+            press_us = now;
+            long_done = false;
+        }
+        // 长按确认：只触发一次，之后必须松手才允许下一次操作
+        if (boot && !long_done && press_us != 0 && (now - press_us) >= 800 * 1000) {
+            long_done = true;
+            confirm = (sel == 0);
+            ESP_LOGW(TAG, "用户长按确认：%s", confirm ? "确定升级" : "取消升级");
+            break;
+        }
+        if (!boot && boot_prev && !long_done && press_us != 0) {
+            int64_t dur = now - press_us;
+            if (dur >= 50 * 1000 && dur < 800 * 1000) {
+                sel ^= 1;   // 短按：切换选项
+                eeui_port_ota_prompt_choice(sel);
+                ESP_LOGI(TAG, "升级选项切换为：%s", sel == 0 ? "确定" : "取消");
+            }
+            press_us = 0;
+        }
+        boot_prev = boot;
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+
+    // 等松手再收起弹窗，避免同一次按键被菜单/唤醒再消费一次
+    for (int i = 0; i < 150 && gpio_get_level(gpio) == 0; i++) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    vTaskDelay(pdMS_TO_TICKS(120));
+    eeui_port_ota_prompt_hide();
+    return confirm;
 }
 
 // 确认当前固件有效，解除 PENDING_VERIFY 状态。
@@ -409,7 +513,12 @@ esp_err_t ota_check_and_update(const char *server_base_url)
 
     // 解析响应
     char bin_url[512] = {0};
-    int parse_result = parse_ota_response(resp_buf, bin_url, sizeof(bin_url));
+    char new_ver[48] = {0};
+    char notes[160] = {0};
+    int new_size = 0;
+    int parse_result = parse_ota_response(resp_buf, bin_url, sizeof(bin_url),
+                                          new_ver, sizeof(new_ver), &new_size,
+                                          notes, sizeof(notes));
     free(resp_buf);
 
     if (parse_result != 1) {
@@ -417,15 +526,32 @@ esp_err_t ota_check_and_update(const char *server_base_url)
         return ESP_OK;
     }
 
-    ESP_LOGI(TAG, "发现新固件，开始升级: %s", bin_url);
+    // 开机先询问用户，不自动下载；取消则本次开机不再提示（本函数每次启动只调用一次）
+    ota_ps_suspend();
+    bool agreed = ota_ask_user(new_ver, new_size, notes);
+    if (!agreed) {
+        ESP_LOGI(TAG, "用户取消本次升级，保持当前固件");
+        ota_ps_resume();
+        return ESP_OK;
+    }
+
+    ESP_LOGI(TAG, "用户确认升级，开始下载: %s", bin_url);
     s_ota_updating = true;
 
     // 通知板级扩展组件（extras）：OTA 开始（组件可做熄灯/禁外设等准备）
     board_extra_broadcast_event(BOARD_EVENT_OTA_START, NULL);
 
-    // 停止当前会话和音频（与 Arduino otaManager.update 一致）
-    // 进度 UI 已含"正在升级"提示（圆形进度条下方），不再重复设置底部字幕
+    // 进度 UI：标题 / 版本行 / 进度环 / 状态行 各自独立成行
     display_show_ota_progress(0);
+    {
+        char info[64];
+        if (new_ver[0]) {
+            snprintf(info, sizeof(info), "版本  %s", new_ver);
+        } else {
+            snprintf(info, sizeof(info), "正在下载新固件");
+        }
+        display_show_ota_info(info);
+    }
 
     // 执行 OTA 下载和写入
     err = perform_ota_update(bin_url);
@@ -434,10 +560,10 @@ esp_err_t ota_check_and_update(const char *server_base_url)
         s_ota_updating = false;
         // 通知板级扩展组件（extras）：OTA 完成
         board_extra_broadcast_event(BOARD_EVENT_OTA_DONE, NULL);
-        ESP_LOGI(TAG, "OTA 升级成功，3 秒后重启...");
+        ESP_LOGI(TAG, "OTA 升级成功，5 秒后重启...");
         display_show_ota_progress(100);
-        display_show_text("重启中...");
-        vTaskDelay(pdMS_TO_TICKS(3000));
+        display_show_ota_status("升级完成，正在重启", false);
+        vTaskDelay(pdMS_TO_TICKS(5000));
         esp_restart();
         return ESP_OK;  // 不会执行到这里
     } else {
@@ -446,10 +572,11 @@ esp_err_t ota_check_and_update(const char *server_base_url)
         // 通知板级扩展组件（extras）：OTA 结束（失败，回滚继续用当前版本）
         board_extra_broadcast_event(BOARD_EVENT_OTA_DONE, NULL);
         ESP_LOGE(TAG, "OTA 升级失败: %s", esp_err_to_name(err));
+        // 失败态留在进度页上显示几秒，再撤掉恢复原界面，不跳界面也不卡在进度页
+        display_show_ota_status("升级失败，继续使用当前版本", true);
+        vTaskDelay(pdMS_TO_TICKS(4000));
         display_clear_ota_progress();
-        display_show_status("升级失败");
-        display_show_text("升级失败，将继续使用当前版本");
-        vTaskDelay(pdMS_TO_TICKS(3000));
+        ota_ps_resume();   // 升级流程结束，恢复省电/屏保原状态
 
         // 回滚到当前分区（确保启动分区是当前运行的分区）
         const esp_partition_t *running = esp_ota_get_running_partition();
@@ -474,6 +601,7 @@ esp_err_t ota_update_from_url(const char *firmware_url)
     ESP_LOGI(TAG, "强制升级：从 URL 下载固件: %s", firmware_url);
     s_ota_updating = true;
     board_extra_broadcast_event(BOARD_EVENT_OTA_START, NULL);
+    ota_ps_suspend();   // 强制升级同样全程保持屏幕可见
     // 进度 UI 已含"正在升级"提示（圆形进度条下方），不再重复设置底部字幕
     display_show_ota_progress(0);
 
@@ -481,10 +609,10 @@ esp_err_t ota_update_from_url(const char *firmware_url)
     if (err == ESP_OK) {
         s_ota_updating = false;
         board_extra_broadcast_event(BOARD_EVENT_OTA_DONE, NULL);
-        ESP_LOGI(TAG, "OTA 升级成功，3 秒后重启...");
+        ESP_LOGI(TAG, "OTA 升级成功，5 秒后重启...");
         display_show_ota_progress(100);
-        display_show_text("重启中...");
-        vTaskDelay(pdMS_TO_TICKS(3000));
+        display_show_ota_status("升级完成，正在重启", false);
+        vTaskDelay(pdMS_TO_TICKS(5000));
         esp_restart();
         return ESP_OK;  // 不会执行到这里
     }
@@ -493,10 +621,10 @@ esp_err_t ota_update_from_url(const char *firmware_url)
     s_ota_failed = true;
     board_extra_broadcast_event(BOARD_EVENT_OTA_DONE, NULL);
     ESP_LOGE(TAG, "OTA 升级失败: %s", esp_err_to_name(err));
+    display_show_ota_status("升级失败，继续使用当前版本", true);
+    vTaskDelay(pdMS_TO_TICKS(4000));
     display_clear_ota_progress();
-    display_show_status("升级失败");
-    display_show_text("升级失败，将继续使用当前版本");
-    vTaskDelay(pdMS_TO_TICKS(3000));
+    ota_ps_resume();
     const esp_partition_t *running = esp_ota_get_running_partition();
     if (running) {
         esp_ota_set_boot_partition(running);

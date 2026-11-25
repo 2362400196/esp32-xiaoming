@@ -65,6 +65,10 @@ class DeviceConfig:
     robot_mode: str = "false"
     screensaver_enabled: str = "true"
     screensaver_timeout: str = "30"
+    # 省电模式：待机后 dim_sec 秒变暗 50%，再过 off_sec 秒灭屏；唤醒恢复原亮度
+    power_save_enabled: str = "false"
+    power_save_dim_sec: str = "30"
+    power_save_off_sec: str = "60"
 
     def get_asr_config(self, provider: str) -> dict:
         if self.asr_config and provider in self.asr_config:
@@ -173,6 +177,9 @@ def load_devices() -> DeviceManager:
             robot_mode=raw.get("robot_mode", "false"),
             screensaver_enabled=raw.get("screensaver_enabled", "true"),
             screensaver_timeout=raw.get("screensaver_timeout", "30"),
+            power_save_enabled=raw.get("power_save_enabled", "false"),
+            power_save_dim_sec=raw.get("power_save_dim_sec", "30"),
+            power_save_off_sec=raw.get("power_save_off_sec", "60"),
         )
 
     if devices:

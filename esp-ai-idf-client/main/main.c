@@ -5,7 +5,15 @@
 #include "provisioning.h"
 #include "commands/command_registry.h"
 #include "boards/board_interface.h"
+#include "boards/extras/extras_status_led.h"
 #include "eeui_port.h"
+#include "launcher.h"
+#include "settings_mode.h"
+#include "ui_theme.h"
+#include "intercom.h"
+#include "game_mode.h"
+#include "wifi_store.h"
+#include "gif_downloader.h"
 #include "battery.h"
 #include "keys.h"
 #include "sdcard.h"
@@ -26,6 +34,7 @@ extern void register_lua_commands(void);
 extern void register_bind_commands(void);
 extern void register_config_commands(void);
 extern void register_ota_commands(void);
+extern void register_intercom_commands(void);
 
 // 会话看门狗：记录唤醒时间，防止 wakenet 永久暂停
 static TickType_t s_wakeup_trigger_tick = 0;
@@ -77,6 +86,20 @@ static void play_wakeup_prompt(const uint8_t *data, size_t len)
 static void handle_wakeup(void)
 {
     ESP_LOGI(TAG, "唤醒触发，开始对话...");
+
+    /* 前台是功能菜单 / 游戏 / 电子书时：会话在后台作答，不切换页面。
+       这些页面本身就把 AI 界面挂起了（ui_suspended），所以照常走完
+       唤醒 → ASR → LLM → TTS，只是不渲染 AI 页面，用户可以边看边听。 */
+    if (launcher_keep_foreground()) {
+        ESP_LOGI(TAG, "前台为菜单/游戏/电子书，会话在后台进行，不切换页面");
+    } else {
+        // 菜单在前台时：先让菜单退出并恢复 AI 界面（会保留"会话结束回菜单"标记）
+        launcher_dismiss_for_wake();
+
+        // 其它独立 Lua 任务（如语音画画）仍在跑时先停止，避免 AI 界面与画布叠加
+        extern void lua_commands_stop(void);
+        lua_commands_stop();
+    }
 
     // 通知板级扩展组件（extras）唤醒事件：组件收到后做自己的联动
     // （如状态 LED 双闪提示）。组件回调应快速返回，不得阻塞。
@@ -155,6 +178,8 @@ static void handle_wakeup(void)
     // 通知显示模块
     display_show_status("聆听中");
     display_show_emotion("聆听中");
+    // 状态灯：唤醒后到 TTS 开始前都为"聆听中"
+    status_led_set_mode(STATUS_LED_MODE_LISTENING);
 }
 
 // 会话看门狗刷新：收到任意服务端数据（websocket.c 的 WEBSOCKET_EVENT_DATA）时调用。
@@ -236,9 +261,15 @@ void app_main(void)
     esp_log_level_set("display", ESP_LOG_INFO);
     esp_log_level_set("eeui_port", ESP_LOG_INFO);  // show_card 渲染明细（排查卡片问题）
     esp_log_level_set("battery", ESP_LOG_INFO);    // 电池电压/电量/充电判定
+    esp_log_level_set("board", ESP_LOG_INFO);      // 板级包初始化（扩展组件挂载）
+    esp_log_level_set("status_led", ESP_LOG_INFO); // WS2812 状态灯初始化
     esp_log_level_set("keys", ESP_LOG_INFO);       // 音量按键
+    esp_log_level_set("launcher", ESP_LOG_INFO);   // 功能选择菜单（排查首次进入白屏）
+    esp_log_level_set("intercom", ESP_LOG_INFO);   // 对讲状态机/首帧自愈日志
     esp_log_level_set("gif_downloader", ESP_LOG_INFO); // 表情包下载耗时诊断
+    esp_log_level_set("game_mode", ESP_LOG_INFO);  // 游戏同步/菜单（无 SD 卡内置存储同步）
     esp_log_level_set("sdcard", ESP_LOG_INFO);     // SD 卡挂载/目录
+    esp_log_level_set("settings", ESP_LOG_INFO);   // 设置页进入/退出、WiFi 列表（排查设置页重启）
 #ifdef CONFIG_LOG_LEVEL_DEBUG
     esp_log_level_set("cmd_lyric", ESP_LOG_DEBUG);
     esp_log_level_set("websocket", ESP_LOG_DEBUG);
@@ -257,6 +288,9 @@ void app_main(void)
         ESP_LOGE(TAG, "NVS初始化失败");
         return;
     }
+
+    // 读取上次选择的配色主题（深色薄荷青 / 米白浅色 / 纯黑极简）
+    ui_theme_init();
 
     // 生成并保存设备ID（基于WiFi MAC地址）
     {
@@ -318,6 +352,7 @@ void app_main(void)
 
     // OTA 升级指令（服务端 ota_update 强制升级下发，所有板型通用）
     register_ota_commands();
+    register_intercom_commands();
     commands_list();  // 打印已注册指令列表，确认所有指令已加载
 
     // 初始化显示
@@ -327,6 +362,9 @@ void app_main(void)
         return;
     }
     display_show_status("系统启动中...");
+    ESP_LOGI(TAG, "display_init 后剩余堆: %d bytes (内部)，最大块: %d bytes",
+             (int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (int)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
 
     // 从 NVS 恢复屏幕亮度（set_brightness 指令保存的 bl_level；未保存过则保持默认 100%）
     // 放在 display_init 之后、界面渲染之前，避免开机先亮 100% 再跳变
@@ -346,8 +384,18 @@ void app_main(void)
     }
 
     // 推迟初始表情显示，确保 LVGL 完全就绪
-    display_show_emotion("休息中");
-    display_show_status("初始化完成");
+    // 开机菜单优先：常规开机（有已保存的 WiFi 记录）在渲染任何 AI 界面之前
+    // 先挂起 AI UI。框架所有 AI 渲染（表情/状态字/音量/信号/电量/下载提示）
+    // 在挂起期间直接跳过，避免开机先闪 AI 界面 → 调音量 → 连服务 → 下载表情
+    // 之后才出菜单的时序；菜单在 launcher_run() 时保持挂起，选"AI 聊天"后恢复。
+    // 无已保存凭据（首次使用/需配网）时不挂起，保证配网二维码正常显示。
+    if (wifi_store_count() > 0) {
+        eeui_port_set_ui_suspended(true);
+        ESP_LOGI(TAG, "开机菜单优先：AI 界面已挂起（有已保存 WiFi）");
+    } else {
+        display_show_emotion("休息中");
+        display_show_status("初始化完成");
+    }
 
     // ES8311 I2C 总线初始化（在 WiFi 之前，对齐 xiaozhi-esp32 的 InitializeI2c）
     // xiaozhi 在板级构造函数中创建 I2C 总线（WiFi 之前），永不删除/重建。
@@ -362,14 +410,16 @@ void app_main(void)
 
     // 初始化WiFi（在 I2C 总线之后，语音唤醒和音频之前）
     // 注意：WiFi 需要在 display_init 之后（wifi.c 会调用 display_show_status）
+    // 连接在后台任务中进行：开机菜单与本地功能（游戏/电子书/设置）不受联网影响
     display_show_status("连接WiFi...");
     ret = wifi_init();
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "WiFi初始化失败");
-        display_show_status("WiFi连接失败");
-        return;
+        ESP_LOGE(TAG, "WiFi初始化失败（后台继续，本地功能仍可用）");
+    } else {
+        ESP_LOGI(TAG, "wifi_init 后剩余堆: %d bytes (内部)，最大块: %d bytes",
+                 (int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (int)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     }
-    display_show_status("WiFi已连接");
 
     // 初始化语音唤醒（在音频之前，创建共享的 I2S 麦克风通道）
     // ES8311 方案：先初始化编解码器（I2C 配 ADC/DAC/时钟），再启动 I2S
@@ -407,6 +457,13 @@ void app_main(void)
     ESP_LOGI(TAG, "wakeup_init 后剩余堆: %d bytes (内部)",
              (int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 
+    // 对讲采集流预热：必须在 WebSocket/audio_init 之前（此刻堆最充裕），
+    // 否则通话时 16KB/4KB 缓冲可能都分配失败（vox3 内部 RAM 碎片严重）
+    wakeup_intercom_prewarm();
+    audio_intercom_prewarm();
+    // SPIFFS 常驻工作线程：同样要趁堆充裕时创建（表情下载时再建会失败）
+    gif_downloader_early_init();
+
     // 初始化WebSocket（提前到 audio_init 之前！）
     // 原因：C3 无 PSRAM，wakeup_init（AFE+唤醒模型）会吃掉约 100KB 堆，
     // 若等 audio_init（MP3 解码器 45KB + 播放任务缓冲）之后再初始化 WebSocket，
@@ -417,17 +474,23 @@ void app_main(void)
     display_show_status("连接服务...");
     ret = websocket_init();
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "WebSocket初始化失败，剩余堆: %d bytes",
-                 (int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-        display_show_status("服务连接失败");
-        return;
+        // 不退出：断网/服务端不可达时本地功能（游戏/电子书/设置）必须照常可用，
+        // 重连在后台进行，不弹窗、不抢界面
+        ESP_LOGE(TAG, "WebSocket初始化失败，剩余堆: %d bytes, 最大连续块: %d bytes（本地功能仍可用）",
+                 (int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (int)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     }
     ESP_LOGI(TAG, "websocket_init 后剩余堆: %d bytes (内部)",
              (int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 
     // OTA 检查 + 表情下载兜底：若 WebSocket 连接事件回调创建 ota_check_task 失败
-    //（上电初期内存紧张），20 秒后由本任务再次触发（幂等，不会重复执行）
-    xTaskCreate(ota_check_fallback_task, "ota_fb", 1024, NULL, 1, NULL);
+    //（上电初期内存紧张），20 秒后由本任务再次触发（幂等，不会重复执行）。
+    // 注意 ESP-IDF 的 xTaskCreate 栈深度单位是字节：原来 1024 只有 1KB，
+    // 触发链（日志/互斥锁/xTaskCreateWithCaps）直接栈溢出，开机 ~23s 必崩重启。
+    xTaskCreate(ota_check_fallback_task, "ota_fb", 3072, NULL, 1, NULL);
+
+    // 无 SD 卡板型：开机联网后把游戏脚本同步到内置 SPIFFS 存储（有卡则跳过）
+    game_sync_start();
 
     // 初始化音频（使用 wakeup 创建的共享麦克风句柄）
     ESP_LOGI(TAG, "audio_init 前剩余堆: %d bytes (内部)",
@@ -540,6 +603,12 @@ void app_main(void)
 
     display_show_status("等待唤醒...");
     display_show_emotion("休息中");
+    status_led_set_mode(STATUS_LED_MODE_OFF);
+
+    // 开机选择菜单：AI 聊天 / 游戏 / 电子书（A/B 左右切换，BOOT 确认）
+    // 注意：必须异步打开——菜单主循环阻塞会挡住下面的唤醒事件处理循环，
+    // 导致"开机停在菜单页时喊唤醒词没反应"（唤醒已检测到但事件无人处理）。
+    launcher_open_async();
 
     ESP_LOGI(TAG, "系统初始化完成");
 
@@ -551,6 +620,18 @@ void app_main(void)
     ESP_LOGI(TAG, "内部 RAM 最大块: %ld bytes (%.1f KB)",
              (long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
              (float)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024.0f);
+    /* 内存自检：内部 RAM 最大连续块过小说明碎片严重，运行期分配（会话/TTS/缓存）
+       可能零星失败。提前在开机日志里给出告警，方便定位新板型内存预算问题。 */
+    {
+        long largest_internal = (long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (largest_internal < 12 * 1024) {
+            ESP_LOGW(TAG, "内存自检：内部 RAM 最大连续块仅 %ld 字节（<12KB），"
+                          "运行期功能可能零星失败，请检查该板型常驻外设内存占用",
+                     largest_internal);
+        } else {
+            ESP_LOGI(TAG, "内存自检：内部 RAM 最大连续块 %ld 字节，余量正常", largest_internal);
+        }
+    }
     ESP_LOGI(TAG, "PSRAM 可用: %ld bytes (%.1f KB)",
              (long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
              (float)heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024.0f);

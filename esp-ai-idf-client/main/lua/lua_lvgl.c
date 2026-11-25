@@ -12,16 +12,20 @@
 #include "lauxlib.h"
 #include "lualib.h"
 #include "lvgl.h"
-#include "esp_task_wdt.h"
 #include "esp_log.h"
 #include "eeui_port.h"
 #include "config.h"
+#include "ui_theme.h"
+#include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
 /* 固件内置中文字体（16px，来自 fonts/font_puhui_16_4.c），
  * 供 lv.set_style_text_font(obj, "puhui") 使用——Lua 脚本默认字体无中文字符集 */
+/* 固件内置中文字体（16px，来自 fonts/font_puhui_16_4.c） */
 extern const lv_font_t font_puhui_16_4;
+/* 电子书阅读大字体（22px 常用字集，缺失字回退 16px，来自 fonts/font_puhui_22_4.c） */
+extern const lv_font_t font_puhui_22_4;
 
 /* 元表名称（用于类型检查） */
 #define LVGL_UD_MT "lvgl.obj"
@@ -93,10 +97,9 @@ void lua_lvgl_reset(void)
             deleted++;
         }
         s_lua_objects[i] = NULL;
-        /* 每删 5 个对象喂一次狗 */
-        if (i > 0 && i % 5 == 0) {
-            esp_task_wdt_reset();
-            vTaskDelay(pdMS_TO_TICKS(10));
+        /* 每删 20 个对象让出一次调度（不喂狗：当前任务未订阅看门狗，调用会刷错误日志） */
+        if (i > 0 && i % 20 == 0) {
+            vTaskDelay(pdMS_TO_TICKS(5));
         }
     }
     s_lua_object_count = 0;
@@ -186,18 +189,16 @@ static int l_obj_create(lua_State *L)
     if (LVGL_LOCK()) {
         obj = lv_obj_create(parent);
         if (obj) {
-            /* 全屏白色背景，覆盖整个屏幕 */
-            lv_coord_t w = lv_disp_get_hor_res(NULL);
-            lv_coord_t h = lv_disp_get_ver_res(NULL);
-            lv_obj_set_size(obj, w, h);
-            lv_obj_set_pos(obj, 0, 0);
-            lv_obj_set_style_bg_color(obj, lv_color_white(), 0);
-            lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, 0);
+            /* 默认透明 + 随内容大小（原版：全屏白底 + 移到最前）：
+               原版在"创建对象"与"脚本设置尺寸/配色"（两次锁周期）之间，
+               LVGL 会先把这个对象画成一帧全屏白块——小游戏进入时逐个
+               创建界面元素，表现为不停刷白屏几秒。改为透明后创建瞬间
+               不可见，脚本随后的 obj_set_size/set_style_bg_color 正常覆盖 */
+            lv_obj_set_style_bg_opa(obj, LV_OPA_TRANSP, 0);
             lv_obj_set_style_border_width(obj, 0, 0);
             lv_obj_set_style_radius(obj, 0, 0);
             lv_obj_set_style_pad_all(obj, 0, 0);
             lv_obj_clear_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
-            lv_obj_move_foreground(obj);
         }
         LVGL_UNLOCK();
     }
@@ -359,6 +360,8 @@ static int l_set_style_text_font(lua_State *L)
     const lv_font_t *font = LV_FONT_DEFAULT;
     if (font_name && strcmp(font_name, "puhui") == 0) {
         font = &font_puhui_16_4;   /* 固件内置中文字体（16px） */
+    } else if (font_name && strcmp(font_name, "puhui22") == 0) {
+        font = &font_puhui_22_4;   /* 电子书阅读大字体（22px，缺失字回退 16px） */
     }
     if (LVGL_LOCK()) {
         lv_obj_set_style_text_font(obj, font, sel);
@@ -568,6 +571,32 @@ static int l_color_hex(lua_State *L)
     return 1;
 }
 
+/* ---- 主题色：游戏/电子书外壳脚本取当前主题调色板（0xRRGGBB） ---- */
+static int l_theme_color(lua_State *L)
+{
+    const char *name = luaL_checkstring(L, 1);
+    const ui_palette_t *p = ui_theme_palette();
+    uint32_t c;
+    if (strcmp(name, "card") == 0)             c = p->card;
+    else if (strcmp(name, "card_sel") == 0)    c = p->card_sel;
+    else if (strcmp(name, "border") == 0)      c = p->border;
+    else if (strcmp(name, "text") == 0)        c = p->text;
+    else if (strcmp(name, "text_strong") == 0) c = p->text_strong;
+    else if (strcmp(name, "dim") == 0)         c = p->dim;
+    else if (strcmp(name, "accent") == 0)      c = p->accent;
+    else if (strcmp(name, "on_accent") == 0)   c = p->on_accent;
+    else if (strcmp(name, "accent_bg") == 0)   c = p->accent_bg;
+    else if (strcmp(name, "danger") == 0)      c = p->danger;
+    else if (strcmp(name, "on_danger") == 0)   c = p->on_danger;
+    else if (strcmp(name, "success") == 0)     c = p->success;
+    else if (strcmp(name, "warn") == 0)        c = p->warn;
+    else if (strcmp(name, "track") == 0)       c = p->track;
+    else if (strcmp(name, "overlay") == 0)     c = p->overlay;
+    else                                       c = p->bg;
+    lua_pushinteger(L, (lua_Integer)c);
+    return 1;
+}
+
 /* ==================== 模块注册 ==================== */
 
 static const struct luaL_Reg lvgl_funcs[] = {
@@ -611,6 +640,7 @@ static const struct luaL_Reg lvgl_funcs[] = {
     /* 颜色 */
     {"color_make", l_color_make},
     {"color_hex", l_color_hex},
+    {"theme_color", l_theme_color},
     {NULL, NULL}
 };
 

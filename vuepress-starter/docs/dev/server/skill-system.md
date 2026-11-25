@@ -1,10 +1,12 @@
-# 技能系统
+# 本领库（技能系统）
 
 ## 概述
 
-技能系统通过 `SKILL.md` 文件定义 LLM 的行为规则，将特定场景下的回复逻辑以可插拔的方式注入到对话流程中。每个技能包含触发条件描述、执行步骤和工具依赖，由 LLM 在运行时根据用户输入自主判断是否激活。系统按设备维度过滤可见技能，将精简后的目录渲染进 system prompt，使不同设备能够获得差异化的能力集合。
+> **命名说明**：这套机制早期叫「技能系统」，现在产品侧统一叫**本领库**（插件 `skill_system`、App 的「技能」Tab、接口 `/api/v1/skills`）。下文沿用代码里的 `skill` 命名。
 
-技能的来源分为两类：全局技能位于 `src/skills/` 下，所有设备默认可见；设备自学习技能位于 `data_dir/devices/*/skills/` 下，仅对所属设备可见。两类技能共用同一套发现、加载、渲染流程，由 `SkillService` 统一管理，持久化层则通过 `SkillRepository` 在 SQLite 中维护镜像，处于文件系统与数据库双写的过渡阶段。
+本领库通过 `SKILL.md` / 数据库技能记录定义 LLM 的行为规则，将特定场景下的回复逻辑以可插拔的方式注入到对话流程中。每项本领包含触发条件描述、执行步骤和工具依赖，由 LLM 在运行时根据用户输入自主判断是否激活。系统按设备维度过滤可见本领，将精简后的目录渲染进 system prompt，使不同设备能够获得差异化的能力集合。
+
+本领来源分两类：全局本领以 `skills` 表为主（后台/App 创建、市场安装、启动时从 `src/skills/` 迁移导入），所有设备默认可见；设备自学习本领位于 `data/devices/*/skills/` 下，仅对所属设备可见。两类共用同一套发现、加载、渲染流程，由 `SkillService` 统一管理，`SkillRepository` 在 SQLite 中维护镜像。
 
 ## 技能发现与加载
 
@@ -26,7 +28,7 @@
 `init(skills_root_dir, data_dir="")` 的执行顺序如下：
 
 1. 清空上述四个注册表
-2. 调用 `_scan_directory(skills_root_dir, device_id="")` 扁平扫描 `src/skills/` 下所有子目录，每个子目录视为一个全局技能
+2. 调用 `_scan_directory(skills_root_dir, device_id="")` 扁平扫描 `src/skills/` 下所有子目录（该目录已废弃，历史本领通过 `data_migration` 导入 `skills` 表）
 3. 若提供 `data_dir`，调用 `_scan_device_skills(data_dir)` 扫描 `data_dir/devices/*/skills/*` 加载设备自学习技能
 4. 输出加载总数日志
 
@@ -70,7 +72,7 @@ body 为自由 Markdown，常用结构为 `#` 标题 → 触发说明 → `## �
 
 ### 示例一 猜数字游戏
 
-含工具依赖与多步骤规则的典型技能，位于 `src/skills/guess_number/SKILL.md`：
+含工具依赖与多步骤规则的典型技能，示例（历史路径 `src/skills/guess_number/SKILL.md`）：
 
 ```markdown
 ---
@@ -101,7 +103,7 @@ body 为自由 Markdown，常用结构为 `#` 标题 → 触发说明 → `## �
 
 ### 示例二 故事
 
-无工具依赖的纯内容型技能，位于 `src/skills/gushi/SKILL.md`，`metadata` 中各数组字段为空：
+无工具依赖的纯内容型技能，示例（历史路径 `src/skills/gushi/SKILL.md`），`metadata` 中各数组字段为空：
 
 ```markdown
 ---
@@ -123,7 +125,7 @@ body 为自由 Markdown，常用结构为 `#` 标题 → 触发说明 → `## �
 
 ### 示例三 设备专属测试
 
-仅特定设备可见的测试技能，位于 `src/skills/test_device_only/SKILL.md`：
+仅特定设备可见的测试技能，示例（历史路径 `src/skills/test_device_only/SKILL.md`）：
 
 ```markdown
 ---

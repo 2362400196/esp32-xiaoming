@@ -65,6 +65,12 @@ esp_err_t lua_runtime_run_file(const char *path,
                                size_t output_size);
 
 /**
+ * @brief 请求中断当前正在执行的 Lua 脚本（游戏模式退出 / stop_lua）
+ *        由执行钩子检测后抛出 Lua 错误，脚本以失败状态结束。
+ */
+void lua_runtime_request_stop(void);
+
+/**
  * @brief 执行 Lua 代码字符串
  * 
  * @param chunk       Lua 代码

@@ -5,6 +5,7 @@
     "author":  "system",
     "description":  "旋转屏幕方向、控制显示输出",
     "api_version":  "1.0",
+    "optional":  true,
     "requires":  [
                      "display"
                  ],

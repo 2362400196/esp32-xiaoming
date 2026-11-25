@@ -3,6 +3,9 @@
  *
  * 从 websocket.c 迁移的指令:
  *   - set_brightness: 设置屏幕亮度（0-100）
+ *   - get_brightness: 查询当前屏幕亮度
+ *   - screen_off: 关屏（关闭背光，设备保持在线）
+ *   - screen_on: 亮屏（恢复关屏前的亮度）
  *   - refresh_emo: 刷新表情包（服务端切换表情包后通知设备重新下载）
  *
  * 注意: 需要板型配置了背光引脚(display_bl >= 0)才能生效
@@ -11,6 +14,7 @@
 #include "eeui_port.h"
 #include "gif_downloader.h"
 #include "config.h"
+#include "boards/extras/extras_status_led.h"
 #include "esp_log.h"
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +28,25 @@
 static const char *TAG = "cmd_display";
 static const char *NVS_NAMESPACE = "esp-ai-kv";
 static const char *NVS_KEY_ROTATION = "display_rot";
+
+// 关屏前的非零亮度（仅内存，不写 NVS）。关屏不持久化，重启后仍按 NVS 亮度点亮。
+static int s_last_brightness = -1;
+
+// 读取用户保存的亮度（NVS bl_level；未设置过或为 0 时默认 100）
+// 公开给 power_manager：按键唤醒时若背光被 screen_off 写成 0，用它恢复原亮度
+int display_read_saved_brightness(void)
+{
+    int level = 100;
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
+        int32_t v = -1;
+        if (nvs_get_i32(h, "bl_level", &v) == ESP_OK && v > 0 && v <= 100) {
+            level = (int)v;
+        }
+        nvs_close(h);
+    }
+    return level;
+}
 
 // ==================== 屏幕旋转 ====================
 void display_apply_rotation(int angle)
@@ -146,7 +169,10 @@ static esp_err_t cmd_set_brightness(cJSON *json)
     if (level < 0) level = 0;
     if (level > 100) level = 100;
     ESP_LOGI(TAG, "设置亮度: %d%%", level);
-    eeui_port_set_brightness(level);
+    display_set_brightness(level);
+    if (level > 0) {
+        s_last_brightness = level;  // 供 screen_on 恢复
+    }
 
     // 亮度持久化到 NVS（键 "bl_level"），开机自动恢复（main.c 启动时读取）
     nvs_handle_t h;
@@ -183,6 +209,49 @@ static esp_err_t cmd_get_brightness(cJSON *json)
              level);
     websocket_send_text(reply);
     ESP_LOGI(TAG, "查询亮度: %d%%", level);
+    return ESP_OK;
+}
+
+// screen_off: 关屏（背光亮度归零，设备保持在线，语音/网络不受影响）
+static esp_err_t cmd_screen_off(cJSON *json)
+{
+    if (s_last_brightness <= 0) {
+        s_last_brightness = display_read_saved_brightness();
+    }
+    display_set_brightness(0);
+    ESP_LOGI(TAG, "关屏（亮屏时恢复亮度 %d%%）", s_last_brightness);
+    return ESP_OK;
+}
+
+// screen_on: 亮屏（恢复关屏前的亮度）
+static esp_err_t cmd_screen_on(cJSON *json)
+{
+    int level = s_last_brightness > 0 ? s_last_brightness : display_read_saved_brightness();
+    s_last_brightness = level;
+    display_set_brightness(level);
+    ESP_LOGI(TAG, "亮屏（亮度 %d%%）", level);
+    return ESP_OK;
+}
+
+// status_led: AI 控制 WS2812 状态灯总开关
+// data = "on"/"off"；空或其它值表示查询当前状态
+static esp_err_t cmd_status_led(cJSON *json)
+{
+    cJSON *data = cJSON_GetObjectItem(json, "data");
+    const char *v = (data && cJSON_IsString(data)) ? data->valuestring : "";
+
+    bool on  = (strcmp(v, "on") == 0 || strcmp(v, "1") == 0 || strcmp(v, "true") == 0);
+    bool off = (strcmp(v, "off") == 0 || strcmp(v, "0") == 0 || strcmp(v, "false") == 0);
+    if (on || off) {
+        status_led_set_enabled(on);
+    }
+
+    char reply[96];
+    snprintf(reply, sizeof(reply),
+             "{\"type\":\"instruct\",\"command_id\":\"device_state_result\",\"data\":\"status_led=%s\"}",
+             status_led_is_enabled() ? "on" : "off");
+    websocket_send_text(reply);
+    ESP_LOGI(TAG, "状态灯: %s", status_led_is_enabled() ? "开" : "关");
     return ESP_OK;
 }
 
@@ -224,6 +293,18 @@ void register_display_commands(void)
         .type = "instruct", .command_id = "get_brightness",
         .handler = cmd_get_brightness, .description = "查询当前屏幕亮度"
     };
+    static command_entry_t cmd_screen_off_entry = {
+        .type = "instruct", .command_id = "screen_off",
+        .handler = cmd_screen_off, .description = "关屏（关闭背光）"
+    };
+    static command_entry_t cmd_screen_on_entry = {
+        .type = "instruct", .command_id = "screen_on",
+        .handler = cmd_screen_on, .description = "亮屏（恢复关屏前亮度）"
+    };
+    static command_entry_t cmd_status_led_entry = {
+        .type = "instruct", .command_id = "status_led",
+        .handler = cmd_status_led, .description = "状态灯总开关 on/off"
+    };
     static command_entry_t cmd_show_card_entry = {
         .type = "instruct", .command_id = "show_card",
         .handler = cmd_show_card, .description = "通用卡片渲染（JSON 协议）"
@@ -238,8 +319,11 @@ void register_display_commands(void)
     };
     command_registry_add(&cmd_brightness);
     command_registry_add(&cmd_get_brightness_entry);
+    command_registry_add(&cmd_screen_off_entry);
+    command_registry_add(&cmd_screen_on_entry);
+    command_registry_add(&cmd_status_led_entry);
     command_registry_add(&cmd_show_card_entry);
     command_registry_add(&cmd_refresh);
     command_registry_add(&cmd_rotation);
-    ESP_LOGI(TAG, "显示指令注册完成: set_brightness, get_brightness, show_card, refresh_emo, set_rotation");
+    ESP_LOGI(TAG, "显示指令注册完成: set_brightness, get_brightness, screen_off, screen_on, status_led, show_card, refresh_emo, set_rotation");
 }

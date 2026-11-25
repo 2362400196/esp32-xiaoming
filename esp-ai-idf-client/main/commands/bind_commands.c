@@ -17,6 +17,45 @@
 
 static const char *TAG = "cmd_bind";
 
+/* 待绑定状态：收到绑定码置位，绑定成功后清除。
+   供 websocket 的表情下载任务判断是否要延后，避免绑定阶段抢内存。 */
+static volatile bool s_bind_pending = false;
+/* 最近一次下发的绑定码（供开机菜单的绑定提示弹窗复用） */
+static char s_bind_code[24] = "";
+/* 该绑定码是否已经自动弹过窗（同一次下发只自动弹一次） */
+static volatile bool s_bind_prompted = false;
+
+bool device_bind_pending(void)
+{
+    return s_bind_pending;
+}
+
+const char *device_bind_code(void)
+{
+    return s_bind_code;
+}
+
+bool device_bind_popup_pending(char *out, size_t size)
+{
+    if (!s_bind_pending || s_bind_prompted || s_bind_code[0] == '\0') return false;
+    s_bind_prompted = true;
+    if (out && size > 0) {
+        strncpy(out, s_bind_code, size - 1);
+        out[size - 1] = '\0';
+    }
+    return true;
+}
+
+void device_bind_clear(void)
+{
+    if (s_bind_pending) {
+        s_bind_pending = false;
+        s_bind_code[0] = '\0';
+        s_bind_prompted = false;
+        ESP_LOGI("bind", "连接已稳定，清除待绑定标记");
+    }
+}
+
 // show_bind_code: 显示绑定码到屏幕，设备进入待绑定状态
 static esp_err_t cmd_show_bind_code(cJSON *json)
 {
@@ -27,7 +66,15 @@ static esp_err_t cmd_show_bind_code(cJSON *json)
     }
 
     const char *code = data->valuestring;
-    ESP_LOGI(TAG, "显示绑定码: %s", code);
+    s_bind_pending = true;
+    /* 保存绑定码并复位“已弹窗”标记：仅在绑定码变化时复位，
+       避免绑定探测重连（每 30 秒重发同一个码）反复弹窗打扰用户 */
+    if (strcmp(s_bind_code, code) != 0) {
+        strncpy(s_bind_code, code, sizeof(s_bind_code) - 1);
+        s_bind_code[sizeof(s_bind_code) - 1] = '\0';
+        s_bind_prompted = false;
+    }
+    ESP_LOGI(TAG, "显示绑定码: %s（待绑定期间暂停表情下载）", code);
 
     // 在屏幕上显示绑定码
     char bind_text[128];
@@ -107,6 +154,9 @@ static esp_err_t cmd_wechat_msg(cJSON *json)
 static esp_err_t cmd_wechat_bind_success(cJSON *json)
 {
     (void)json;
+    s_bind_pending = false;
+    s_bind_code[0] = '\0';
+    s_bind_prompted = false;
     ESP_LOGI(TAG, "微信绑定成功！");
 
     display_show_text("微信已绑定 ✓");

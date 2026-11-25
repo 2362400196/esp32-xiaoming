@@ -108,9 +108,3 @@ def get_wechat_binding_mgr():
 
 
 get_wechat_binding_mgr._instance = None
-
-
-def get_remote_config_provider():
-    """获取远程配置提供者。"""
-    from src.infrastructure.remote_config import get_remote_config_provider as _get_provider
-    return _get_provider()

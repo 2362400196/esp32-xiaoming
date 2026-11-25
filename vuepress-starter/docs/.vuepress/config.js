@@ -10,6 +10,10 @@ export default defineUserConfig({
   description: '小明同学智能语音助手 - 服务端 · 客户端 · 硬件',
 
   theme: plumeTheme({
+    // 关闭自动 frontmatter 写入：新版默认会给每个 md 注入
+    // permalink（随机串）、createTime、title，会改变现有 URL 并污染源文件
+    autoFrontmatter: false,
+
     navbar: [
       { text: '首页', link: '/' },
       { text: '用户文档', link: '/guide/intro' },
@@ -57,6 +61,7 @@ export default defineUserConfig({
           items: [
             { text: 'IDF 客户端简介', link: '/dev/client/idf-intro' },
             { text: '编译固件', link: '/dev/client/idf-compile' },
+            { text: '固件指令参考', link: '/dev/client/idf-commands' },
             { text: '切换开发板', link: '/dev/client/idf-board-switch' },
             { text: '适配自己的开发板', link: '/dev/client/idf-board-adaptation' },
             { text: 'ES8311 开发指南', link: '/dev/client/idf-es8311' },
@@ -71,7 +76,7 @@ export default defineUserConfig({
             { text: '会话引擎与状态机', link: '/dev/server/session-engine' },
             { text: 'Pipeline 流式处理', link: '/dev/server/pipeline' },
             { text: '记忆系统', link: '/dev/server/memory-system' },
-            { text: '技能系统', link: '/dev/server/skill-system' },
+            { text: '本领库（技能系统）', link: '/dev/server/skill-system' },
             { text: '数据库设计', link: '/dev/server/database' },
             { text: 'WebSocket 通信', link: '/dev/server/ws' },
             { text: '音乐播放协议', link: '/dev/music' },

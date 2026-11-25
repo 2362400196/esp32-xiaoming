@@ -2,7 +2,7 @@
 
 ## 概述
 
-系统采用 **SQLite** 作为唯一持久化存储，通过 WAL 模式提升并发读写能力。数据访问层未引入 Alembic 迁移工具，而是依赖 `Base.metadata.create_all` 的幂等特性完成建表。整个持久化体系由基础设施层（`infrastructure/db`）、领域抽象层（`domain/repositories.py`）与仓储实现层（`infrastructure/db/repositories/`）三部分组成，共 14 张表、11 个仓储类，完全替代了早期基于 JSON 文件的存储方式。
+系统采用 **SQLite** 作为唯一持久化存储，通过 WAL 模式提升并发读写能力。数据访问层未引入 Alembic 迁移工具，而是依赖 `Base.metadata.create_all` 的幂等特性完成建表。整个持久化体系由基础设施层（`infrastructure/db`）、领域抽象层（`domain/repositories.py`）与仓储实现层（`infrastructure/db/repositories/`）三部分组成，共 20 张表，账号、设备、记忆、本领、成长、计费、市场数据均已入库；微信绑定与对讲好友/留言仍走 `data/*.json`（见文末「非数据库存储」）。
 
 ## 引擎配置
 
@@ -32,7 +32,7 @@ PRAGMA 的挂载通过 `event.listens_for(sync_engine, "connect")` 实现，即�
 
 ## 表结构设计
 
-14 张表按职责划分为 7 个 model 文件，对应 7 个分类。所有继承 `TimestampMixin` 的表都自动获得 `created_at`/`updated_at` 两个 `Float` 类型字段，存储 UNIX 时间戳秒，其中 `updated_at` 通过 `onupdate` 自动刷新。
+20 张表按职责划分为 9 个 model 文件：user / device / memory / growth（含闹钟）/ skill / emo / billing / marketplace / site_setting。所有继承 `TimestampMixin` 的表都自动获得 `created_at`/`updated_at` 两个 `Float` 类型字段，存储 UNIX 时间戳秒，其中 `updated_at` 通过 `onupdate` 自动刷新。
 
 ### users 表
 
@@ -76,11 +76,21 @@ PRAGMA 的挂载通过 `event.listens_for(sync_engine, "connect")` 实现，即�
 | `disabled_tools` | `JSON (list)` | - | 禁用工具列表 |
 | `disabled_mcp_servers` | `JSON (list)` | - | 禁用 MCP 服务器列表 |
 | `disabled_mcp_tools` | `JSON (dict)` | - | 按服务器禁用工具映射 |
-| `disabled_skills` | `JSON (list)` | - | 禁用技能列表 |
-| `skills` | `JSON (list)` | - | 设备启用技能列表 |
+| `disabled_skills` | `JSON (list)` | - | 禁用本领列表 |
+| `skills` | `JSON (list)` | - | 设备启用本领列表 |
+| `enabled_plugins` | `JSON (list)` | 可空 | 启用的插件清单（`NULL` = 全部启用）|
+| `plugin_configs` | `JSON (dict)` | - | 各插件配置值 |
+| `has_display` | `Boolean` | 可空 | 设备是否有屏（影响下发内容）|
 | `active_emo_pack` | `String(128)` | - | 当前激活表情包 |
+| `server_url` | `String(512)` | - | 设备连接的服务器地址（`ws://` / `wss://`）|
+| `robot_mode` | `String(8)` | default `"false"` | 机器人模式（只显示表情）|
+| `screensaver_enabled` / `screensaver_timeout` | `String` | default `"true"` / `"30"` | 屏保开关与超时（秒）|
+| `power_save_enabled` / `power_save_dim_sec` / `power_save_off_sec` | `String` | default `"false"` / `"30"` / `"60"` | 省电：变暗与关屏时间 |
+| `wake_sensitivity` | `String(8)` | default `"0.55"` | WakeNet 灵敏度 0.4~0.9 |
+| `vad_barge_in_enabled` | `String(8)` | default `"true"` | 实时打断开关 |
 | `is_online` | `Boolean` | - | 在线状态 |
 | `last_seen` | `Float` | - | 最后在线时间 |
+| `is_banned` / `banned_at` / `ban_reason` | `Boolean` / `Float` / `String(256)` | - | 封禁状态、时间与原因 |
 
 索引：`idx_devices_mac`（MAC 地址）、`idx_devices_updated_at`（更新时间）。
 
@@ -241,19 +251,53 @@ PRAGMA 的挂载通过 `event.listens_for(sync_engine, "connect")` 实现，即�
 | `owner_user_id` | `String(36)` | INDEX，可空 | 归属用户；NULL = 公共包（default、管理员创建），所有用户可见 |
 | `cover` | `String(128)` | 可空 | 封面 GIF 文件名（包内文件）；为空时按默认规则自动挑选 |
 
-### wechat_bindings 表
+### billing 表族（2 个 model）
 
-`WeChatBindingModel` 继承 `Base`，`__tablename__ = "wechat_bindings"`，记录微信账号与设备的绑定关系（替代 `wechat_bindings.json`）。
+计费按会话记录用量与费用，单价存在单行 JSON 配置里。
+
+**BillingRecordModel**（+`TimestampMixin`）— `billing_records` 表：
 
 | 列名 | 类型 | 约束/索引 | 说明 |
 |---|---|---|---|
-| `wechat_chat_id` | `String(128)` | PK | 微信会话 ID |
-| `wechat_user_id` | `String(128)` | - | 微信用户 ID |
-| `device_key` | `String(128)` | INDEX NOT NULL | 绑定的设备密钥 |
-| `device_mac` | `String(64)` | - | 设备 MAC 地址 |
-| `bound_at` | `Float` | NOT NULL | 绑定时间戳 |
-| `wechat_group_id` | `String(64)` | - | 微信群 ID |
-| `alias` | `Text` | - | 别名 |
+| `id` | `Integer` | PK auto | 自增主键 |
+| `device_id` | `String(128)` | INDEX NOT NULL | 设备 ID |
+| `session_id` | `String(64)` | INDEX NOT NULL | 会话 ID |
+| `asr_minutes` | `Float` | - | ASR 时长（分钟，按时长计费）|
+| `asr_chars` | `Integer` | - | 历史字段（按字数计费遗留），新记录恒为 0 |
+| `llm_input_tokens` / `llm_output_tokens` | `Integer` | - | LLM 输入/输出 token |
+| `llm_cache_hit_tokens` | `Integer` | - | 命中缓存的输入 token（单价更低）|
+| `tts_chars` | `Integer` | - | TTS 合成字数 |
+| `asr_cost` / `llm_cost` / `tts_cost` / `total_cost` | `Float` | - | 各项费用与合计（元）|
+| `llm_offpeak` | `Boolean` | - | 本次是否按谷时折扣计费（审计）|
+
+**BillingConfigModel** — `billing_configs` 表：固定单行 `id=1`，`config_json` 存全部单价。
+
+### marketplace 表族（4 个 model）
+
+插件市场与本领市场共用一套发布/版本/评价模型。
+
+| 表 | 说明 | 关键字段 |
+|---|---|---|
+| `marketplace_plugins` | 市场插件 | `slug`(UNIQUE)、`name`、`developer_id`、`category`、`provides`、`tags`、`latest_version`、`total_downloads`、`avg_rating`、`review_count`、`is_featured`、`is_active` |
+| `marketplace_plugin_versions` | 插件版本包 | `plugin_id`(FK)、`version`、`changelog`、`file_path`、`file_size`、`checksum`、`signature`、`download_count` |
+| `marketplace_plugin_reviews` | 插件评价 | `plugin_id`(FK)、`user_id`、`username`、`rating`、`comment` |
+| `marketplace_skills` | 市场本领 | `slug`(UNIQUE)、`name`、`author`、`developer_id`、`category`、`tags`、`version`、`content`、`downloads` |
+
+### site_settings 表
+
+`SiteSettingModel`（+`TimestampMixin`），固定单行 `id=1`，`settings_json` 存全部网站设置（站点名、公告、注册开关等），管理后台可视化编辑，未登录也可读取公开部分。
+
+### 非数据库存储
+
+部分运行数据仍以 JSON 文件落在 `data/` 下，迁移或备份时需一并处理：
+
+| 文件 | 内容 |
+|------|------|
+| `data/wechat_bot_data.json` | 微信 Bot 登录态与设备-微信绑定关系（原 `wechat_bindings` 表已废弃）|
+| `data/intercom_friends.json` | 对讲好友关系 |
+| `data/intercom_messages.json` | 对讲离线留言 |
+| `data/plugins/kv/{device}/` | 插件 KV 存储（按设备隔离，解绑时清除）|
+| `data/devices/{device}/skills/` | 设备级本领文件 |
 
 ## 迁移机制
 

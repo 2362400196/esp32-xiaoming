@@ -13,12 +13,14 @@
 #include "nvs_flash.h"
 #include "esp_log.h"
 #include "esp_wifi.h"
+#include "esp_netif.h"
 #include "esp_mac.h"
 #include "esp_random.h"
 #include "cJSON.h"
 #include "esp_http_server.h"
 #include "esp_event.h"
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
 #include "string.h"
 #include "stdlib.h"
 
@@ -26,11 +28,13 @@
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
 
+#if CONFIG_PROV_TYPE_BLE
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 #include "host/ble_hs.h"
 #include "host/util/util.h"
 #include "services/gap/ble_svc_gap.h"
+#endif
 
 static const char *TAG = "provisioning";
 
@@ -39,11 +43,14 @@ static const char *TAG = "provisioning";
 #define BLE_CHAR_UUID    0xF00D
 #define EOT_MARKER "--END--"
 
+#if CONFIG_PROV_TYPE_BLE
 static bool s_ble_prov_running = false;
 static bool s_is_connected = false;
 static uint16_t s_conn_handle;
 static uint16_t s_char_val_handle;
+#endif
 static provisioning_on_bind_cb_t s_on_bind_cb = NULL;
+#if CONFIG_PROV_TYPE_BLE
 static uint8_t s_own_addr_type = BLE_OWN_ADDR_RANDOM;  // 广播地址类型（sync 回调中确定）
 
 // BLE接收缓冲区
@@ -58,6 +65,7 @@ static bool s_ble_err_pending = false;
 static void bleprph_on_sync(void);
 static const char *ble_addr_str(const uint8_t *addr);
 static void process_ble_complete(void);
+#endif
 static void save_key_to_nvs(const char *key, const char *value);
 
 // ==================== 工具函数 ====================
@@ -98,6 +106,7 @@ static void url_decode(const char *src, int src_len, char *dst, int dst_len)
     dst[di] = 0;
 }
 
+#if CONFIG_PROV_TYPE_BLE
 // ==================== BLE Characteristic 访问回调 ====================
 static int gatt_svr_chr_access(uint16_t conn_handle, uint16_t attr_handle,
                                 struct ble_gatt_access_ctxt *ctxt, void *arg)
@@ -276,6 +285,11 @@ static void process_ble_complete(void)
         if (cJSON_IsString(item)) {
             const char *key = item->string;
             const char *val = item->valuestring;
+            // 空字段视为"不修改"：保留 NVS 原有值（只填 SSID/密码时不覆盖其它配置）
+            if (val[0] == '\0') {
+                ESP_LOGI(TAG, "Skip empty field: %s（保持原值）", key);
+                continue;
+            }
             // 敏感字段遮蔽值
             const char *sensitive_keys[] = {"wifi_pwd", "password", "api_key", "key", "secret", NULL};
             bool is_sensitive = false;
@@ -471,6 +485,8 @@ static void bleprph_on_sync(void)
     }
 }
 
+#endif
+
 // ==================== 保存到NVS（维护 _keys_list_，与 Arduino 版 set_local_data 一致） ====================
 static void save_key_to_nvs(const char *key, const char *value)
 {
@@ -526,8 +542,12 @@ void provisioning_set_on_bind_cb(provisioning_on_bind_cb_t cb)
 
 void provisioning_ble_set_err(const char *err_msg)
 {
+#if CONFIG_PROV_TYPE_BLE
     strncpy(s_ble_err_msg, err_msg, sizeof(s_ble_err_msg) - 1);
     s_ble_err_pending = true;
+#else
+    (void)err_msg;
+#endif
 }
 
 bool provisioning_is_provisioned(void)
@@ -776,52 +796,82 @@ static httpd_handle_t s_ap_server = NULL;
 static bool s_ap_prov_running = false;
 
 // ==================== 后台扫描（参考 xiaozhi-esp32 / esp-wifi-connect）====================
-// 扫描永远在后台定时执行，/get_ssids 只返回缓存结果（毫秒级响应），
-// 页面轮询永不超时 —— 这是 portal WebView 环境下配网稳定的关键
+// SSID 列表改为"开热点前一次性扫描 + 缓存"，AP 启动后不再扫描。
+// 原因：APSTA/STA 下的全信道扫描会让射频离开 AP 信道 1~2 秒，手机若正在
+// 关联或四次握手就会直接失败 —— 实测就是"手机能搜到 xiaoming 却连不上"。
 #define AP_SCAN_MAX 30
 static wifi_ap_record_t s_scan_cache[AP_SCAN_MAX];
 static uint16_t s_scan_count = 0;
 static SemaphoreHandle_t s_scan_mutex = NULL;
-static esp_timer_handle_t s_scan_timer = NULL;
+/* 当前接入热点的客户端数量（仅日志用途） */
+static volatile int s_ap_sta_count = 0;
+/* AP 事件只注册一次：每轮配网重复注册会累积 handler */
+static esp_event_handler_instance_t s_ap_evt_instance = NULL;
 
-// 后台触发一次非阻塞扫描；失败（如协议栈状态拒绝）3 秒后自动重试
-static void ap_scan_trigger(void)
+/* 在切到 AP 模式之前做一次阻塞扫描，供配网页展示 SSID 列表。
+   此时还没开热点，扫描不会影响手机关联。 */
+static void ap_pre_scan_once(void)
 {
-    wifi_scan_config_t sc = { .show_hidden = false };
-    esp_wifi_disconnect();  // 忽略返回值：配网模式下 STA 本就未连接
-    esp_err_t err = esp_wifi_scan_start(&sc, false);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "AP prov: 后台扫描启动失败(%s)，3s后重试", esp_err_to_name(err));
-        if (s_scan_timer) esp_timer_start_once(s_scan_timer, 3 * 1000000ULL);
+    wifi_mode_t mode = WIFI_MODE_NULL;
+    if (esp_wifi_get_mode(&mode) != ESP_OK) return;
+    if (mode != WIFI_MODE_STA && mode != WIFI_MODE_APSTA) {
+        if (esp_wifi_set_mode(WIFI_MODE_STA) != ESP_OK) {
+            ESP_LOGW(TAG, "AP prov: 预扫描切换 STA 模式失败");
+            return;
+        }
     }
-}
-
-static void ap_scan_timer_cb(void *arg)
-{
-    (void)arg;
-    ap_scan_trigger();
-}
-
-// WIFI_EVENT_SCAN_DONE：取回结果缓存，10 秒后再扫
-static void ap_wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
-{
-    (void)arg; (void)data;
-    if (base != WIFI_EVENT || id != WIFI_EVENT_SCAN_DONE) return;
-
+    esp_err_t err = esp_wifi_start();
+    if (err != ESP_OK && err != ESP_ERR_WIFI_STATE) {
+        ESP_LOGW(TAG, "AP prov: 预扫描启动 WiFi 失败 %s", esp_err_to_name(err));
+        return;
+    }
+    wifi_scan_config_t sc = { .show_hidden = false };
+    err = esp_wifi_scan_start(&sc, true);   // 阻塞，约 1~3 秒
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "AP prov: 预扫描失败 %s（配网页仍可手动输入 SSID）", esp_err_to_name(err));
+        return;
+    }
     uint16_t num = 0;
     esp_wifi_scan_get_ap_num(&num);
     if (num > AP_SCAN_MAX) num = AP_SCAN_MAX;
-
-    if (xSemaphoreTake(s_scan_mutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+    if (!s_scan_mutex) s_scan_mutex = xSemaphoreCreateMutex();
+    if (s_scan_mutex && xSemaphoreTake(s_scan_mutex, pdMS_TO_TICKS(500)) == pdTRUE) {
         s_scan_count = 0;
         if (num > 0 && esp_wifi_scan_get_ap_records(&num, s_scan_cache) == ESP_OK) {
             s_scan_count = num;
         }
         xSemaphoreGive(s_scan_mutex);
     }
-    ESP_LOGI(TAG, "AP prov: 后台扫描完成，%d 个AP", num);
+    ESP_LOGI(TAG, "AP prov: 预扫描完成，缓存 %d 个AP", s_scan_count);
+    // 扫描用的 STA 缓冲必须先释放。ai-vox3 内部 RAM 只剩 1~4KB，仅 stop
+    // 不够（静态 RX/管理缓冲仍在），必须 deinit 后以极小缓冲重建，
+    // 否则 AP beacon 的 752B 分配失败会让 WiFi 库空指针崩溃。
+    wifi_reinit_for_ap();
+    ESP_LOGI(TAG, "AP prov: 预扫描后已切换极小 WiFi 配置，内部RAM=%ld 最大块=%ld",
+             (long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+}
 
-    if (s_scan_timer) esp_timer_start_once(s_scan_timer, 10 * 1000000ULL);
+// 关联诊断：手机点热点却连不上时，reason 码能直接定位 802.11 层原因
+static void ap_wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    (void)arg;
+    if (base != WIFI_EVENT) return;
+
+    if (id == WIFI_EVENT_AP_STACONNECTED) {
+        wifi_event_ap_staconnected_t *e = (wifi_event_ap_staconnected_t *)data;
+        s_ap_sta_count++;
+        ESP_LOGI(TAG, "AP prov: 手机已接入 " MACSTR " aid=%d（当前 %d 个客户端）",
+                 MAC2STR(e->mac), e->aid, s_ap_sta_count);
+        return;
+    }
+    if (id == WIFI_EVENT_AP_STADISCONNECTED) {
+        wifi_event_ap_stadisconnected_t *e = (wifi_event_ap_stadisconnected_t *)data;
+        if (s_ap_sta_count > 0) s_ap_sta_count--;
+        ESP_LOGW(TAG, "AP prov: 手机断开 " MACSTR " aid=%d reason=%d（当前 %d 个客户端）",
+                 MAC2STR(e->mac), e->aid, e->reason, s_ap_sta_count);
+        return;
+    }
 }
 
 static void ap_resp_json(httpd_req_t *req, const char *json)
@@ -963,6 +1013,17 @@ static esp_err_t ap_http_h(httpd_req_t *req)
             return ESP_OK;
         }
 
+        // 记录本次提交的关键字段，便于区分"页面没提交/SSID为空/保存失败"
+        {
+            cJSON *wn = cJSON_GetObjectItem(json, "wifi_name");
+            cJSON *wp = cJSON_GetObjectItem(json, "wifi_pwd");
+            cJSON *sv = cJSON_GetObjectItem(json, "ext5");
+            ESP_LOGI(TAG, "AP prov POST: wifi_name='%s' pwd_len=%d server='%s'",
+                     (wn && wn->valuestring) ? wn->valuestring : "",
+                     (wp && wp->valuestring) ? (int)strlen(wp->valuestring) : -1,
+                     (sv && sv->valuestring) ? sv->valuestring : "");
+        }
+
         // 与 BLE 配网 process_ble_complete 一致：遍历键值对全部写入 NVS
         // （save_key_to_nvs 自动维护 _keys_list_，绑定回调依赖它）
         int key_count = 0;
@@ -970,6 +1031,11 @@ static esp_err_t ap_http_h(httpd_req_t *req)
         cJSON_ArrayForEach(item, json) {
             if (cJSON_IsString(item)) {
                 if (strcmp(item->string, "device_id") == 0) continue;  // 只读字段不保存
+                // 空字段视为"不修改"：只填 SSID/密码时，唤醒方式/服务器地址等保持原值
+                if (item->valuestring[0] == '\0') {
+                    ESP_LOGI(TAG, "AP prov skip empty: %s（保持原值）", item->string);
+                    continue;
+                }
                 ESP_LOGI(TAG, "AP prov save: %s = %s", item->string,
                          strstr(item->string, "pwd") ? "******" : item->valuestring);
                 save_key_to_nvs(item->string, item->valuestring);
@@ -997,35 +1063,138 @@ static esp_err_t ap_http_h(httpd_req_t *req)
     return ESP_FAIL;
 }
 
+/* 等待 AP netif 拿到 192.168.4.1 并 up。
+   实测（ai-vox3）：esp_wifi_start() 返回后立刻 httpd_start 会
+   `httpd_server_init: error in listen (112)`（112=EHOSTDOWN），
+   此时 AP 没有 IP/DHCP 未就绪，手机表现为"能搜到热点但连不上"。 */
+static bool ap_wait_netif_ready(int timeout_ms)
+{
+    esp_netif_t *ap = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+    if (!ap) {
+        ESP_LOGE(TAG, "AP netif 不存在（WIFI_AP_DEF），配网页无法启动");
+        return false;
+    }
+    int loops = timeout_ms / 50;
+    for (int i = 0; i < loops; i++) {
+        esp_netif_ip_info_t ip = {0};
+        if (esp_netif_is_netif_up(ap) &&
+            esp_netif_get_ip_info(ap, &ip) == ESP_OK && ip.ip.addr != 0) {
+            ESP_LOGI(TAG, "AP netif 就绪: IP=" IPSTR "，耗时 %dms",
+                     IP2STR(&ip.ip), i * 50);
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    ESP_LOGE(TAG, "AP netif %dms 内未就绪（未拿到 IP），手机将无法获取地址", timeout_ms);
+    return false;
+}
+
 static esp_err_t ap_prov_start(void)
 {
     s_ap_prov_running = true;
+    s_ap_sta_count = 0;
+
+    // 先把 SSID 列表扫出来：此时还没开 AP，扫描不会影响手机关联
+    ap_pre_scan_once();
 
     // 热点名固定 xiaoming，免密开放（WIFI_AUTH_OPEN 时 password 必须为空）
     wifi_config_t apc = { .ap = { .ssid_len = 0, .channel = 1, .max_connection = 4, .authmode = WIFI_AUTH_OPEN } };
     strlcpy((char *)apc.ap.ssid, "xiaoming", sizeof(apc.ap.ssid));
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &apc));
-    ESP_ERROR_CHECK(esp_wifi_start());
+    // 不用 ESP_ERROR_CHECK：设置页在满负荷状态（音频/唤醒已运行）进入配网，
+    // AP 启动可能因内部 RAM 不足返回 ESP_ERR_NO_MEM——abort 重启会让用户
+    // 只看到设备"莫名其妙重启"，表现为"开不了热点"。失败时返回错误，
+    // 设置页显示"配网启动失败，请重试"。
+    // 纯 AP 模式（不是 APSTA）：STA 接口彻底不参与，射频只服务热点，
+    // 避免残留 STA 连接/扫描抢信道导致手机"能搜到但连不上"。
+    esp_err_t werr = esp_wifi_set_mode(WIFI_MODE_AP);
+    if (werr != ESP_OK) {
+        ESP_LOGE(TAG, "切换 AP 模式失败: %s", esp_err_to_name(werr));
+        s_ap_prov_running = false;
+        return werr;
+    }
+    werr = esp_wifi_set_config(WIFI_IF_AP, &apc);
+    if (werr != ESP_OK) {
+        ESP_LOGE(TAG, "写入 AP 配置失败: %s", esp_err_to_name(werr));
+        s_ap_prov_running = false;
+        return werr;
+    }
+    // WiFi 可能已在 STA 模式运行（设置页入口），start 幂等返回 OK；
+    // 仅在真实失败时报错（ESP_ERR_WIFI_STATE 视为已运行的正常返回）
+    ESP_LOGI(TAG, "启动 AP 前内存：内部RAM=%ld 最大块=%ld",
+             (long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    werr = esp_wifi_start();
+    if (werr != ESP_OK && werr != ESP_ERR_WIFI_STATE) {
+        ESP_LOGE(TAG, "启动 AP 失败: %s（多为内部 RAM 不足）", esp_err_to_name(werr));
+        s_ap_prov_running = false;
+        return werr;
+    }
 
-    // 后台扫描：立即扫一次，之后每次 SCAN_DONE 间隔 10s 自动续扫（参考 xiaozhi-esp32）
-    s_scan_mutex = xSemaphoreCreateMutex();
-    esp_timer_create_args_t timer_args = {
-        .callback = ap_scan_timer_cb,
-        .arg = NULL,
-        .dispatch_method = ESP_TIMER_TASK,
-        .name = "ap_scan_timer",
-    };
-    ESP_ERROR_CHECK(esp_timer_create(&timer_args, &s_scan_timer));
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_SCAN_DONE,
-                    ap_wifi_event_handler, NULL, NULL));
-    ap_scan_trigger();
+    /* 回读实际生效的 AP 配置：关联失败时先用这行排除认证方式/信道异常 */
+    {
+        wifi_config_t chk = {0};
+        if (esp_wifi_get_config(WIFI_IF_AP, &chk) == ESP_OK) {
+            ESP_LOGI(TAG, "AP prov 配置生效: ssid=%s authmode=%d channel=%d max_conn=%d",
+                     (char *)chk.ap.ssid, (int)chk.ap.authmode,
+                     (int)chk.ap.channel, (int)chk.ap.max_connection);
+        }
+    }
+
+    // 必须先等 AP netif 拿到 IP 并 up，再启 DHCP/HTTP。
+    // 否则 httpd listen 返回 EHOSTDOWN(112)，配网页形同虚设。
+    ap_wait_netif_ready(3000);
+
+    // 确保 AP 的 DHCP 服务器已启动。手机"关联成功但拿不到 IP"是
+    // "热点连不上"的最常见形态（模式切换后 DHCP 状态机偶发未自启）
+    esp_netif_t *ap_netif = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+    /* 纯 AP 模式下必须把 AP netif 设为默认路由：STA netif 仍是默认但已 down，
+       lwIP 对 INADDR_ANY 的 listen 会返回 EHOSTDOWN(112)，HTTP 服务起不来
+       （实测日志正是 httpd_server_init: error in listen (112)）。 */
+    if (ap_netif) {
+        esp_netif_set_default_netif(ap_netif);
+        ESP_LOGI(TAG, "AP netif 已设为默认路由");
+        esp_netif_dhcp_status_t dhcp_st = ESP_NETIF_DHCP_INIT;
+        if (esp_netif_dhcps_get_status(ap_netif, &dhcp_st) == ESP_OK
+            && dhcp_st != ESP_NETIF_DHCP_STARTED) {
+            esp_err_t derr = esp_netif_dhcps_start(ap_netif);
+            ESP_LOGW(TAG, "AP DHCP 服务器未自启，手动启动: %s", esp_err_to_name(derr));
+        } else {
+            ESP_LOGI(TAG, "AP DHCP 服务器已就绪");
+        }
+    }
+
+    // 只注册 AP 接入/断开日志；纯 AP 模式下不做任何周期性扫描
+    if (!s_ap_evt_instance &&
+        esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                        ap_wifi_event_handler, NULL, &s_ap_evt_instance) != ESP_OK) {
+        ESP_LOGW(TAG, "注册 WiFi 事件失败");
+        s_ap_evt_instance = NULL;
+    }
 
     httpd_config_t hc = HTTPD_DEFAULT_CONFIG();
     hc.lru_purge_enable = true;
     hc.max_uri_handlers = 24;  // 业务 URI + 8 个系统探测端点，默认 8 个槽位不够
-    hc.stack_size = 8192;  // cJSON 解析 + 页面发送需要更大栈
-    if (httpd_start(&s_ap_server, &hc) == ESP_OK) {
+    /* 实测内部 RAM 只剩 8.6KB/最大块 7.6KB 时，8KB 栈的 httpd 任务创建失败
+       （ESP_ERR_HTTPD_TASK），随后重试又因资源残留报 listen(112)。
+       这里按当前最大连续块选择可用的栈大小，避免第一次就失败。 */
+    long largest_int = (long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    hc.stack_size = (largest_int >= 12 * 1024) ? 8192 : 4096;
+    ESP_LOGI(TAG, "httpd 栈大小=%d（内部最大块=%ld）", hc.stack_size, largest_int);
+    esp_err_t herr = ESP_FAIL;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        s_ap_server = NULL;
+        herr = httpd_start(&s_ap_server, &hc);
+        if (herr == ESP_OK) break;
+        ESP_LOGE(TAG, "AP 配网页 HTTP 服务启动失败(%d/3): %s（内部RAM剩余=%d, 最大块=%d）",
+                 attempt + 1, esp_err_to_name(herr),
+                 (int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (int)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+        if (herr == ESP_ERR_HTTPD_TASK && hc.stack_size > 4096) {
+            hc.stack_size = 4096;   // 任务栈再降一档
+        }
+        vTaskDelay(pdMS_TO_TICKS(300));
+    }
+    if (herr == ESP_OK) {
         httpd_register_uri_handler(s_ap_server, &(httpd_uri_t){ .uri = "/", .method = HTTP_GET, .handler = ap_http_h });
         httpd_register_uri_handler(s_ap_server, &(httpd_uri_t){ .uri = "/get_ssids", .method = HTTP_GET, .handler = ap_http_h });
         httpd_register_uri_handler(s_ap_server, &(httpd_uri_t){ .uri = "/get_config", .method = HTTP_GET, .handler = ap_http_h });
@@ -1056,11 +1225,18 @@ static void ap_prov_stop(void)
 {
     if (!s_ap_prov_running) return;
     s_ap_prov_running = false;
-    if (s_scan_timer) { esp_timer_stop(s_scan_timer); esp_timer_delete(s_scan_timer); s_scan_timer = NULL; }
+    s_ap_sta_count = 0;
+    if (s_ap_evt_instance) {
+        esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, s_ap_evt_instance);
+        s_ap_evt_instance = NULL;
+    }
     captive_portal_stop();
     if (s_ap_server) { httpd_stop(s_ap_server); s_ap_server = NULL; }
-    // 关闭热点，切回 STA 模式（配网成功后 WiFi 需要独占连接）
-    esp_wifi_set_mode(WIFI_MODE_STA);
+    // 关闭热点，重建为正常 WiFi 缓冲并切回 STA 模式（配网时用过极小配置）
+    wifi_reinit_normal();
+    // 恢复 STA 为默认路由，避免后续 socket/DNS 走已关闭的 AP netif
+    esp_netif_t *sta_netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (sta_netif) esp_netif_set_default_netif(sta_netif);
     ESP_LOGI(TAG, "AP prov stopped");
 }
 

@@ -1,0 +1,42 @@
+﻿python : debug:  command line: ['D:\\idf\\.espressif\\v6.0.2\\esp-idf\\tools\\export_utils\\activate_venv.py', '--expor
+t']
+所在位置 D:\idf\.espressif\v6.0.2\esp-idf\export.ps1:17 字符: 16
++ $idf_exports = python "$idf_path/tools/activate.py" --export
++                ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (debug:  command...y', '--export']:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+Activating ESP-IDF 6.0
+Setting IDF_PATH to 'D:\idf\.espressif\v6.0.2\esp-idf'.
+debug:  IDF_PYTHON_ENV_PATH D:\idf\.espressif\v6.0.2\tools\python\v6.0.2\venv
+* Checking python version ... 3.12.10
+* Checking python dependencies ... FAILED
+Traceback (most recent call last):
+  File "D:\idf\.espressif\v6.0.2\esp-idf\tools\export_utils\activate_venv.py", line 207, in <module>
+    main()
+  File "D:\idf\.espressif\v6.0.2\esp-idf\tools\export_utils\activate_venv.py", line 183, in main
+    check_python_dependencies()
+  File "D:\idf\.espressif\v6.0.2\esp-idf\tools\export_utils\console_output.py", line 26, in wrapper
+    rv = func(*args, **kwargs)
+         ^^^^^^^^^^^^^^^^^^^^^
+  File "D:\idf\.espressif\v6.0.2\esp-idf\tools\export_utils\activate_venv.py", line 63, in check_python_dependencies
+    run_cmd([sys.executable, conf.IDF_TOOLS_PY, 'check-python-dependencies'])
+  File "D:\idf\.espressif\v6.0.2\esp-idf\tools\export_utils\utils.py", line 46, in run_cmd
+    raise RuntimeError(f'Command {cmd_str} failed with error code {p.returncode}\n{stdout}\n{stderr}')
+RuntimeError: Command "D:\idf\.espressif\v6.0.2\tools\python\v6.0.2\venv\Scripts\python.exe D:\idf\.espressif\v6.0.2\es
+p-idf\tools\idf_tools.py check-python-dependencies" failed with error code 1
+
+ERROR: D:\idf\.espressif\espidf.constraints.v6.0.txt doesn't exist. Perhaps you've forgotten to run the install scripts
+. Please check the installation guide for more information.
+
+ERROR: Activation script failed
+Command '['D:\\idf\\.espressif\\v6.0.2\\tools\\python\\v6.0.2\\venv\\Scripts\\python.exe', 'D:\\idf\\.espressif\\v6.0.2
+\\esp-idf\\tools\\export_utils\\activate_venv.py', '--export']' returned non-zero exit status 1.
+To view detailed debug information, set ESP_IDF_EXPORT_DEBUG=1 and run the export script again.
+管道元素中的“.”后面的表达式生成无效的对象。该表达式必须生成命令名称、脚本块或 CommandInfo 对象。
+所在位置 D:\idf\.espressif\v6.0.2\esp-idf\export.ps1:20 字符: 3
++ . $idf_exports
++   ~~~~~~~~~~~~
+    + CategoryInfo          : InvalidOperation: (:) []，RuntimeException
+    + FullyQualifiedErrorId : BadExpression
+ 

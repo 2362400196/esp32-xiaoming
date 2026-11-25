@@ -30,7 +30,7 @@ from typing import Any, Dict, List, Optional
 from dataclasses import dataclass
 from datetime import datetime
 
-from fastapi import APIRouter, HTTPException, Header, Query, Form, UploadFile, Request
+from fastapi import APIRouter, HTTPException, Header, Query, Request
 from fastapi import Depends
 from src.infrastructure.security_jwt import get_current_user, require_admin
 from src.infrastructure.db.models.user import UserModel
@@ -445,7 +445,6 @@ class DeviceConfig(BaseModel):
     llm_type: Optional[str] = None
     tts_type: Optional[str] = None
     rate_limit_rpm: Optional[int] = None
-    proactive_max_pushes: Optional[int] = None
     disabled_tools: Optional[list[str]] = None
     disabled_skills: Optional[list[str]] = None
     # 设备级插件白名单：配置后只启用列出的插件（空/None = 全部启用）
@@ -551,8 +550,6 @@ _CONFIG_FIELD_MAP: dict[str, list[str]] = {
     "tts_pool_heartbeat_interval": ["tts_config", "pool_heartbeat_interval"],
     "tts_pool_idle_timeout": ["tts_config", "pool_idle_timeout"],
     "tts_pool_connection_timeout": ["tts_config", "pool_connection_timeout"],
-    # 主动推送配置（存在 wakeup 配置中）
-    "proactive_max_pushes": ["wakeup", "proactive_max_pushes"],
     # wakeup 子字段
     "wakeup_text": ["wakeup", "text"],
     "wakeup_enable_audio": ["wakeup", "enable_audio"],
@@ -625,6 +622,14 @@ async def get_device_config(mac: str, request: Request) -> DeviceListResponse:
             "device_key": device_key,
             **raw_config,
         }
+        # server_url 只存在于服务端 DB；设备端配置过但从未在后台保存过时为空。
+        # 此时用当前请求的 host/port 回填，避免设置弹窗显示空白（该值即设备实际连接的地址）。
+        if not str(config.get("server_url") or "").strip():
+            _host = request.url.hostname
+            _port = request.url.port
+            if _host and _port:
+                _scheme = "wss" if request.url.scheme == "https" else "ws"
+                config["server_url"] = f"{_scheme}://{_host}:{_port}"
         return DeviceListResponse(code=0, message="ok", data=config)
     except Exception as e:
         logger.warning(f"[DeviceAPI] DB 读取设备配置失败: {e}")
@@ -1477,7 +1482,7 @@ def get_active_firmware(fw_type: Optional[str] = None, board: Optional[str] = No
       - 该板卡还没上传过固件时，回退到"无板卡标识"的同类型固件（老版本兼容）；
       - board=None 时按配网类型匹配（含任意板卡），fw_type=None 时退回"任意激活固件"。
 
-    返回 {filename, bin_id, version, download_url, size, fw_type, board}，无启用固件返回 None。
+    返回 {filename, bin_id, version, download_url, size, notes, fw_type, board}，无启用固件返回 None。
     """
     meta = load_firmware_meta()
     candidates = []
@@ -1513,6 +1518,8 @@ def get_active_firmware(fw_type: Optional[str] = None, board: Optional[str] = No
         "version": m.get("version", ""),
         "download_url": info.download_url,
         "size": info.size,
+        # 固件说明（升级弹窗里展示的"大概升级内容"），上传时填写，可为空
+        "notes": m.get("notes", ""),
         "fw_type": m_type,
         "board": m_board,
     }
@@ -1536,168 +1543,6 @@ def set_active_firmware(filename: str) -> bool:
                 m["active"] = False
         entry["active"] = True
     return True
-
-
-@router.post("/firmware/upload", response_model=FirmwareListResponse)
-async def upload_firmware(
-    file: UploadFile,
-    request: Request,
-    _admin: UserModel = Depends(require_admin),
-    version: Optional[str] = Form(None),
-) -> FirmwareListResponse:
-    """
-    上传固件文件
-    
-    - file: 固件文件 (.bin, .elf, .hex)
-    - version: (可选) 版本号
-    """
-    await verify_api_key(request)
-
-    if not file.filename:
-        return FirmwareListResponse(code=1, message="No file provided", data=None)
-
-    allowed_extensions = {".bin", ".elf", ".hex"}
-    ext = Path(file.filename).suffix.lower()
-    if ext not in allowed_extensions:
-        return FirmwareListResponse(
-            code=1,
-            message=f"Invalid file type. Allowed: {', '.join(allowed_extensions)}",
-            data=None
-        )
-
-    safe_filename = "".join(c for c in file.filename if c.isalnum() or c in "._-")
-    filepath = FIRMWARE_DIR / safe_filename
-
-    try:
-        with open(filepath, "wb") as f:
-            shutil.copyfileobj(file.file, f)
-
-        info = get_firmware_info(safe_filename)
-        if info and version:
-            info.version = version
-
-        # 记录固件配网类型/板卡（优先内嵌签名 esp-ai-fw:prov=...;board=...，回退文件名 -wifi- 标识）
-        # 板卡标识决定固件槽位，多板型场景下互不覆盖
-        with open(filepath, "rb") as rf:
-            sig = extract_fw_signature(rf.read(2 * 1024 * 1024))
-        with firmware_meta_transaction() as meta:
-            entry = meta.setdefault(safe_filename, {})
-            if sig:
-                entry["fw_sig"] = sig
-            entry["fw_type"] = firmware_type_from_signature_or_filename(sig, safe_filename)
-
-        logger.info(f"[Firmware] Uploaded: {safe_filename}, size: {info.size if info else 0} bytes")
-        return FirmwareListResponse(
-            code=0,
-            message="Firmware uploaded successfully",
-            data=info.model_dump() if info else {"filename": safe_filename}
-        )
-    except Exception as e:
-        logger.error(f"[Firmware] Upload failed: {e}")
-        return FirmwareListResponse(code=1, message=f"Upload failed: {str(e)}", data=None)
-
-
-@router.get("/firmware", response_model=FirmwareListResponse)
-async def list_firmwares_api(request: Request, _admin: UserModel = Depends(require_admin)) -> FirmwareListResponse:
-    """获取固件列表"""
-    await verify_api_key(request)
-
-    firmwares = list_firmwares()
-    return FirmwareListResponse(
-        code=0,
-        message="ok",
-        data={
-            "count": len(firmwares),
-            "firmwares": [f.model_dump() for f in firmwares],
-            "base_url": get_firmware_base_url(),
-        }
-    )
-
-
-@router.post("/firmware/{filename}", response_model=FirmwareListResponse)
-async def delete_firmware(
-    filename: str,
-    request: Request,
-    _admin: UserModel = Depends(require_admin),
-) -> FirmwareListResponse:
-    """删除固件文件"""
-    await verify_api_key(request)
-
-    safe_filename = "".join(c for c in filename if c.isalnum() or c in "._-")
-    filepath = FIRMWARE_DIR / safe_filename
-
-    if not filepath.exists():
-        return FirmwareListResponse(code=1, message="Firmware not found", data=None)
-
-    try:
-        filepath.unlink()
-        logger.info(f"[Firmware] Deleted: {safe_filename}")
-        return FirmwareListResponse(
-            code=0,
-            message="Firmware deleted",
-            data={"filename": safe_filename}
-        )
-    except Exception as e:
-        return FirmwareListResponse(code=1, message=f"Delete failed: {str(e)}", data=None)
-
-
-@router.get("/firmware/{filename}", response_model=FirmwareListResponse)
-async def get_firmware_info_api(
-    filename: str,
-    request: Request,
-    _admin: UserModel = Depends(require_admin),
-) -> FirmwareListResponse:
-    """获取固件信息"""
-    await verify_api_key(request)
-
-    safe_filename = "".join(c for c in filename if c.isalnum() or c in "._-")
-    info = get_firmware_info(safe_filename)
-
-    if not info:
-        return FirmwareListResponse(code=1, message="Firmware not found", data=None)
-
-    return FirmwareListResponse(code=0, message="ok", data=info.model_dump())
-
-
-@router.post("/firmware/default", response_model=FirmwareListResponse)
-async def set_default_firmware(
-    filename: str,
-    request: Request,
-    _admin: UserModel = Depends(require_admin),
-    version: Optional[str] = Form(None),
-) -> FirmwareListResponse:
-    """
-    设置默认固件（用于 OTA 升级）
-    
-    - filename: 固件文件名
-    - version: (可选) 版本号
-    """
-    await verify_api_key(request)
-
-    safe_filename = "".join(c for c in filename if c.isalnum() or c in "._-")
-    info = get_firmware_info(safe_filename)
-
-    if not info:
-        return FirmwareListResponse(code=1, message="Firmware not found", data=None)
-
-    from src.infrastructure.config import get_settings, OTAConfig
-    settings = get_settings()
-    settings.ota.bin_url = info.download_url
-    if version:
-        settings.ota.version = version
-    settings.ota.bin_id = safe_filename
-
-    logger.info(f"[Firmware] Set default: {safe_filename}, URL: {info.download_url}")
-    return FirmwareListResponse(
-        code=0,
-        message="Default firmware set",
-        data={
-            "filename": safe_filename,
-            "url": info.download_url,
-            "version": version or "",
-            "size": info.size,
-        }
-    )
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -2001,372 +1846,6 @@ async def set_device_wifi(
     )
 
 
-class MicPinsRequest(BaseModel):
-    bck: int
-    ws: int
-    data: int
-
-
-class SpeakerPinsRequest(BaseModel):
-    bck: int
-    ws: int
-    data: int
-
-
-@router.post("/devices/{mac}/pins/mic", response_model=OTAResponse)
-async def set_mic_pins(
-    mac: str,
-    pins: MicPinsRequest,
-    request: Request,
-) -> OTAResponse:
-    """
-    远程设置麦克风 (INMP441) I2S 引脚
-    
-    - mac: 设备 MAC 地址
-    - bck: BCK 引脚 (位时钟)
-    - ws: WS 引脚 (字选择/左右时钟)
-    - data: SD/DIN 引脚 (数据输入)
-    
-    设备会自动重启以应用新配置
-    """
-    await verify_api_key(request)
-    await require_device_owner(request, mac)
-
-    device_key = resolve_device_id(mac)
-    logger.info(f"[Pins] set_mic_pins: mac={mac}, bck={pins.bck}, ws={pins.ws}, data={pins.data}")
-    if not device_key:
-        return OTAResponse(code=1, message=f"Device not found: {mac}", data=None)
-
-    registry = get_device_registry()
-    if not registry:
-        return OTAResponse(code=1, message="Device registry not available", data=None)
-
-    device = registry.resolve(device_key)
-    if not device:
-        return OTAResponse(code=1, message=f"Device not found: {mac}", data=None)
-
-    channel = device.get("channel")
-    if not channel or not channel.connected:
-        return OTAResponse(code=1, message="Device not connected", data=None)
-
-    import json as _json
-    instruct = {
-        "type": "instruct",
-        "command_id": "set_mic_pins",
-        "data": _json.dumps({"bck": pins.bck, "ws": pins.ws, "data": pins.data}, ensure_ascii=False),
-    }
-    registry.set_pending_instruct(device_key, instruct)
-
-    return OTAResponse(
-        code=0,
-        message="Mic pin config command sent, device will restart to apply",
-        data={"mac": mac, "bck": pins.bck, "ws": pins.ws, "data": pins.data}
-    )
-
-
-@router.post("/devices/{mac}/pins/speaker", response_model=OTAResponse)
-async def set_speaker_pins(
-    mac: str,
-    pins: SpeakerPinsRequest,
-    request: Request,
-) -> OTAResponse:
-    """
-    远程设置扬声器 (MAX98357A) I2S 引脚
-    
-    - mac: 设备 MAC 地址
-    - bck: BCLK 引脚 (位时钟)
-    - ws: LRC 引脚 (左右时钟)
-    - data: DIN 引脚 (数据输入)
-    
-    设备会自动重启以应用新配置
-    """
-    await verify_api_key(request)
-    await require_device_owner(request, mac)
-
-    device_key = resolve_device_id(mac)
-    logger.info(f"[Pins] set_speaker_pins: mac={mac}, bck={pins.bck}, ws={pins.ws}, data={pins.data}")
-    if not device_key:
-        return OTAResponse(code=1, message=f"Device not found: {mac}", data=None)
-
-    registry = get_device_registry()
-    if not registry:
-        return OTAResponse(code=1, message="Device registry not available", data=None)
-
-    device = registry.resolve(device_key)
-    if not device:
-        return OTAResponse(code=1, message=f"Device not found: {mac}", data=None)
-
-    channel = device.get("channel")
-    if not channel or not channel.connected:
-        return OTAResponse(code=1, message="Device not connected", data=None)
-
-    import json as _json
-    instruct = {
-        "type": "instruct",
-        "command_id": "set_speaker_pins",
-        "data": _json.dumps({"bck": pins.bck, "ws": pins.ws, "data": pins.data}, ensure_ascii=False),
-    }
-    registry.set_pending_instruct(device_key, instruct)
-
-    return OTAResponse(
-        code=0,
-        message="Speaker pin config command sent, device will restart to apply",
-        data={"mac": mac, "bck": pins.bck, "ws": pins.ws, "data": pins.data}
-    )
-
-
-@router.post("/devices/ota/all", response_model=OTAResponse)
-async def push_ota_to_all_devices(
-    request: Request,
-    ota_request: OTARequest = OTARequest(),
-    _admin: UserModel = Depends(require_admin),
-) -> OTAResponse:
-    """
-    向所有在线设备推送 OTA 固件升级
-    
-    - url: (可选) 固件下载 URL，不填则使用设备配置 > 全局配置的 URL
-    - version: (可选) 固件版本号
-    - bin_id: (可选) bin ID
-    - is_official: (可选) 是否官方版本 "0" 或 "1"
-    """
-    await verify_api_key(request)
-
-    registry = get_device_registry()
-    if not registry or registry.count() == 0:
-        return OTAResponse(code=0, message="No online devices", data={"total": 0, "succeeded": 0, "failed": 0, "devices": []})
-
-    global_ota_config = _get_ota_config()
-    if not global_ota_config.get("enabled", True):
-        return OTAResponse(code=1, message="Global OTA upgrade is disabled", data=None)
-
-    fallback_url = ota_request.url or global_ota_config.get("bin_url", "")
-    if not fallback_url:
-        firmwares = list_firmwares()
-        if firmwares:
-            fallback_url = firmwares[0].download_url
-            logger.info(f"[OTA] 批量升级使用本地固件: {firmwares[0].filename} -> {fallback_url}")
-
-    device_keys = list(registry._devices.keys())
-    results = []
-    succeeded = 0
-    failed = 0
-    skipped = 0
-
-    for device_key in device_keys:
-        device = registry.resolve(device_key)
-        if not device:
-            continue
-
-        user_config = device.get("user_config")
-        device_ota_config = {}
-        if user_config and hasattr(user_config, 'get_ota_config'):
-            device_ota_config = user_config.get_ota_config()
-
-        device_ota_enabled = device_ota_config.get("enabled", True) if device_ota_config else True
-        if not device_ota_enabled:
-            results.append({
-                "device_key": device_key,
-                "mac": device.get("mac", ""),
-                "success": False,
-                "error": "OTA disabled for this device",
-            })
-            skipped += 1
-            continue
-
-        if device.get("ota_updating", False):
-            results.append({
-                "device_key": device_key,
-                "mac": device.get("mac", ""),
-                "success": False,
-                "error": "Already upgrading",
-            })
-            failed += 1
-            continue
-
-        url = ota_request.url or device_ota_config.get("bin_url", "") or global_ota_config.get("bin_url", "") or fallback_url
-        if not url:
-            results.append({
-                "device_key": device_key,
-                "mac": device.get("mac", ""),
-                "success": False,
-                "error": "OTA URL not configured",
-            })
-            failed += 1
-            continue
-
-        version = ota_request.version or device_ota_config.get("version", "") or global_ota_config.get("version", "")
-        current_firmware = device.get("firmware_version", "")
-        if current_firmware and version and current_firmware == version:
-            results.append({
-                "device_key": device_key,
-                "mac": device.get("mac", ""),
-                "success": False,
-                "error": f"Already on version {version}",
-            })
-            failed += 1
-            continue
-
-        result = await _send_ota_to_device(device_key, url, version, user_config)
-        if result.get("success"):
-            succeeded += 1
-            results.append({
-                "device_key": device_key,
-                "success": True,
-                "mac": device.get("mac", ""),
-            })
-        else:
-            failed += 1
-            results.append({
-                "device_key": device_key,
-                "success": False,
-                "error": result.get("error", "Unknown error"),
-            })
-
-    logger.info(f"[OTA] Batch upgrade: {succeeded} succeeded, {failed} failed, {skipped} skipped out of {len(device_keys)} devices")
-
-    return OTAResponse(
-        code=0,
-        message=f"OTA upgrade pushed to {succeeded}/{len(device_keys)} devices",
-        data={
-            "total": len(device_keys),
-            "succeeded": succeeded,
-            "failed": failed,
-            "skipped": skipped,
-            "devices": results,
-        }
-    )
-
-
-@router.get("/devices/ota/status", response_model=OTAResponse)
-async def get_ota_status(request: Request) -> OTAResponse:
-    """获取所有设备 OTA 升级状态"""
-    await verify_api_key(request)
-
-    registry = get_device_registry()
-    if not registry:
-        return OTAResponse(code=1, message="Device registry not available", data=None)
-
-    ota_config = _get_ota_config()
-
-    devices = []
-    upgrading_count = 0
-    for device_key in list(registry._devices.keys()):
-        device = registry.resolve(device_key)
-        if device:
-            devices.append({
-                "device_key": device_key,
-                "mac": device.get("mac", ""),
-                "firmware_version": device.get("firmware_version", ""),
-                "ota_updating": device.get("ota_updating", False),
-                "ota_progress": device.get("ota_progress", 0),
-            })
-            if device.get("ota_updating", False):
-                upgrading_count += 1
-
-    return OTAResponse(
-        code=0,
-        message="ok",
-        data={
-            "total_devices": len(devices),
-            "upgrading_count": upgrading_count,
-            "global_version": ota_config.get("version", ""),
-            "devices": devices,
-        }
-    )
-
-
-@router.get("/devices/{mac}/ota/status", response_model=OTAResponse)
-async def get_device_ota_status(mac: str, request: Request) -> OTAResponse:
-    """获取指定设备 OTA 升级状态"""
-    await verify_api_key(request)
-    await require_device_owner(request, mac)
-
-    device_key = resolve_device_id(mac)
-    if not device_key:
-        return OTAResponse(code=1, message=f"Device not found: {mac}", data=None)
-
-    registry = get_device_registry()
-    if not registry:
-        return OTAResponse(code=1, message="Device registry not available", data=None)
-
-    device = registry.resolve(device_key)
-    if not device:
-        return OTAResponse(code=1, message=f"Device not found: {mac}", data=None)
-
-    return OTAResponse(
-        code=0,
-        message="ok",
-        data={
-            "mac": mac,
-            "firmware_version": device.get("firmware_version", ""),
-            "ota_updating": device.get("ota_updating", False),
-            "ota_progress": device.get("ota_progress", 0),
-        }
-    )
-
-
-@router.post("/devices/{mac}/ota/reset", response_model=OTAResponse)
-async def reset_device_ota(mac: str, request: Request) -> OTAResponse:
-    """重置设备 OTA 状态（当升级卡住时使用）"""
-    await verify_api_key(request)
-    await require_device_owner(request, mac)
-
-    device_key = resolve_device_id(mac)
-    if not device_key:
-        return OTAResponse(code=1, message=f"Device not found: {mac}", data=None)
-
-    registry = get_device_registry()
-    if not registry:
-        return OTAResponse(code=1, message="Device registry not available", data=None)
-
-    registry.set_ota_updating(device_key, False)
-    logger.info(f"[OTA] 重置设备 OTA 状态: {mac}")
-
-    return OTAResponse(code=0, message="OTA status reset", data={"mac": mac})
-
-
-@router.post("/devices/{mac}/test", response_model=OTAResponse)
-async def test_device_ws(mac: str, request: Request) -> OTAResponse:
-    """测试设备 WebSocket 通信（通过 pending_ota 机制）"""
-    await verify_api_key(request)
-    await require_device_owner(request, mac)
-
-    device_key = resolve_device_id(mac)
-    if not device_key:
-        return OTAResponse(code=1, message=f"Device not found: {mac}", data=None)
-
-    registry = get_device_registry()
-    if not registry:
-        return OTAResponse(code=1, message="Device registry not available", data=None)
-
-    device = registry.resolve(device_key)
-    if not device:
-        return OTAResponse(code=1, message=f"Device not found: {mac}", data=None)
-
-    channel = device.get("channel")
-    if not channel:
-        return OTAResponse(code=1, message="No channel", data=None)
-
-    ws = channel.websocket
-    diag = {
-        "connected": channel.connected,
-        "queue_size": channel.send_queue.qsize(),
-        "send_loop_alive": not channel._send_task.done() if channel._send_task else False,
-        "ws_client_state": ws.client_state.name if ws and hasattr(ws, 'client_state') else "no_ws",
-    }
-
-    if not channel.connected:
-        return OTAResponse(code=1, message="Channel not connected", data=diag)
-
-    test_command = {"type": "set_volume", "volume": 80}
-    registry.set_pending_ota(device_key, test_command)
-    diag["pending_ota_set"] = True
-    diag["pending_ota_command"] = test_command
-    logger.info(f"[TEST] 已设置 pending_ota: {test_command}")
-
-    return OTAResponse(code=0, message="Test command queued via pending_ota (will be sent on next keepalive)", data=diag)
-
-
 # ═══════════════════════════════════════════════════════════════════
 # SDK OTA 查询接口（设备主动拉取更新）
 # ═══════════════════════════════════════════════════════════════════
@@ -2467,6 +1946,8 @@ async def sdk_query_new_ota(
     active_bin_id = (active or {}).get("bin_id", "")
     active_bin_url = (active or {}).get("download_url", "")
     active_version = (active or {}).get("version", "")
+    active_size = (active or {}).get("size", 0)
+    active_notes = (active or {}).get("notes", "")
 
     effective_bin_id = device_ota.get("ota_bin_id", "") or active_bin_id or global_bin_id
     effective_bin_url = device_ota.get("ota_bin_url", "") or active_bin_url or global_bin_url
@@ -2510,7 +1991,14 @@ async def sdk_query_new_ota(
     if effective_bin_id and bin_id and effective_bin_id != bin_id:
         logger.info(f"[SDK OTA] bin_id 不同, 需要更新: "
                     f"device_bin_id={bin_id}, effective_bin_id={effective_bin_id}, mac={mac}")
-        return {"success": True, "data": {"latest": False, "bin_url": effective_bin_url}}
+        return {"success": True, "data": {
+            "latest": False,
+            "bin_url": effective_bin_url,
+            "version": effective_version,
+            "size": active_size,
+            "notes": active_notes,
+            "bin_id": effective_bin_id,
+        }}
 
     # 服务端未配置 bin_id → 安全防护：不触发升级（避免无限循环）
     if not effective_bin_id and bin_id:
@@ -2536,7 +2024,14 @@ async def sdk_query_new_ota(
 
     logger.info(f"[SDK OTA] 发现新版本: current={version}, new={effective_version}, "
                 f"device_bin_id={bin_id}, effective_bin_id={effective_bin_id}, mac={mac}")
-    return {"success": True, "data": {"latest": False, "bin_url": effective_bin_url}}
+    return {"success": True, "data": {
+        "latest": False,
+        "bin_url": effective_bin_url,
+        "version": effective_version,
+        "size": active_size,
+        "notes": active_notes,
+        "bin_id": effective_bin_id,
+    }}
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -2547,8 +2042,6 @@ def register_device_routes(app):
     """注册设备管理路由"""
     app.include_router(router)
     app.include_router(sdk_router)
-    from src.infrastructure.device_system_routes import router as system_router
-    app.include_router(system_router)
     logger.info("[DeviceAPI] Device management routes registered")
 
 

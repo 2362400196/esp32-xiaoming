@@ -1092,7 +1092,6 @@ GET /api/v1/system/info
     },
     "features": {
       "auth_enabled": true,
-      "remote_config_enabled": false,
       "mcp_enabled": true
     }
   }

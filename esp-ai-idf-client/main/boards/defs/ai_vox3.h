@@ -55,6 +55,24 @@ static const es8311_config_t ES8311_CFG = {
 };
 
 #include "boards/defs/board_templates.h"
+#include "boards/extras/extras_status_led.h"
+
+// 板载 WS2812 状态灯（DIN=IO41）：等待唤醒灭、聆听中蓝、说话中绿
+static const status_led_config_t STATUS_LED_CFG = {
+    .gpio        = 41,
+    .brightness  = 24,
+    .listening_r = 0,   .listening_g = 90,  .listening_b = 255,  // 蓝
+    .speaking_r  = 0,   .speaking_g  = 255, .speaking_b  = 90,   // 绿
+};
+
+static const board_extra_t STATUS_LED_EXTRA = {
+    .type           = "status_led",
+    .config         = &STATUS_LED_CFG,
+    .init           = extras_status_led_init,
+    .deinit         = extras_status_led_deinit,
+    .handle_command = NULL,
+    .on_event       = NULL,
+};
 
 static const board_config_t BOARD_CONFIG = {
     .name        = "ai_vox3",
@@ -70,5 +88,6 @@ static const board_config_t BOARD_CONFIG = {
     // SD 卡（SDMMC 1-bit）：CLK=IO39, CMD=IO38, DAT0=IO40
     BOARD_SD_CARD(39, 38, 40),
     BOARD_SERVICE_SELF_HOSTED(),
-    BOARD_EXTRAS_NONE(),
+    // WS2812 状态灯扩展（GPIO41）
+    .extras = (const board_extra_t *const[]){ &STATUS_LED_EXTRA, NULL },
 };

@@ -1,5 +1,7 @@
 #include "config.h"
+#include "eeui_port.h"
 #include "provisioning.h"
+#include "wifi_store.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_netif.h"
@@ -15,7 +17,10 @@
 #define ESP_AI_WIFI_STATIC_RX 4
 #else
 #define ESP_AI_WIFI_DYN  32
-#define ESP_AI_WIFI_CACHE 8
+// memfix20：cache tx 8→4。ai-vox3 内部 RAM 常驻只剩 ~6KB，每个 cache 缓冲
+// ~1.6KB，减半可腾出 ~6.4KB 给表情下载/OTA（与 C3 取值一致，实测不影响
+// 语音上行：上行帧 ~1.6KB，4 个 cache 足够轮转）。
+#define ESP_AI_WIFI_CACHE 4
 #define ESP_AI_WIFI_MGMT    32
 #define ESP_AI_WIFI_STATIC_RX 6
 #endif
@@ -37,6 +42,15 @@ static bool s_provisioning_mode = false;
 static esp_event_handler_instance_t s_wifi_inst_any_id = NULL;
 static esp_event_handler_instance_t s_wifi_inst_got_ip = NULL;
 
+/* 当前 STA 是否写入了可用的 WiFi 凭据（memfix7 起无凭据开机 STA 空转，
+   凭据判断以驱动里的 STA 配置为准：空配置 = 无凭据） */
+static bool sta_has_credentials(void)
+{
+    wifi_config_t cfg;
+    if (esp_wifi_get_config(WIFI_IF_STA, &cfg) != ESP_OK) return false;
+    return cfg.sta.ssid[0] != 0;
+}
+
 static void event_handler(void *arg, esp_event_base_t event_base,
                           int32_t event_id, void *event_data)
 {
@@ -45,9 +59,12 @@ static void event_handler(void *arg, esp_event_base_t event_base,
         taskENTER_CRITICAL(&s_wifi_lock);
         prov_mode = s_provisioning_mode;
         taskEXIT_CRITICAL(&s_wifi_lock);
-        if (!prov_mode) {
-            esp_wifi_connect();
-        }
+        // 连接动作一律由各入口显式发起（开机有凭据 / 设置页切换 / 配网结束），
+        // 这里不再隐式 connect：驱动可能从 NVS 恢复旧 STA 配置，一旦在此
+        // 自动连接就会产生"Haven't to connect to a suitable AP now!"无限重试，
+        // 射频被占满导致手机能看到 xiaoming 却关联不上（实测复现）。
+        ESP_LOGI(TAG, "STA 已启动（prov_mode=%d, 有凭据=%d），连接由入口显式发起",
+                 (int)prov_mode, (int)sta_has_credentials());
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         bool prov_mode;
         taskENTER_CRITICAL(&s_wifi_lock);
@@ -55,7 +72,7 @@ static void event_handler(void *arg, esp_event_base_t event_base,
         taskEXIT_CRITICAL(&s_wifi_lock);
         // 通知板级扩展组件（extras）：网络断开（esp_event 任务上下文，回调必须快速返回）
         board_extra_broadcast_event(BOARD_EVENT_NETWORK_DOWN, NULL);
-        if (prov_mode) {
+        if (prov_mode || !sta_has_credentials()) {
             return;
         }
         wifi_event_sta_disconnected_t *discon = (wifi_event_sta_disconnected_t *)event_data;
@@ -93,6 +110,13 @@ static void event_handler(void *arg, esp_event_base_t event_base,
         s_provisioning_mode = false;
         taskEXIT_CRITICAL(&s_wifi_lock);
         xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
+        // 网络就绪：通知 WebSocket 立即建立连接（上电时它可能先于 DHCP 创建）
+        websocket_on_network_up();
+        // 记录本次成功连接的 WiFi（SSID + 密码），供设置页切换网络用
+        wifi_config_t cur = {0};
+        if (esp_wifi_get_config(WIFI_IF_STA, &cur) == ESP_OK) {
+            wifi_store_record((const char *)cur.sta.ssid, (const char *)cur.sta.password);
+        }
     }
 }
 
@@ -110,6 +134,53 @@ static void clear_ble_temp_flag(void)
         }
         nvs_close(h);
     }
+}
+
+/* ============ 后台连接 / 配网（不阻塞开机菜单） ============ */
+/* 连接成功后的收尾：记录 RSSI、清 BLE 临时标记、关 WiFi 省电（对话低延迟） */
+static void wifi_after_connected(void)
+{
+    ESP_LOGI(TAG, "WiFi连接成功");
+    wifi_ap_record_t ap_info;
+    if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
+        s_wifi_rssi = ap_info.rssi;
+        ESP_LOGI(TAG, "RSSI: %d dBm", s_wifi_rssi);
+    }
+    clear_ble_temp_flag();
+    esp_err_t ps_err = esp_wifi_set_ps(WIFI_PS_NONE);
+    if (ps_err != ESP_OK) {
+        ESP_LOGW(TAG, "设置 WiFi 省电模式(WIFI_PS_NONE)失败: %s", esp_err_to_name(ps_err));
+    }
+    ESP_LOGI(TAG, "WiFi省电模式已禁用");
+}
+
+/* 等首次连接结果：成功→收尾。
+   在独立任务中执行，开机菜单与本机功能不受影响。
+   失败（已保存凭据连不上）不再自动开热点：保持 STA 重试，路由器恢复后
+   自动上线；配网一律由用户从 设置→连接新WiFi 手动进入。 */
+static void wifi_boot_watch_body(void)
+{
+    EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group,
+            WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
+            pdFALSE, pdFALSE, pdMS_TO_TICKS(WIFI_CONNECT_WAIT_MS));
+
+    if (bits & WIFI_CONNECTED_BIT) {
+        wifi_after_connected();
+        provisioning_stop();   // 正常 STA 连接时为空操作（仅关闭遗留的配网热点）
+        return;
+    }
+
+    ESP_LOGW(TAG, "使用已保存凭据连接失败（路由器不可达或信号差），保持重试，不自动开热点");
+    // 用户要求：开机不自动打开配网热点，配网一律从 设置→连接新WiFi 手动进入。
+    // 事件处理器的 STA 重试逻辑仍在（s_retry_num 上限内持续重试），路由器恢复
+    // 后设备自动上线；用户也可随时从设置页手动重新配网。
+}
+
+static void wifi_boot_watch_task(void *arg)
+{
+    (void)arg;
+    wifi_boot_watch_body();
+    vTaskDelete(NULL);
 }
 
 esp_err_t wifi_init(void)
@@ -142,7 +213,11 @@ esp_err_t wifi_init(void)
                 cfg.rx_mgmt_buf_type = 0; // static
                 cfg.mgmt_sbuf_num = ESP_AI_WIFI_MGMT;
                 cfg.static_tx_buf_num = 0;
+                cfg.beacon_max_len = 256;  // 减小 AP beacon 分配，避免内存紧张时崩溃
                 ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+                // 凭据只存 esp-ai-kv（provisioning），WiFi 驱动不落 NVS：
+                // 避免驱动恢复旧 SSID 后在"无凭据"开机时自行连接刷屏
+                esp_wifi_set_storage(WIFI_STORAGE_RAM);
 
                 // 注册 WiFi/IP 事件处理器，确保协议栈正常工作
                 s_wifi_event_group = xEventGroupCreate();
@@ -184,6 +259,7 @@ esp_err_t wifi_init(void)
     cfg.rx_mgmt_buf_type = 0; // static
     cfg.mgmt_sbuf_num = ESP_AI_WIFI_MGMT;
     cfg.static_tx_buf_num = 0;
+    cfg.beacon_max_len = 256;  // 减小 AP beacon 分配，避免内存紧张时崩溃
     // 打印可用内存用于调试
     ESP_LOGI(TAG, "WiFi init 前可用内部 RAM: %ld bytes",
              (long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
@@ -198,6 +274,9 @@ esp_err_t wifi_init(void)
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
     ESP_ERROR_CHECK(wifi_err);
+    // 凭据只存 esp-ai-kv（provisioning），WiFi 驱动不落 NVS：
+    // 避免驱动恢复旧 SSID 后在"无凭据"开机时自行连接刷屏
+    esp_wifi_set_storage(WIFI_STORAGE_RAM);
 
     esp_event_handler_instance_t instance_any_id;
     esp_event_handler_instance_t instance_got_ip;
@@ -235,79 +314,166 @@ esp_err_t wifi_init(void)
             // （MIN_MODEM 会导致 DHCP DISCOVER/REQUEST 包丢失，IP 获取超时）
             esp_wifi_set_ps(WIFI_PS_NONE);
             ESP_ERROR_CHECK(esp_wifi_start());
+            // STA_START 不再隐式连接，这里显式发起（开机有凭据的正常路径）
+            esp_err_t cerr = esp_wifi_connect();
+            if (cerr != ESP_OK) {
+                ESP_LOGW(TAG, "发起 STA 连接失败: %s", esp_err_to_name(cerr));
+            }
 
             ESP_LOGI(TAG, "WiFi初始化完成，正在连接 %s...", ssid);
 
-            // DHCP 响应可能较慢（尤其在信号弱或路由器繁忙时），等待连接结果。
-            // 超时需覆盖全部重试耗时（WIFI_CONNECT_WAIT_MS），否则重试未耗尽就误入配网模式
-            EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group,
-                    WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
-                    pdFALSE, pdFALSE, pdMS_TO_TICKS(WIFI_CONNECT_WAIT_MS));
-
-            if (bits & WIFI_CONNECTED_BIT) {
-                ESP_LOGI(TAG, "WiFi连接成功");
-                // 获取初始 RSSI
-                wifi_ap_record_t ap_info;
-                if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
-                    s_wifi_rssi = ap_info.rssi;
-                    ESP_LOGI(TAG, "RSSI: %d dBm", s_wifi_rssi);
-                }
-                clear_ble_temp_flag();
-                esp_err_t ps_err = esp_wifi_set_ps(WIFI_PS_NONE);
-                if (ps_err != ESP_OK) {
-                    ESP_LOGW(TAG, "设置 WiFi 省电模式(WIFI_PS_NONE)失败: %s", esp_err_to_name(ps_err));
-                }
-                ESP_LOGI(TAG, "WiFi省电模式已禁用");
-                return ESP_OK;
-            } else {
-                ESP_LOGW(TAG, "使用已保存凭据连接失败，进入配网模式...");
-                esp_wifi_stop();
-                taskENTER_CRITICAL(&s_wifi_lock);
-                s_retry_num = 0;
-                taskEXIT_CRITICAL(&s_wifi_lock);
-                xEventGroupClearBits(s_wifi_event_group, WIFI_FAIL_BIT);
+            // 连接结果放到后台任务里等：开机菜单立即可用，联网/配网都不抢屏
+            // DHCP 响应可能较慢，超时需覆盖全部重试耗时（WIFI_CONNECT_WAIT_MS）
+            if (xTaskCreate(wifi_boot_watch_task, "wifi_boot", 4096, NULL, 2, NULL) != pdPASS) {
+                ESP_LOGW(TAG, "创建 WiFi 后台连接任务失败，改为前台等待");
+                wifi_boot_watch_body();
             }
+            return ESP_OK;
         }
     }
 
-    // 未配网或连接失败，进入配网模式
+    // 未配置 WiFi：开机不自动开热点（用户要求：配网一律从 设置→连接新WiFi
+    // 手动进入，用户在配网页填好 WiFi 和服务端保存后重启才连接）。
+    // 这里只把 WiFi 驱动以 STA 空转方式启动，保持后续 esp_wifi_* API 有效。
+    ESP_LOGI(TAG, "未配置WiFi凭据，跳过开机自动配网（请从 设置 → 连接新WiFi 进入配网）");
+    wifi_config_t unused_cfg = {0};
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &unused_cfg));
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    ESP_ERROR_CHECK(esp_wifi_start());
+    // 无凭据开机：直接停掉 WiFi。驱动在空配置下仍可能自行发起 connect 并
+    // 每 ~550ms 打印 "Haven't to connect to a suitable AP now!"，射频被占满，
+    // 手机能看到 xiaoming 却关联失败（实测）。进入 AP 配网时会重新 start。
+    esp_err_t serr = esp_wifi_stop();
+    ESP_LOGI(TAG, "无 WiFi 凭据，WiFi 已停止空转（%s），等待用户进入配网",
+             esp_err_to_name(serr));
+    return ESP_OK;
+}
+
+/* ============ 设置页 AP 配网入口（满负荷状态下进入，必须按序处理） ============ */
+/* 历史问题：设置页直接调 provisioning_start()，从未置位 s_provisioning_mode：
+   AP 模式切换断开 STA → 事件处理器自动重连（esp_wifi_connect 刷新）→ WS 掉线
+   又触发 wifi_force_reconnect（同样是 disconnect/connect）→ 多方抢 STA 接口，
+   配网页 /get_ssids 的 esp_wifi_scan_start 报 ESP_ERR_WIFI_STATE，热点形同虚设。
+   另外满负荷状态（音频/唤醒/WS 已运行）内部 RAM 仅剩 ~9KB，WS 客户端占着
+   6KB 任务栈+传输缓冲不放，AP 热点/HTTP 服务根本拿不到内存 → "开不了热点"。 */
+void wifi_provisioning_begin(void)
+{
+    // 1. 先置配网标志：STA 断开 / WS 断开事件处理器都会跳过自动重连与 wifi_force_reconnect
     taskENTER_CRITICAL(&s_wifi_lock);
     s_provisioning_mode = true;
+    s_retry_num = 0;
     taskEXIT_CRITICAL(&s_wifi_lock);
-    ESP_LOGI(TAG, "进入配网模式...");
-    display_show_status("配网中...");
+    // 2. 销毁 WS 客户端，释放其内部 RAM（配网期间服务端连接本就不可用）
+    websocket_shutdown_for_provisioning();
+    // 3. 干净断开 STA（标志已置位，事件处理器不会自动重连抢接口）
+    esp_wifi_disconnect();
+    // 4. 关键：彻底 stop，让驱动释放 STA 的 TX/RX 缓冲。只 disconnect 时
+    //    缓冲仍被占用；进入 AP 时 beacon(752B) 分配失败会让 WiFi 库空指针
+    //    崩溃（实测 LoadProhibited，日志 alloc eb len=752 type=4 fail）。
+    esp_wifi_stop();
+    vTaskDelay(pdMS_TO_TICKS(400));
+    ESP_LOGI(TAG, "配网模式开始：WS 已释放，WiFi 已停止，内部RAM=%ld 最大块=%ld",
+             (long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+}
 
-    esp_err_t ret = provisioning_start();
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "配网启动失败");
-        taskENTER_CRITICAL(&s_wifi_lock);
-        s_provisioning_mode = false;
-        taskEXIT_CRITICAL(&s_wifi_lock);
-        return ESP_FAIL;
-    }
-
-    // 等待配网完成并连接WiFi
-    EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group,
-            WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
-            pdFALSE, pdFALSE, portMAX_DELAY);
-
-    if (bits & WIFI_CONNECTED_BIT) {
-        ESP_LOGI(TAG, "配网成功，WiFi已连接");
-        provisioning_stop();
-        clear_ble_temp_flag();
-        esp_err_t ps_err2 = esp_wifi_set_ps(WIFI_PS_NONE);
-        if (ps_err2 != ESP_OK) {
-            ESP_LOGW(TAG, "设置 WiFi 省电模式(WIFI_PS_NONE)失败: %s", esp_err_to_name(ps_err2));
+void wifi_provisioning_end(void)
+{
+    taskENTER_CRITICAL(&s_wifi_lock);
+    bool was = s_provisioning_mode;
+    s_provisioning_mode = false;
+    s_retry_num = 0;
+    taskEXIT_CRITICAL(&s_wifi_lock);
+    if (was) {
+        // 恢复 STA 连接；拿到 IP 后 GOT_IP 事件 → websocket_on_network_up
+        // 会自动重建被释放的 WS 客户端并重连服务端
+        if (!sta_has_credentials()) {
+            /* 用户取消配网且仍无凭据：保持 STA 空转，绝不能再发起空配置连接，
+               否则又会占满射频导致热点关联失败 */
+            ESP_LOGI(TAG, "配网模式结束：仍无 WiFi 凭据，保持 STA 停止");
+            esp_wifi_stop();
+            return;
         }
-        ESP_LOGI(TAG, "WiFi省电模式已禁用");
-        return ESP_OK;
-    } else {
-        ESP_LOGE(TAG, "配网后WiFi连接失败");
-        taskENTER_CRITICAL(&s_wifi_lock);
-        s_provisioning_mode = false;
-        taskEXIT_CRITICAL(&s_wifi_lock);
-        return ESP_FAIL;
+        ESP_LOGI(TAG, "配网模式结束，恢复 STA 连接");
+        // 进入配网时执行过 esp_wifi_stop()，恢复连接前必须先启动，
+        // 否则 esp_wifi_connect() 返回 ESP_ERR_WIFI_NOT_STARTED
+        esp_err_t serr = esp_wifi_start();
+        if (serr != ESP_OK && serr != ESP_ERR_WIFI_STATE) {
+            ESP_LOGW(TAG, "恢复 STA 启动 WiFi 失败: %s", esp_err_to_name(serr));
+        }
+        esp_wifi_connect();
     }
+}
+
+/* 配网专用：停止并 deinit WiFi 驱动，用极小缓冲重新 init。
+   ai-vox3 实测进入配网时内部 RAM 只剩约 1~4KB（AFE/AEC 常驻占用），
+   仅 stop 仍保留静态 RX/管理缓冲，AP beacon 的 752B 分配会失败并让
+   WiFi 库空指针崩溃。deinit 能把这些静态缓冲全部还给堆。 */
+esp_err_t wifi_reinit_for_ap(void)
+{
+    esp_wifi_stop();
+    vTaskDelay(pdMS_TO_TICKS(200));
+    esp_err_t derr = esp_wifi_deinit();
+    if (derr != ESP_OK && derr != ESP_ERR_WIFI_NOT_INIT) {
+        ESP_LOGW(TAG, "WiFi deinit 失败: %s", esp_err_to_name(derr));
+    }
+    vTaskDelay(pdMS_TO_TICKS(200));
+    ESP_LOGI(TAG, "WiFi deinit 后内部RAM=%ld 最大块=%ld",
+             (long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    cfg.static_rx_buf_num = 2;
+    cfg.dynamic_rx_buf_num = 4;
+    cfg.dynamic_tx_buf_num = 4;
+    cfg.cache_tx_buf_num = 2;
+    cfg.static_tx_buf_num = 0;
+    cfg.tx_buf_type = 1;
+    cfg.rx_mgmt_buf_type = 0;
+    cfg.mgmt_sbuf_num = 6;
+    cfg.beacon_max_len = 256;
+    cfg.ampdu_rx_enable = 0;
+    cfg.ampdu_tx_enable = 0;
+    cfg.rx_ba_win = 0;
+    cfg.csi_enable = 0;
+    esp_err_t err = esp_wifi_init(&cfg);
+    if (err == ESP_OK) {
+        esp_wifi_set_storage(WIFI_STORAGE_RAM);
+    }
+    ESP_LOGI(TAG, "极小 WiFi 配置 init=%s，内部RAM=%ld 最大块=%ld",
+             esp_err_to_name(err),
+             (long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    return err;
+}
+
+/* 退出配网：恢复正常的 WiFi 缓冲配置并切回 STA */
+esp_err_t wifi_reinit_normal(void)
+{
+    esp_wifi_stop();
+    vTaskDelay(pdMS_TO_TICKS(150));
+    esp_wifi_deinit();
+    vTaskDelay(pdMS_TO_TICKS(150));
+
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    cfg.static_rx_buf_num = ESP_AI_WIFI_STATIC_RX;
+    cfg.dynamic_rx_buf_num = ESP_AI_WIFI_DYN;
+    cfg.dynamic_tx_buf_num = ESP_AI_WIFI_DYN;
+    cfg.cache_tx_buf_num = ESP_AI_WIFI_CACHE;
+    cfg.tx_buf_type = 1;
+    cfg.rx_mgmt_buf_type = 0;
+    cfg.mgmt_sbuf_num = ESP_AI_WIFI_MGMT;
+    cfg.static_tx_buf_num = 0;
+    cfg.beacon_max_len = 256;
+    esp_err_t err = esp_wifi_init(&cfg);
+    if (err == ESP_OK) {
+        esp_wifi_set_storage(WIFI_STORAGE_RAM);
+        esp_wifi_set_mode(WIFI_MODE_STA);
+        esp_wifi_start();
+    }
+    ESP_LOGI(TAG, "恢复正常 WiFi 配置 init=%s", esp_err_to_name(err));
+    return err;
 }
 
 /* ============ 断线自愈接口 ============ */
@@ -386,11 +552,44 @@ void wifi_force_reconnect(void)
         ESP_LOGI(TAG, "配网模式中，跳过 force reconnect");
         return;
     }
+    // 无凭据时 WS 重连不能反过来驱动 STA 连接，否则空配置连接重试会占满射频
+    if (!sta_has_credentials()) {
+        ESP_LOGI(TAG, "无 WiFi 凭据，跳过 force reconnect");
+        return;
+    }
     ESP_LOGW(TAG, "WiFi force reconnect (self-heal)");
     xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
     esp_wifi_disconnect();
     vTaskDelay(pdMS_TO_TICKS(500));
     esp_wifi_connect();
+}
+
+/* 切换到指定 WiFi（设置页调用）：写入 STA 配置并重连。
+   成功后调用方应调用 provisioning_save_credentials() 让下次开机能直接连上。 */
+esp_err_t wifi_switch_to(const char *ssid, const char *password)
+{
+    if (!ssid || !ssid[0]) return ESP_ERR_INVALID_ARG;
+
+    wifi_config_t cfg = {0};
+    strlcpy((char *)cfg.sta.ssid, ssid, sizeof(cfg.sta.ssid));
+    strlcpy((char *)cfg.sta.password, password ? password : "", sizeof(cfg.sta.password));
+    // 允许开放网络 / WPA / WPA2 混合，避免认证模式不匹配导致连不上
+    cfg.sta.threshold.authmode = WIFI_AUTH_OPEN;
+    cfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+
+    ESP_LOGW(TAG, "切换到 WiFi: %s", ssid);
+    xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT);
+    esp_wifi_disconnect();
+
+    esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "写入 WiFi 配置失败: %s", esp_err_to_name(err));
+        return err;
+    }
+    taskENTER_CRITICAL(&s_wifi_lock);
+    s_retry_num = 0;
+    taskEXIT_CRITICAL(&s_wifi_lock);
+    return esp_wifi_connect();
 }
 
 

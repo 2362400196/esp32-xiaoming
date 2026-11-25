@@ -74,6 +74,46 @@
         </div>
       </div>
 
+      <!-- 语音对讲好友 -->
+      <div class="intercom-panel glass card-in">
+        <div class="ic-head">
+          <span class="s-label">语音对讲</span>
+          <span class="ic-sub">设备主菜单 →「对讲」可与好友互相拨号</span>
+        </div>
+        <div class="ic-body">
+          <div class="ic-friends">
+            <div v-for="f in friends" :key="f.device_id" class="ic-friend">
+              <span class="ic-dot" :class="{ on: f.online }"></span>
+              <template v-if="editingId === f.device_id">
+                <input v-model="editName" class="ic-input ic-edit-input" maxlength="16"
+                  @keyup.enter="saveRename(f)" />
+                <button class="ic-del" @click="saveRename(f)">保存</button>
+                <button class="ic-del" @click="cancelRename">取消</button>
+              </template>
+              <template v-else>
+                <span class="ic-name">{{ f.name }}</span>
+                <span class="ic-mac">{{ f.device_id }}</span>
+                <span class="ic-status">{{ f.online ? '在线' : '离线' }}</span>
+                <button class="ic-del" @click="startRename(f)">备注</button>
+                <button class="ic-del" @click="removeFriend(f)">删除</button>
+              </template>
+            </div>
+            <p v-if="!friends.length" class="ic-empty">还没有好友，在右侧填写对方设备 ID 添加（可在「管理 → 设备」查看）</p>
+          </div>
+          <div class="ic-add">
+            <input v-model="friendDeviceId" list="ic-device-options" class="ic-input ic-input-wide"
+              maxlength="32" placeholder="好友设备 ID（MAC）" />
+            <datalist id="ic-device-options">
+              <option v-for="d in friendCandidates" :key="d.device_id" :value="d.device_id">
+                {{ d.name || d.device_id }}{{ d.online ? '（在线）' : '（离线）' }}
+              </option>
+            </datalist>
+            <input v-model="friendName" class="ic-input" maxlength="16" placeholder="备注名（可选）" />
+            <button class="btn-mint btn-sm" @click="addFriend" :disabled="!friendDeviceId">添加</button>
+          </div>
+        </div>
+      </div>
+
       <!-- 底部：对话 -->
       <div class="bottom-grid">
         <!-- 对话控制台 -->
@@ -140,6 +180,10 @@ const volume = ref(50)
 const volLoading = ref(false)
 const brightness = ref(100)
 const brightLoading = ref(false)
+const friends = ref([])
+const friendCandidates = ref([])
+const friendDeviceId = ref('')
+const friendName = ref('')
 const sending = ref(false)
 const history = ref([])
 const timelineEl = ref(null)
@@ -148,6 +192,74 @@ const online = computed(() => props.currentDevice?.online === true)
 const deviceId = computed(() => props.currentDevice?.device_id || props.currentDevice?.id || '')
 // 音量接口标识符：后端 resolve_device_id 接受 mac / device_id / device_key 任意一个
 const volumeId = computed(() => props.currentDevice?.mac || props.currentDevice?.device_id || props.currentDevice?.id || props.currentDevice?.device_key || '')
+
+// 对讲好友以 MAC 为唯一标识（后端好友表按 MAC 维护）
+const intercomDeviceId = computed(() => props.currentDevice?.mac || props.currentDevice?.device_id || '')
+
+async function loadFriends() {
+  const id = intercomDeviceId.value
+  if (!id) { friends.value = []; friendCandidates.value = []; return }
+  const [res, cand] = await Promise.all([
+    api.intercomFriends(id).catch(() => null),
+    api.intercomCandidates(id).catch(() => null)
+  ])
+  if (res && res.status === 200 && res.data?.code === 0) {
+    friends.value = res.data.data?.friends || []
+  }
+  if (cand && cand.status === 200 && cand.data?.code === 0) {
+    friendCandidates.value = cand.data.data?.devices || []
+  }
+}
+
+async function addFriend() {
+  if (!intercomDeviceId.value || !friendDeviceId.value) return
+  const res = await api.intercomAddFriend(intercomDeviceId.value, friendDeviceId.value.trim(), friendName.value).catch(() => null)
+  if (res && res.data?.code === 0) {
+    emit('toast', '已添加对讲好友')
+    friendDeviceId.value = ''
+    friendName.value = ''
+    loadFriends()
+  } else {
+    emit('toast', res?.data?.detail || '添加失败')
+  }
+}
+
+async function removeFriend(f) {
+  const res = await api.intercomRemoveFriend(intercomDeviceId.value, f.device_id).catch(() => null)
+  if (res && res.data?.code === 0) {
+    emit('toast', '已删除好友')
+    loadFriends()
+  } else {
+    emit('toast', res?.data?.detail || '删除失败')
+  }
+}
+
+// 修改好友备注：来电和好友列表都会显示备注名，方便认出对方是谁
+const editingId = ref('')
+const editName = ref('')
+
+function startRename(f) {
+  editingId.value = f.device_id
+  editName.value = f.name || ''
+}
+
+function cancelRename() {
+  editingId.value = ''
+  editName.value = ''
+}
+
+async function saveRename(f) {
+  if (!intercomDeviceId.value) return
+  const res = await api.intercomRenameFriend(intercomDeviceId.value, f.device_id, editName.value.trim()).catch(() => null)
+  if (res && res.data?.code === 0) {
+    emit('toast', '备注已更新')
+    editingId.value = ''
+    editName.value = ''
+    loadFriends()
+  } else {
+    emit('toast', res?.data?.detail || '修改失败')
+  }
+}
 
 function isCurrent(d) {
   const did = d.device_id || d.id || d.mac || ''
@@ -191,6 +303,7 @@ watch(() => props.currentDevice, async (d, oldD) => {
   // 音量/亮度独立加载，不受 sending 影响
   loadVolume()
   loadBrightness()
+  loadFriends()
   if (sending.value) return    // 正在发送中，不重载历史（保留本地状态）
   history.value = []
   if (!d) return
@@ -558,10 +671,101 @@ async function onBrightnessChange() {
 .btn-sm { padding: 9px 22px; font-size: 12px; }
 .cmd-send { white-space: nowrap; }
 
+/* ===== 语音对讲 ===== */
+.intercom-panel {
+  padding: 18px 22px;
+  margin-bottom: 18px;
+}
+.ic-head {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.ic-sub {
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.ic-body {
+  display: grid;
+  grid-template-columns: 1fr 380px;
+  gap: 18px;
+  align-items: start;
+}
+.ic-friends {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 150px;
+  overflow-y: auto;
+}
+.ic-friend {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: var(--mint-softer);
+  font-size: 13px;
+}
+.ic-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #c3ccd3;
+}
+.ic-dot.on { background: var(--mint); }
+.ic-name { font-weight: 600; }
+.ic-mac {
+  color: var(--text-dim);
+  font-size: 11px;
+  font-family: ui-monospace, monospace;
+}
+.ic-status {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+.ic-del {
+  border: none;
+  background: transparent;
+  color: var(--danger);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+.ic-del:hover { text-decoration: underline; }
+.ic-empty {
+  margin: 0;
+  padding: 14px 10px;
+  font-size: 13px;
+  color: var(--text-dim);
+}
+.ic-add {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.ic-input,
+.ic-input-wide {
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: 1px solid var(--glass-border-soft);
+  background: var(--glass-bg-strong);
+  color: var(--text-main);
+  font-size: 13px;
+  outline: none;
+}
+.ic-input { width: 110px; }
+.ic-input-wide { flex: 1; min-width: 0; width: auto; }
+.ic-edit-input { width: 120px; padding: 2px 6px; }
+
 /* ===== 响应式 ===== */
 @media (max-width: 760px) {
   .status-row { grid-template-columns: 1fr; }
   .bottom-grid { grid-template-columns: 1fr; }
+  .ic-body { grid-template-columns: 1fr; }
   .hero-title { font-size: 20px; }
   .watermark { font-size: 80px; }
   .hero-badge { top: 18px; right: 18px; }

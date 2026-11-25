@@ -275,6 +275,8 @@ await tool_manager.channel.send_json({
 |---|---|
 | `set_volume` / `add_volume` / `subtract_volume` / `get_volume` | 音量控制 |
 | `set_brightness` / `get_brightness` | 亮度控制 |
+| `screen_off` / `screen_on` | 关屏 / 亮屏（关屏只关背光，亮屏恢复关屏前亮度） |
+| `status_led` | 板载 WS2812 状态灯总开关（data 为 `on`/`off`，回复 `status_led=on`；默认关闭） |
 | `get_battery` | 电量查询（回复 `battery=88,voltage=4227,charging=1,full=0`） |
 | `get_ip` | 网络信息查询（回复 `ip=192.168.1.20,mac=...,ssid=...,rssi=-52`） |
 | `sd_list` | 列出 SD 卡目录（data 为路径，回复 `sd_list=path=/sdcard;item=a.txt\|file\|123;count=1`） |

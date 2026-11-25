@@ -6,7 +6,6 @@ This module contains:
 - Logging: Structured logging with context
 - Monitoring: Prometheus metrics collection
 - Auth: Authentication and authorization
-- RemoteConfig: Remote configuration provider
 - Web: FastAPI application and routes
 - Connection Pool: Generic connection pooling
 """
@@ -17,8 +16,6 @@ __all__ = [
     "get_logger",
     "StructuredLogger",
     "MetricsCollector",
-    "RemoteConfigProvider",
-    "get_remote_config_provider",
     "create_app",
     "lifespan",
     "ConnectionPoolBase",
@@ -42,12 +39,6 @@ def __getattr__(name):
     elif name == "MetricsCollector":
         from src.infrastructure.monitoring import MetricsCollector
         return MetricsCollector
-    elif name == "RemoteConfigProvider":
-        from src.infrastructure.remote_config import RemoteConfigProvider
-        return RemoteConfigProvider
-    elif name == "get_remote_config_provider":
-        from src.infrastructure.remote_config import get_remote_config_provider
-        return get_remote_config_provider
     elif name == "create_app":
         from src.infrastructure.web import create_app
         return create_app

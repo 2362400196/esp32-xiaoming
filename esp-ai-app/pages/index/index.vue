@@ -788,28 +788,6 @@
 							</view>
 						</view>
 					</view>
-					<!-- AI 主动聊天 -->
-					<view class="profile-menu-item" @click="profileProactiveCollapsed = !profileProactiveCollapsed">
-						<text class="profile-menu-icon">🤖</text>
-						<text class="profile-menu-label">AI 主动聊天</text>
-						<text class="profile-menu-arrow" style="font-size:20rpx;">{{ profileProactiveCollapsed ? '▸' : '▾' }}</text>
-					</view>
-					<view v-if="!profileProactiveCollapsed" style="padding:16rpx 32rpx;background:#f9f9f9;">
-						<view class="profile-input-row">
-							<text class="profile-input-label">每日主动推送次数</text>
-							<text style="font-size:28rpx;color:#007aff;font-weight:600;">{{ proactiveMaxPushes }}次</text>
-						</view>
-						<slider min="0" max="50" step="1" :value="proactiveMaxPushes" activeColor="#007aff" backgroundColor="#e5e5ea" blockColor="#007aff" @change="onProactiveMaxChange" style="margin:0;" />
-						<text style="font-size:20rpx;color:#999;display:block;margin-top:-8rpx;">设为 0 即关闭 AI 主动找你聊天</text>
-						<view style="display:flex;gap:12rpx;margin-top:16rpx;">
-							<view class="profile-btn" style="flex:1;" hover-class="profile-btn-p" @click="saveProactiveConfig">
-								<text class="profile-btn-text">保存</text>
-							</view>
-							<view class="profile-btn" style="flex:1;background:#e0e0e0;" hover-class="profile-btn-p" @click="loadProactiveConfig">
-								<text class="profile-btn-text" style="color:#666;">刷新</text>
-							</view>
-						</view>
-					</view>
 					<!-- 微信绑定 -->
 					<view class="profile-menu-item" @click="wechatCollapsed = !wechatCollapsed">
 						<text class="profile-menu-icon">💬</text>
@@ -1544,7 +1522,6 @@
 	// 服务器地址折叠状态（默认折叠）
 	const profileServerCollapsed = ref(true)
 	const profileWakeCollapsed = ref(true)
-	const profileProactiveCollapsed = ref(true)
 	const profileWakeText = ref('我在呢')
 	const profileWakeAudioEn = ref(true)
 	const profileWakeSource = ref('tts')
@@ -3034,7 +3011,6 @@
 			toolPickerList.value = []
 			toolPickerLoading.value = true
 			loadToolList()
-			loadProactiveConfig()
 		}
 		if (name === 'mcp') {
 			loadMcpList()
@@ -3553,37 +3529,6 @@
 	// ===== 工具选择器（技能编辑页） =====
 	const toolPickerList = ref([])
 	const toolPickerLoading = ref(false)
-	const proactiveMaxPushes = ref(20)
-
-	const onProactiveMaxChange = (e) => {
-		proactiveMaxPushes.value = e.detail.value
-		saveProactiveConfig()
-	}
-
-	const loadProactiveConfig = async () => {
-		const dev = currentDevice.value
-		if (!dev || !dev.mac) return
-		try {
-			const res = await callDeviceApi('/api/v1/devices/' + encodeURIComponent(dev.mac) + '/config', 'GET')
-			const cfg = res?.data?.data || {}
-			proactiveMaxPushes.value = cfg.wakeup?.proactive_max_pushes ?? 20
-		} catch (e) {
-			console.error('加载主动推送配置失败:', e)
-		}
-	}
-
-	const saveProactiveConfig = async () => {
-		const dev = currentDevice.value
-		if (!dev || !dev.mac) return
-		try {
-			await callDeviceApi('/api/v1/devices/' + encodeURIComponent(dev.mac) + '/config', 'POST', {
-				proactive_max_pushes: proactiveMaxPushes.value
-			})
-			console.log('主动推送配置已保存:', proactiveMaxPushes.value)
-		} catch (e) {
-			console.error('保存主动推送配置失败:', e)
-		}
-	}
 	let instructionsCursorPos = 0
 
 	const onInstructionsFocus = (e) => {
@@ -6362,10 +6307,6 @@
 .tools-item-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8rpx; }
 .tools-item-value { font-size: 28rpx; color: #007aff; font-weight: 600; }
 .tools-item-desc { font-size: 20rpx; color: #999; margin-top: 4rpx; display: block; }
-.icon-proactive { width: 32rpx; height: 32rpx; position: relative; display: flex; align-items: center; justify-content: center; }
-.proactive-dot { width: 12rpx; height: 12rpx; background: #fff; border-radius: 50%; position: absolute; }
-.proactive-ring { width: 24rpx; height: 24rpx; border: 3rpx solid rgba(255,255,255,0.5); border-radius: 50%; position: absolute; animation: pulse-ring 2s ease-out infinite; }
-@keyframes pulse-ring { 0% { transform: scale(0.8); opacity: 0.5; } 50% { transform: scale(1.2); opacity: 0.2; } 100% { transform: scale(0.8); opacity: 0.5; } }
 .bg-purple { background: linear-gradient(135deg, #a855f7, #7c3aed); }
 
 /* ====== 工具选择器 ====== */

@@ -5,9 +5,10 @@
 本文件直接测试迁移后的插件实现。覆盖：
 
 - system_basic：get_current_time / get_current_date / set_volume / volume_down /
-  volume_up / set_brightness / standby / get_volume / get_brightness
+  volume_up / set_brightness / screen_on / screen_off / standby / get_volume / get_brightness
 - media_player：_fetch_lyrics_sdk（LRC 下载与解析，已从插件迁移至 SDK）/ play_music
-- device_control：test_device / execute_lua / stop_lua / clear_screen
+- device_control：test_device / execute_lua / stop_lua
+- system_basic：clear_screen
 - memory：memory_store / memory_recall / memory_list / memory_update / memory_forget
 
 通过 mock channel / tool_manager / http_request / request_device_result /
@@ -20,7 +21,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from src.infrastructure.plugin_security import reset_plugin_context, set_plugin_context
-from src.plugins.device_control.plugin import clear_screen, execute_lua, stop_lua, test_device
+from src.plugins.device_control.plugin import execute_lua, stop_lua, test_device
 from src.plugins.media_player.plugin import play_music
 from src.use_cases.sdk.music import _fetch_lyrics_sdk
 from src.plugins.memory.plugin import (
@@ -31,6 +32,7 @@ from src.plugins.memory.plugin import (
     memory_update,
 )
 from src.plugins.system_basic.plugin import (
+    clear_screen,
     get_battery,
     get_brightness,
     get_ip,
@@ -39,9 +41,13 @@ from src.plugins.system_basic.plugin import (
     get_volume,
     list_sd_files,
     read_sd_file,
+    screen_off,
+    screen_on,
     set_brightness,
     set_volume,
     standby,
+    status_led_off,
+    status_led_on,
     volume_down,
     volume_up,
     write_sd_file,
@@ -226,6 +232,67 @@ class TestSetBrightness:
         with _plugin_ctx("system_basic", ["device"]):
             result = await set_brightness(200, tool_manager=tm)
         assert "100%" in result
+
+
+class TestScreenOff:
+    """screen_off：关屏"""
+
+    async def test_with_channel(self):
+        tm = _make_tool_manager_with_channel()
+        with _plugin_ctx("system_basic", ["device"]):
+            result = await screen_off(tool_manager=tm)
+        assert "已关闭屏幕" in result
+        sent = tm.channel.send_json.call_args.args[0]
+        assert sent["type"] == "instruct"
+        assert sent["command_id"] == "screen_off"
+
+    async def test_without_channel(self):
+        result = await screen_off(tool_manager=None)
+        assert "设备未连接" in result
+
+
+class TestScreenOn:
+    """screen_on：亮屏"""
+
+    async def test_with_channel(self):
+        tm = _make_tool_manager_with_channel()
+        with _plugin_ctx("system_basic", ["device"]):
+            result = await screen_on(tool_manager=tm)
+        assert "已点亮屏幕" in result
+        sent = tm.channel.send_json.call_args.args[0]
+        assert sent["type"] == "instruct"
+        assert sent["command_id"] == "screen_on"
+
+    async def test_without_channel(self):
+        result = await screen_on(tool_manager=None)
+        assert "设备未连接" in result
+
+
+class TestStatusLed:
+    """status_led_on / status_led_off：WS2812 状态灯总开关"""
+
+    async def test_on_with_channel(self):
+        tm = _make_tool_manager_with_channel()
+        with _plugin_ctx("system_basic", ["device"]):
+            result = await status_led_on(tool_manager=tm)
+        assert "已打开状态灯" in result
+        sent = tm.channel.send_json.call_args.args[0]
+        assert sent["type"] == "instruct"
+        assert sent["command_id"] == "status_led"
+        assert sent["data"] == "on"
+
+    async def test_off_with_channel(self):
+        tm = _make_tool_manager_with_channel()
+        with _plugin_ctx("system_basic", ["device"]):
+            result = await status_led_off(tool_manager=tm)
+        assert "已关闭状态灯" in result
+        sent = tm.channel.send_json.call_args.args[0]
+        assert sent["command_id"] == "status_led"
+        assert sent["data"] == "off"
+
+    async def test_without_channel(self):
+        assert "设备未连接" in await status_led_on(tool_manager=None)
+        assert "设备未连接" in await status_led_off(tool_manager=None)
 
 
 # ============================================================

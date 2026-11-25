@@ -115,6 +115,8 @@ static volatile bool s_spk_need_reset = false;
 static volatile bool s_spk_overflow = false;
 static volatile bool s_spk_drain_done = false;
 static volatile bool s_spk_reset_decoder_flag = false;  // 异步重置解码器标志
+// 游戏音效占用扬声器时暂停"补静音"（补静音会占满 DMA 队列，导致音效延迟数百毫秒）
+static volatile bool s_spk_silence_pause = false;
 // 打断静音闩锁：VAD/唤醒词在播放中触发打断时置位，audio_spk_hard_stop() 解除。
 // 作用：mute_now() 到 handle_wakeup 真正跑起来之间（实测最多 ~545ms），服务端
 // 可能还有旧 TTS 的 play_audio 在路上；没有这个闩锁，那些包会把 audio_spk_play()
@@ -139,6 +141,14 @@ static int32_t s_vol_q15 = 32767;
 
 // 麦克风采集任务
 static TaskHandle_t s_mic_task_handle = NULL;
+
+// ==================== 对讲（好友打电话）====================
+// PCM 直通播放：扬声器不经过 MP3 解码，直接把对端 16kHz/16bit/mono 写入 I2S。
+// 与 MP3 共用 s_spk_stream，但 spk_task 在 s_spk_pcm_mode 下走独立分支。
+static volatile bool s_spk_pcm_mode = false;
+// 对讲采集任务：从 wakeup 的 AFE 输出取 AEC 后 PCM，直接经 WS 发给服务端
+static volatile bool s_intercom_mic_active = false;
+static TaskHandle_t s_intercom_mic_task_handle = NULL;
 
 // 初始化I2S麦克风（使用 wakeup 模块创建的共享句柄）
 // I2S_NUM_0 只支持一个 RX 通道，必须与 WakeNet 共享
@@ -436,6 +446,55 @@ static void spk_task(void *arg)
             if (s_mp3_dec) { mp3_decoder_free(s_mp3_dec); s_mp3_dec = NULL; }
         }
 
+        // ==================== 对讲 PCM 直通 ====================
+        // 对端声音是已解码的 16kHz/16bit/mono PCM：不猜 MP3 帧头、不做预缓冲，
+        // 取到即写 I2S，并按 AEC 对齐要求分片推送参考信号。
+        if (s_spk_pcm_mode && s_spk_ing) {
+            size_t pcm_got = xStreamBufferReceive(s_spk_stream, read_buf,
+                                                  SPK_READ_BUF_SIZE, pdMS_TO_TICKS(20));
+            if (pcm_got == 0) {
+#if defined(AUDIO_SCHEME_ES8311)
+                // 断流补静音：维持 TX DMA 队列深度恒定，AEC 参考账本不漂移
+                static int16_t intercom_silence[SPK_DMA_PRIME_PIECE];
+                size_t sw = 0;
+                if (!s_spk_silence_pause &&
+                    i2s_channel_write(s_spk_handle, intercom_silence,
+                                      sizeof(intercom_silence), &sw,
+                                      pdMS_TO_TICKS(20)) == ESP_OK) {
+                    wakeup_spk_ref_push(intercom_silence, SPK_DMA_PRIME_PIECE);
+                    s_spk_dma_primed = true;
+                }
+#endif
+                continue;
+            }
+
+            int pcm_samples = (int)(pcm_got / sizeof(int16_t));
+            if (s_vol_q15 < 32767) {
+                for (int i = 0; i < pcm_samples; i++) {
+                    int32_t s = (int32_t)((int16_t *)read_buf)[i];
+                    ((int16_t *)read_buf)[i] = (int16_t)((s * s_vol_q15) >> 15);
+                }
+            }
+
+            size_t off = 0;
+            while (off < pcm_got && s_spk_pcm_mode) {
+                size_t piece = pcm_got - off;
+                if (piece > 768) piece = 768;
+                size_t written = 0;
+                if (i2s_channel_write(s_spk_handle, read_buf + off, piece,
+                                      &written, pdMS_TO_TICKS(200)) != ESP_OK) {
+                    break;
+                }
+#if defined(AUDIO_SCHEME_ES8311)
+                wakeup_spk_ref_push((const int16_t *)(read_buf + off),
+                                    (int)(written / sizeof(int16_t)));
+#endif
+                off += written;
+            }
+            power_manager_notify_output();
+            continue;
+        }
+
         if (!s_spk_ing) {
             // 如果正在等待 drain 但播放已停止（play_audio 被忽略或无音频数据），
             // 立即完成 drain，防止 drain_check_timer 永远等待
@@ -582,7 +641,7 @@ static void spk_task(void *arg)
         // 静音同样推进参考环账本；no_data_count 已在上方看门狗处累计，语义不变。
         if (got == 0 && residual_len == 0) {
 #if defined(AUDIO_SCHEME_ES8311)
-            if (!s_spk_wait_drain) {
+            if (!s_spk_wait_drain && !s_spk_silence_pause) {
                 static int16_t silence_fill[SPK_DMA_PRIME_PIECE];   // BSS 清零 = 数字静音
                 size_t w = 0;
                 if (i2s_channel_write(s_spk_handle, silence_fill, sizeof(silence_fill),
@@ -1294,6 +1353,11 @@ esp_err_t audio_spk_write(const uint8_t *data, size_t len)
     if (s_spk_stream == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
+    // 对讲 PCM 模式下扬声器只接受裸 PCM：丢弃迟到的 MP3/TTS 帧，
+    // 否则 MP3 字节会被当作 PCM 直接写进 I2S（爆音）
+    if (s_spk_pcm_mode) {
+        return ESP_OK;
+    }
 
     // 共享标志 s_spk_ing / s_spk_wait_drain 需在互斥锁保护下访问，
     // 避免与 spk_task / audio_spk_stop 等并发修改产生竞态。
@@ -1365,6 +1429,153 @@ esp_err_t audio_spk_write(const uint8_t *data, size_t len)
     }
 
     return ESP_OK;
+}
+
+// ==================== 对讲：PCM 直通播放 ====================
+esp_err_t audio_spk_intercom_start(void)
+{
+    if (s_spk_stream == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    // 先按"停止"清理 TTS 残留：hard_stop 会让 spk_task 清 TX DMA、释放解码器
+    s_spk_pcm_mode = true;
+    audio_spk_hard_stop();
+    vTaskDelay(pdMS_TO_TICKS(60));
+
+    if (s_audio_mutex) xSemaphoreTake(s_audio_mutex, portMAX_DELAY);
+    xStreamBufferReset(s_spk_stream);
+    s_spk_ing = true;
+    s_spk_prebuffer = false;
+    s_spk_wait_drain = false;
+    s_spk_drain_done = false;
+    s_spk_muted = false;
+    s_spk_frame_count = 0;
+    if (s_audio_mutex) xSemaphoreGive(s_audio_mutex);
+
+    power_manager_enable_output();
+    power_manager_notify_output();
+    ESP_LOGI(TAG, "对讲 PCM 播放已开启");
+    return ESP_OK;
+}
+
+esp_err_t audio_spk_intercom_stop(void)
+{
+    if (s_audio_mutex) xSemaphoreTake(s_audio_mutex, portMAX_DELAY);
+    s_spk_pcm_mode = false;
+    s_spk_ing = false;
+    s_spk_need_reset = true;   // 让 spk_task 清 TX DMA，残留 PCM 立即消失
+    if (s_spk_stream) xStreamBufferReset(s_spk_stream);
+    if (s_audio_mutex) xSemaphoreGive(s_audio_mutex);
+    ESP_LOGI(TAG, "对讲 PCM 播放已停止");
+    return ESP_OK;
+}
+
+esp_err_t audio_spk_write_pcm(const uint8_t *data, size_t len)
+{
+    if (data == NULL || len == 0 || s_spk_stream == NULL || !s_spk_pcm_mode) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    // 阻塞 100ms 提供 TCP 反压；仍写不完说明对端推得太快，丢弃剩余部分
+    size_t written = xStreamBufferSend(s_spk_stream, data, len, pdMS_TO_TICKS(100));
+    if (written < len) {
+        static uint32_t s_pcm_drop = 0;
+        s_pcm_drop += (uint32_t)(len - written);
+        if (s_pcm_drop >= 32 * 1024) {
+            ESP_LOGW(TAG, "对讲播放缓冲不足，累计丢弃 %u KB", s_pcm_drop / 1024);
+            s_pcm_drop = 0;
+        }
+    }
+    return ESP_OK;
+}
+
+// ==================== 对讲：AFE 后 PCM 上行 ====================
+static void intercom_mic_task(void *arg)
+{
+    const int chunk_samples = 256;   // 16ms @ 16kHz
+    int16_t *buf = (int16_t *)malloc(chunk_samples * sizeof(int16_t));
+    if (buf == NULL) {
+        ESP_LOGE(TAG, "对讲发送任务缓冲区分配失败");
+        s_intercom_mic_task_handle = NULL;
+        s_intercom_mic_active = false;
+        vTaskDelete(NULL);
+        return;
+    }
+
+    ESP_LOGI(TAG, "对讲麦克风发送任务启动（常驻，通话间复用）");
+    /* 常驻任务：不再随每次通话创建/销毁，避免通话时内部 RAM 碎片导致 xTaskCreate 失败 */
+    for (;;) {
+        if (!s_intercom_mic_active || !websocket_is_connected()) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+        int n = wakeup_intercom_take(buf, chunk_samples);
+        if (n > 0) {
+            websocket_send_binary((const uint8_t *)buf, (size_t)n * sizeof(int16_t));
+        }
+    }
+}
+
+/* 开机预创建对讲发送任务（此时内部 RAM 充裕），通话时只切换 active 标志 */
+void audio_intercom_prewarm(void)
+{
+    if (s_intercom_mic_task_handle != NULL) return;
+    BaseType_t ret = xTaskCreatePinnedToCore(
+        intercom_mic_task, "intercom_mic", 3072, NULL,
+        TASK_PRIO_AUDIO, &s_intercom_mic_task_handle, BOARD_TASK_CORE_1);
+    ESP_LOGI(TAG, "对讲发送任务预创建%s（内部剩余=%d）",
+             ret == pdPASS ? "成功" : "失败",
+             (int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+}
+
+esp_err_t audio_intercom_start(void)
+{
+    if (s_intercom_mic_active) {
+        return ESP_OK;
+    }
+    // 环形缓冲已由开机预热建好；若没有（异常路径），set_active 会兜底分配
+    wakeup_intercom_set_active(true);
+    if (!wakeup_intercom_is_active()) {
+        ESP_LOGE(TAG, "对讲麦克风采集初始化失败：环形缓冲不可用");
+        return ESP_FAIL;
+    }
+    // AFE 必须处于运行态：会话中被 pause 过就先恢复（AFE 实例常驻，不重建模型）
+    if (wakeup_is_paused()) {
+        wakeup_resume();
+    }
+    // 发送任务开机已预创建；若预热失败则此刻补建一次
+    if (s_intercom_mic_task_handle == NULL) {
+        BaseType_t ret = xTaskCreatePinnedToCore(
+            intercom_mic_task, "intercom_mic", 3072, NULL,
+            TASK_PRIO_AUDIO, &s_intercom_mic_task_handle, BOARD_TASK_CORE_1);
+        if (ret != pdPASS) {
+            ESP_LOGE(TAG, "创建对讲麦克风任务失败（内部剩余=%d, 最大块=%d）",
+                     (int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                     (int)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+            wakeup_intercom_set_active(false);
+            return ESP_FAIL;
+        }
+    }
+    s_intercom_mic_active = true;
+    ESP_LOGI(TAG, "对讲语音链路已开启（全双工）");
+    return ESP_OK;
+}
+
+esp_err_t audio_intercom_stop(void)
+{
+    if (!s_intercom_mic_active) {
+        wakeup_intercom_set_active(false);
+        return ESP_OK;
+    }
+    /* 常驻任务不销毁，只清标志让它空转休眠 */
+    s_intercom_mic_active = false;
+    wakeup_intercom_set_active(false);
+    ESP_LOGI(TAG, "对讲语音链路已关闭");
+    return ESP_OK;
+}
+
+bool audio_intercom_is_active(void)
+{
+    return s_intercom_mic_active;
 }
 
 // 当前是否正在播放音频（play_audio 分段判断用）
@@ -1601,4 +1812,57 @@ esp_err_t audio_set_volume(float volume)
 float audio_get_volume(void)
 {
     return s_volume;
+}
+
+/* ==================== 游戏音效：本地合成短音 ====================
+ * 游戏/电子书处于"无会话"状态，扬声器空闲。spk_task 平时不停向 DMA 补静音
+ * 以维持 AEC 对齐，这会让新写入的音效排在最多 ~700ms 的静音之后。
+ * 这里先暂停补静音、等一个静音块的时间，再写入音效，音效几乎立即出声。
+ */
+esp_err_t audio_play_tone(int freq_hz, int ms, int vol_pct)
+{
+#if defined(AUDIO_SCHEME_ES8311)
+    if (s_spk_handle == NULL) return ESP_ERR_INVALID_STATE;
+    if (s_spk_ing) return ESP_ERR_INVALID_STATE;   /* 不打断 TTS */
+
+    if (freq_hz < 60) freq_hz = 60;
+    if (freq_hz > 6000) freq_hz = 6000;
+    if (ms < 15) ms = 15;
+    if (ms > 500) ms = 500;
+
+    float vol = (vol_pct > 0) ? (vol_pct / 100.0f) : audio_get_volume();
+    if (vol <= 0.0f) return ESP_OK;
+    if (vol > 1.0f) vol = 1.0f;
+
+    const int sr = 16000;
+    int n = sr * ms / 1000;
+    int16_t *buf = (int16_t *)malloc((size_t)n * sizeof(int16_t));
+    if (!buf) return ESP_ERR_NO_MEM;
+
+    int amp = (int)(7000.0f * vol);                /* 峰值约 -13dB，避免刺耳 */
+    if (amp < 250) amp = 250;
+    int fade = sr * 3 / 1000;                      /* 3ms 淡入淡出，消除爆音 */
+    int period = sr / freq_hz;
+    if (period < 2) period = 2;
+    for (int i = 0; i < n; i++) {
+        int v = ((i % period) < period / 2) ? amp : -amp;
+        if (i < fade) v = v * i / fade;
+        else if (i > n - fade) v = v * (n - i) / fade;
+        buf[i] = (int16_t)v;
+    }
+
+    s_spk_silence_pause = true;
+    vTaskDelay(pdMS_TO_TICKS(40));                 /* 等 spk_task 让出扬声器 */
+
+    size_t written = 0;
+    esp_err_t ret = i2s_channel_write(s_spk_handle, buf, (size_t)n * sizeof(int16_t),
+                                      &written, pdMS_TO_TICKS(ms + 300));
+    free(buf);
+    vTaskDelay(pdMS_TO_TICKS(ms));                 /* 让 DMA 播完再交还 */
+    s_spk_silence_pause = false;
+    return ret;
+#else
+    (void)freq_hz; (void)ms; (void)vol_pct;
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
 }

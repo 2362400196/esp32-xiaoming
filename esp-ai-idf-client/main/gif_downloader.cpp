@@ -34,6 +34,7 @@
 #include "cJSON.h"
 #include "freertos/event_groups.h"
 #include "freertos/semphr.h"
+#include "freertos/queue.h"
 #include "freertos/idf_additions.h"  /* xTaskCreatePinnedToCoreWithCaps */
 #include <string.h>
 #include <stdlib.h>
@@ -167,6 +168,20 @@ static void ensure_gif_mutex(void)
 
 // ==================== HTTP 下载 ====================
 
+static uint8_t *download_file(const char *url, size_t *out_size);
+
+extern "C" uint8_t *gif_downloader_fetch_url(const char *url, size_t *out_size)
+{
+    /* 无进行中的表情下载会话时（s_dl_file_total==0），download_file 内部的
+       进度上报会直接 return，不会误触发表情下载进度 UI */
+    return download_file(url, out_size);
+}
+
+extern "C" bool gif_downloader_is_busy(void)
+{
+    return s_dl_file_total > 0;
+}
+
 /** 下载单个文件到 PSRAM 缓冲区 */
 static uint8_t *download_file(const char *url, size_t *out_size)
 {
@@ -180,8 +195,10 @@ static uint8_t *download_file(const char *url, size_t *out_size)
     cfg.timeout_ms = 15000;
     cfg.keep_alive_enable = false;
     // 默认 1KB 接收缓冲意味着每收 1KB 就多一次 select/recv 系统调用，
-    // 大文件（几百 KB 的 GIF）会被系统调用开销拖到几十 KB/s
-    cfg.buffer_size = 4096;
+    // 大文件（几百 KB 的 GIF）会被系统调用开销拖到几十 KB/s。
+    // memfix23：4KB → 2KB。ai-vox3 常驻 AFE 后内部最大连续块常只有 3KB，
+    // 4KB 缓冲直接分配失败导致表情永远下不下来；2KB 仍比默认快一倍。
+    cfg.buffer_size = 2048;
     // 不强制指定 transport_type，让 ESP-IDF 根据 URL scheme 自动选择（http→TCP, https→SSL）
 
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
@@ -373,33 +390,77 @@ typedef struct {
     SemaphoreHandle_t done;  // 完成信号量
 } spiffs_job_t;
 
-static void spiffs_one_shot_task(void *arg)
+// SPIFFS 常驻工作线程：栈（6KB 内部 RAM）开机首次使用时创建一次、永不销毁。
+// 旧实现每个文件都建一次性线程（自删后要等 IDLE 回收才归还栈内存），
+// 连续写 13 个缓存文件时栈内存堆积，出现「SPIFFS 工作线程创建失败」刷屏，
+// 也是内部 RAM 碎片的主要来源之一。常驻后运行期零分配。
+static QueueHandle_t s_spiffs_q = NULL;
+static TaskHandle_t s_spiffs_worker = NULL;
+
+static void spiffs_worker_task(void *arg)
 {
-    spiffs_job_t *p = (spiffs_job_t *)arg;
-    // 启动时立即把参数拷到内部 RAM 栈局部变量：后续 flash 操作期间缓存禁用，
-    // 不能再访问 p（p 在调用方 PSRAM 栈上）
-    void (*fn)(void *ctx) = p->fn;
-    void *ctx = p->ctx;
-    SemaphoreHandle_t done = p->done;
-    fn(ctx);
-    xSemaphoreGive(done);
-    vTaskDeleteWithCaps(NULL);  /* 配合 xTaskCreatePinnedToCoreWithCaps 释放内部 RAM 栈 */
+    (void)arg;
+    for (;;) {
+        /* 队列元素是 spiffs_job_t 结构体本身（按值拷贝）。早期版本队列元素
+           宽度是 sizeof(指针)=4，发送方却传 &p（结构体地址），工作线程收到
+           的是 fn 函数地址并当成结构体解引用 → fn 变成代码字节 0x...4136，
+           调用即 InstrFetchProhibited（表情下载一开始就重启的根因）。 */
+        spiffs_job_t job;
+        if (xQueueReceive(s_spiffs_q, &job, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        // 拷到内部 RAM 栈局部变量：后续 flash 操作期间缓存禁用
+        void (*fn)(void *ctx) = job.fn;
+        void *ctx = job.ctx;
+        SemaphoreHandle_t done = job.done;
+        fn(ctx);
+        xSemaphoreGive(done);
+    }
 }
 
-// 同步执行 SPIFFS 操作：创建内部 RAM 栈任务执行并阻塞等待完成
+static bool spiffs_worker_ensure(void)
+{
+    if (s_spiffs_worker) return true;
+    s_spiffs_q = xQueueCreate(8, sizeof(spiffs_job_t));
+    if (!s_spiffs_q) return false;
+    BaseType_t ret = xTaskCreatePinnedToCoreWithCaps(
+        spiffs_worker_task, "spiffs_w", 6144, NULL, 2, &s_spiffs_worker,
+        BOARD_TASK_CORE_1, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (ret != pdPASS) {
+        s_spiffs_worker = NULL;
+        vQueueDelete(s_spiffs_q);
+        s_spiffs_q = NULL;
+        return false;
+    }
+    ESP_LOGI(TAG, "SPIFFS 常驻工作线程已创建（6KB 内部栈，长期复用）");
+    return true;
+}
+
+extern "C" void gif_downloader_early_init(void)
+{
+    /* 必须在开机早期（WiFi/音频/表情下载之前）调用：内部 RAM 此时最充裕。
+       若等首次写缓存（表情下载时）再创建，最大连续块往往只剩 4KB，
+       6KB 栈拿不到 → 缓存全部跳过。 */
+    spiffs_worker_ensure();
+}
+
+// 同步执行 SPIFFS 操作：投递到常驻工作线程并阻塞等待完成
 static void spiffs_sync(void (*fn)(void *ctx), void *ctx)
 {
+    if (!spiffs_worker_ensure()) {
+        ESP_LOGW(TAG, "SPIFFS 工作线程创建失败（内部 RAM 不足，剩余=%d, 最大块=%d），本次跳过缓存",
+                 (int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (int)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        return;
+    }
     spiffs_job_t p = { .fn = fn, .ctx = ctx, .done = xSemaphoreCreateBinary() };
     if (!p.done) return;
-    // 栈必须在内部 RAM：SPIFFS 操作期间缓存禁用，PSRAM 栈会断言崩溃
-    BaseType_t ret = xTaskCreatePinnedToCoreWithCaps(
-        spiffs_one_shot_task, "spiffs", 6144, &p, 2, NULL,
-        BOARD_TASK_CORE_1, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (ret == pdPASS) {
-        xSemaphoreTake(p.done, portMAX_DELAY);
-    } else {
-        ESP_LOGW(TAG, "SPIFFS 工作线程创建失败（内部 RAM 不足），本次跳过缓存");
+    if (xQueueSend(s_spiffs_q, &p, pdMS_TO_TICKS(2000)) != pdTRUE) {
+        ESP_LOGW(TAG, "SPIFFS 任务队列满，本次跳过缓存");
+        vSemaphoreDelete(p.done);
+        return;
     }
+    xSemaphoreTake(p.done, portMAX_DELAY);
     vSemaphoreDelete(p.done);
 }
 
@@ -1049,7 +1110,7 @@ void download_gifs(void)
         s_download_started = false;  // 复位，避免唤醒被永久禁用
         return;
     }
-    params->show_ui = true;
+    params->show_ui = !device_bind_pending();  // 绑定等待期不覆盖屏幕上的绑定码
     params->skip_wifi_wait = false;  // 上电模式：需要等待 WiFi 就绪
     BaseType_t ret = xTaskCreatePinnedToCoreWithCaps(
         download_gifs_task,

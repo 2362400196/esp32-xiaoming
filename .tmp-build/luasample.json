@@ -1,0 +1,6 @@
+﻿{
+    "args":  {
+                 "code":  "local gpio=require(\"gpio\")\nlocal delay=require(\"delay\")\nlocal pins={1,2,3,7,8,10,11,12,14,18,21,40,45,46,47}\nlocal cnt={}\nfor _,p in ipairs(pins) do gpio.mode(p,\"input_pullup\"); cnt[p]=0 end\nfor i=1,80 do\n  for _,p in ipairs(pins) do\n    if gpio.read(p)==0 then cnt[p]=cnt[p]+1 end\n  end\n  delay.delay_ms(20)\nend\nlocal s=\"\"\nfor _,p in ipairs(pins) do if cnt[p]\u003e0 then s=s..p..\":\"..cnt[p]..\" \" end end\nif s==\"\" then s=\"none\" end\nprint(s)"
+             },
+    "device_id":  "D8:3B:DA:6D:D9:3C"
+}

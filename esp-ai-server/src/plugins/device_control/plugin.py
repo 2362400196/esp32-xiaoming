@@ -64,13 +64,3 @@ async def stop_lua(tool_manager=None) -> str:
     return "已发送停止指令到设备"
 
 
-@tool()
-async def clear_screen(tool_manager=None) -> str:
-    """清除设备屏幕上所有 Lua 绘制的图案，让屏幕恢复到正常显示状态。
-当用户说"清屏"、"恢复"、"变回原来的样子"、"擦掉画的"时调用此工具。
-注意：清除后，设备的表情、状态文字等系统界面会恢复正常显示。"""
-
-    err = await send_device_command(tool_manager, "clear_screen")
-    if err:
-        return f"清屏指令已生成（{err}）"
-    return "已发送清屏指令到设备"

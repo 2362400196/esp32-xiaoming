@@ -642,13 +642,7 @@ class TestInfrastructureInit:
         from src.infrastructure import MetricsCollector
         assert MetricsCollector is not None
 
-    def test_remote_config_provider(self):
-        from src.infrastructure import RemoteConfigProvider
-        assert RemoteConfigProvider is not None
 
-    def test_get_remote_config_provider(self):
-        from src.infrastructure import get_remote_config_provider
-        assert callable(get_remote_config_provider)
 
     def test_create_app(self):
         from src.infrastructure import create_app

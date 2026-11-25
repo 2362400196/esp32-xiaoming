@@ -14,7 +14,6 @@
 #include <stdint.h>
 #include "lauxlib.h"
 #include "esp_rom_sys.h"
-#include "esp_task_wdt.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -25,15 +24,15 @@ static int l_sleep_ms(lua_State *L)
     lua_Integer ms = luaL_checkinteger(L, 1);
     if (ms < 0) ms = 0;
 
-    /* 长延时直接阻塞，但每 100ms 喂一次狗 */
+    /* 长延时直接阻塞，但每 100ms 分片一次，便于其他任务调度。
+     * 注意：Lua 执行任务没有订阅看门狗，调用 esp_task_wdt_reset() 会刷
+     * "task not found" 错误日志（每个 delay 一次），严重影响游戏帧率，故不调用。 */
     while (ms >= 100) {
         vTaskDelay(pdMS_TO_TICKS(100));
-        esp_task_wdt_reset();
         ms -= 100;
     }
     if (ms > 0) {
         vTaskDelay(pdMS_TO_TICKS((uint32_t)ms));
-        esp_task_wdt_reset();
     }
     return 0;
 }

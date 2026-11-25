@@ -5,6 +5,7 @@
     "author":  "system",
     "description":  "读取和修改 WiFi、音量、API Key 等设备配置项",
     "api_version":  "1.0",
+    "optional":  true,
     "requires":  [
 
                  ],

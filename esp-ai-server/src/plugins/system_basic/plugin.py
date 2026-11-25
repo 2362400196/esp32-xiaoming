@@ -117,10 +117,42 @@ async def get_brightness(tool_manager=None) -> str:
 
 
 @tool()
+async def screen_off(tool_manager=None) -> str:
+    """关闭设备屏幕（只关背光，设备仍在线，可以继续语音对话）。
+    当用户说"关屏"、"熄屏"、"把屏幕关掉"、"黑屏"、"屏幕关一下"时调用。"""
+    err = await send_device_command(tool_manager, "screen_off")
+    if err:
+        return f"关屏指令已生成（{err}）"
+    return "已关闭屏幕"
+
+
+@tool()
+async def screen_on(tool_manager=None) -> str:
+    """点亮/打开设备屏幕，自动恢复到关屏前的亮度。
+    当用户说"亮屏"、"开屏"、"把屏幕点亮"、"屏幕打开"、"屏幕亮起来"时调用。"""
+    err = await send_device_command(tool_manager, "screen_on")
+    if err:
+        return f"亮屏指令已生成（{err}）"
+    return "已点亮屏幕"
+
+
+@tool()
+async def clear_screen(tool_manager=None) -> str:
+    """清除设备屏幕上所有 Lua 绘制的图案，让屏幕恢复到正常显示状态。
+    当用户说"清屏"、"恢复"、"变回原来的样子"、"擦掉画的"时调用。
+    注意：清除后，设备的表情、状态文字等系统界面会恢复正常显示。"""
+    err = await send_device_command(tool_manager, "clear_screen")
+    if err:
+        return f"清屏指令已生成（{err}）"
+    return "已发送清屏指令到设备"
+
+
+@tool()
 async def get_ip(tool_manager=None) -> str:
     """获取**设备（ESP32 语音终端）自己**的局域网 IP 地址、MAC、所连 WiFi 名称和信号强度。
     注意：这是设备本机的地址，不是服务器的 IP。
-    当用户问"你的 IP 是多少"、"你在哪个网络"、"WiFi 连的什么"时调用。"""
+    当用户问"你的 IP 是多少"、"你在哪个网络"、"WiFi 连的什么"，
+    以及"你能查 IP 吗"这类能力询问时，都必须调用本工具，不要凭猜测回答。"""
     result = await _query_device_state(tool_manager, "get_ip")
     if not result.startswith("ip="):
         return result
@@ -149,7 +181,9 @@ async def get_ip(tool_manager=None) -> str:
 @tool()
 async def get_battery(tool_manager=None) -> str:
     """获取设备当前的电池状态（电量百分比、电压、是否在充电、是否已充满）。
-    当用户问"还有多少电"、"电量剩多少"、"是不是在充电"、"充满了没有"时调用。"""
+    当用户问"还有多少电"、"现在有多少电"、"电量剩多少"、"是不是在充电"、"充满了没有"，
+    以及"你能查电量吗"、"能不能看电量"这类能力询问时，都必须调用本工具拿真实数据，
+    不要凭猜测判断自己有没有这个能力。"""
     result = await _query_device_state(tool_manager, "get_battery")
     if result == "battery=unknown":
         return "这台设备没有电池，或当前板型不支持电池检测"
@@ -177,6 +211,26 @@ async def get_battery(tool_manager=None) -> str:
     voltage = fields.get("voltage", "")
     voltage_text = f"，电压 {voltage} mV" if voltage.isdigit() else ""
     return f"当前电量 {percent}%{voltage_text}，{state}"
+
+
+@tool()
+async def status_led_on(tool_manager=None) -> str:
+    """打开设备的状态指示灯（WS2812）：打开后聆听中亮蓝色、说话中亮绿色；关闭时完全不亮。
+    当用户说"打开状态灯"、"把指示灯打开"、"开一下灯"、"灯亮起来"时调用。"""
+    err = await send_device_command(tool_manager, "status_led", "on")
+    if err:
+        return f"打开状态灯指令已生成（{err}）"
+    return "已打开状态灯"
+
+
+@tool()
+async def status_led_off(tool_manager=None) -> str:
+    """关闭设备的状态指示灯（默认就是关闭的，觉得晃眼时也可以关）。
+    当用户说"关掉状态灯"、"把指示灯关了"、"灯太亮/晃眼"、"晚上别亮灯"时调用。"""
+    err = await send_device_command(tool_manager, "status_led", "off")
+    if err:
+        return f"关闭状态灯指令已生成（{err}）"
+    return "已关闭状态灯"
 
 
 def _human_size(size: int) -> str:

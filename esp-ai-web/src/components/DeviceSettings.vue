@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿<template>
+﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿<template>
   <div class="settings-mask" @click.self="$emit('close')">
     <div class="settings-panel">
       <div class="settings-head">
@@ -434,6 +434,52 @@
               <button class="btn-ghost" @click="saveScreensaver">应用屏保设置</button>
             </div>
           </div>
+
+          <div class="block-divider"></div>
+
+          <div class="block">
+            <div class="toggle-row">
+              <div class="toggle-label">
+                <p class="toggle-title">省电模式</p>
+                <p class="toggle-sub">待机后先变暗，再自动灭屏；唤醒时立即恢复原亮度</p>
+              </div>
+              <button class="ios-toggle" :class="{ on: powerSaveEnabled }" @click="togglePowerSave">
+                <span class="knob"></span>
+              </button>
+            </div>
+          </div>
+
+          <div class="block" v-if="powerSaveEnabled">
+            <p class="block-label">变暗延时（秒）</p>
+            <div class="input-wrap" style="display:flex;align-items:center;gap:10px;">
+              <input class="input" type="number" min="5" max="3600"
+                v-model.number="powerSaveDimSec" placeholder="30" style="flex:1;" />
+              <span class="form-tip" style="margin:0;white-space:nowrap;">待机 {{ powerSaveDimSec || 30 }} 秒后变暗</span>
+            </div>
+            <p class="block-label" style="margin-top:12px;">灭屏延时（变暗后再等多少秒）</p>
+            <div class="input-wrap" style="display:flex;align-items:center;gap:10px;">
+              <input class="input" type="number" min="0" max="3600"
+                v-model.number="powerSaveOffSec" placeholder="60" style="flex:1;" />
+              <span class="form-tip" style="margin:0;white-space:nowrap;">再等 {{ powerSaveOffSec ?? 60 }} 秒后灭屏（0 = 不灭屏）</span>
+            </div>
+            <div style="margin-top:10px;">
+              <button class="btn-ghost" @click="savePowerSave">应用省电设置</button>
+            </div>
+          </div>
+
+          <div class="block-divider"></div>
+
+          <div class="block">
+            <div class="toggle-row">
+              <div class="toggle-label">
+                <p class="toggle-title">OTA 升级</p>
+                <p class="toggle-sub">关闭后设备不会下载/切换后台固件；重新打开后恢复升级</p>
+              </div>
+              <button class="ios-toggle" :class="{ on: otaEnabled }" @click="toggleOta">
+                <span class="knob"></span>
+              </button>
+            </div>
+          </div>
         </section>
 
         <!-- ============ 连接 ============ -->
@@ -495,6 +541,10 @@ const cloneVoices = ref([])
 const robotMode = ref(false)
 const screensaverEnabled = ref(true)
 const screensaverTimeout = ref(30)
+const powerSaveEnabled = ref(false)
+const powerSaveDimSec = ref(30)
+const powerSaveOffSec = ref(60)
+const otaEnabled = ref(true)
 const wakeSensitivity = ref(0.55)
 const vadBargeIn = ref(true)
 const serverUrl = ref('')
@@ -605,6 +655,11 @@ async function load() {
     robotMode.value = cfg.robot_mode === 'true' || cfg.robot_mode === true
     screensaverEnabled.value = cfg.screensaver_enabled === undefined || cfg.screensaver_enabled === 'true' || cfg.screensaver_enabled === true
     screensaverTimeout.value = cfg.screensaver_timeout ? parseInt(cfg.screensaver_timeout) : 30
+    powerSaveEnabled.value = cfg.power_save_enabled === 'true' || cfg.power_save_enabled === true
+    powerSaveDimSec.value = cfg.power_save_dim_sec ? parseInt(cfg.power_save_dim_sec) : 30
+    powerSaveOffSec.value = cfg.power_save_off_sec !== undefined && cfg.power_save_off_sec !== null
+      ? parseInt(cfg.power_save_off_sec) : 60
+    otaEnabled.value = cfg.ota?.enabled === undefined ? true : !!cfg.ota.enabled
     wakeSensitivity.value = cfg.wake_sensitivity !== undefined && cfg.wake_sensitivity !== null
       ? parseFloat(cfg.wake_sensitivity) : 0.55
     vadBargeIn.value = cfg.vad_barge_in_enabled === undefined || cfg.vad_barge_in_enabled === 'true' || cfg.vad_barge_in_enabled === true
@@ -671,6 +726,54 @@ async function saveScreensaver() {
     emit('toast', '设置失败: ' + (res.data?.message || res.data?.detail || ''))
   } else {
     emit('toast', '屏保超时已设为 ' + timeout + ' 秒')
+  }
+}
+
+async function togglePowerSave() {
+  const mac = props.device?.mac
+  if (!mac) return
+  const enabled = !powerSaveEnabled.value
+  powerSaveEnabled.value = enabled
+  const res = await api.setDisplayConfig(mac, { power_save_enabled: enabled })
+  if (res.status !== 200 || res.data?.code !== 0) {
+    powerSaveEnabled.value = !enabled
+    emit('toast', '设置失败: ' + (res.data?.message || res.data?.detail || ''))
+  } else {
+    emit('toast', enabled ? '省电模式已开启' : '省电模式已关闭')
+  }
+}
+
+async function savePowerSave() {
+  const mac = props.device?.mac
+  if (!mac) return
+  const dim = Math.max(5, Math.min(3600, powerSaveDimSec.value || 30))
+  const off = Math.max(0, Math.min(3600, powerSaveOffSec.value ?? 60))
+  powerSaveDimSec.value = dim
+  powerSaveOffSec.value = off
+  const res = await api.setDisplayConfig(mac, {
+    power_save_dim_sec: dim,
+    power_save_off_sec: off,
+  })
+  if (res.status !== 200 || res.data?.code !== 0) {
+    emit('toast', '设置失败: ' + (res.data?.message || res.data?.detail || ''))
+  } else {
+    emit('toast', off > 0
+      ? `省电已设置：待机 ${dim} 秒变暗，再 ${off} 秒灭屏`
+      : `省电已设置：待机 ${dim} 秒变暗，不灭屏`)
+  }
+}
+
+async function toggleOta() {
+  const mac = props.device?.mac
+  if (!mac) return
+  const enabled = !otaEnabled.value
+  otaEnabled.value = enabled
+  const res = await api.setOtaConfig(mac, enabled)
+  if (res.status !== 200 || res.data?.code !== 0) {
+    otaEnabled.value = !enabled
+    emit('toast', '设置失败: ' + (res.data?.message || res.data?.detail || ''))
+  } else {
+    emit('toast', enabled ? 'OTA 升级已开启' : 'OTA 升级已关闭')
   }
 }
 

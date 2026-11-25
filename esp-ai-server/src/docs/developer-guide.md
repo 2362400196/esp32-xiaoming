@@ -52,7 +52,6 @@ src/
 │   ├── connection_pool.py   # 连接池
 │   ├── concurrency.py       # 并发控制
 │   ├── monitoring.py        # Prometheus 监控
-│   ├── remote_config.py     # 远程配置
 │   └── repositories.py      # 仓储实现（预留）
 │
 ├── docs/                    # 文档

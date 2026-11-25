@@ -384,6 +384,9 @@ async def handle_websocket(websocket: WebSocket):
                     robot_mode=model.robot_mode or "false",
                     screensaver_enabled=model.screensaver_enabled or "true",
                     screensaver_timeout=model.screensaver_timeout or "30",
+                    power_save_enabled=model.power_save_enabled or "false",
+                    power_save_dim_sec=model.power_save_dim_sec or "30",
+                    power_save_off_sec=model.power_save_off_sec or "60",
                 )
                 logger.info(f"[WS] 设备 {device_mac} 配置已从 DB 加载")
 

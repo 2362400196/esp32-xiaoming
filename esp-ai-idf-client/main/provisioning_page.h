@@ -309,6 +309,10 @@ const char provisioning_html[] = R"rawliteral(
                 </div>
             </div>
             <div class='row'>
+                <label class='label'>手动SSID</label>
+                <input id='ssid_manual' type='text' placeholder='列表为空时手动输入WiFi名称' class='input'>
+            </div>
+            <div class='row'>
                 <label class='label'><span class='req'>*</span>WiFi密码</label>
                 <div class='pwd-wrap'>
                     <input id='password' name='password' type='password' placeholder='请输入WiFi密码' class='input'>
@@ -351,11 +355,11 @@ const char provisioning_html[] = R"rawliteral(
             </div>
             <div class='row'>
                 <label class='label'><span class='req'>*</span>服务地址</label>
-                <input id='ext5' name='ext5' type='text' placeholder='IP 或域名' class='input'>
+                <input id='ext5' name='ext5' type='text' placeholder='域名 / IP / 完整URL' class='input'>
             </div>
             <div class='row'>
-                <label class='label'><span class='req'>*</span>服务端口</label>
-                <input id='ext6' name='ext6' type='text' inputmode='numeric' placeholder='如 8088' class='input'>
+                <label class='label'>服务端口</label>
+                <input id='ext6' name='ext6' type='text' inputmode='numeric' placeholder='可留空（http=80 / https=443）' class='input'>
             </div>
             <div class='row'>
                 <label class='label'>请求参数</label>
@@ -365,8 +369,10 @@ const char provisioning_html[] = R"rawliteral(
 
         <div class='desc'>
             服务配置说明：<br/>
-            1. 填写自建 esp-ai-server 的协议、地址和端口<br/>
-            2. 默认端口 8088，与服务器部署配置保持一致
+            1. 服务地址可填 IP:端口（如 192.168.31.176:8088）、域名（如 api.example.com）<br/>
+            2. 也可直接填完整 URL（如 https://api.example.com）<br/>
+            3. 端口留空时按协议自动使用 80（http）/ 443（https）<br/>
+            4. 只填 WiFi 账号密码时，其它已保存配置保持不变
         </div>
 
         <div class='device-id'>设备编码：<span id='device_id'>-</span></div>
@@ -411,7 +417,7 @@ const char provisioning_html[] = R"rawliteral(
             fetch(url, options)
                 .then(function (res) { return res.json() })
                 .then(function (data) { cb && cb(data); })
-                .catch(function () { cb && cb({ success: false, message: '网络错误' }); });
+                .catch(function () { cb && cb({ success: false, message: '设备连接失败，请确认手机仍连接 xiaoming 热点后刷新重试' }); });
         }
 
         function msg(text) {
@@ -436,7 +442,12 @@ const char provisioning_html[] = R"rawliteral(
                 document.querySelector('#loading').style.display = 'none';
                 if (res.success) {
                     var data = res.data;
-                    if (data.wifi_name) document.querySelector('#ssid').value = data.wifi_name;
+                    if (data.wifi_name) {
+                        var sel = document.querySelector('#ssid');
+                        sel.value = data.wifi_name;
+                        // 已保存的 SSID 不在扫描列表里时，回填到手动输入框
+                        if (sel.value !== data.wifi_name) document.querySelector('#ssid_manual').value = data.wifi_name;
+                    }
                     if (data.wifi_pwd) document.querySelector('#password').value = data.wifi_pwd;
                     if (data.device_id) document.querySelector('#device_id').innerHTML = data.device_id;
                     if (data.ext4) document.querySelector('#ext4').value = data.ext4;
@@ -478,7 +489,7 @@ const char provisioning_html[] = R"rawliteral(
 
         function setWifiInfo() {
             if (loading) return;
-            var wifi_name = document.querySelector('#ssid').value;
+            var wifi_name = (document.querySelector('#ssid_manual').value || document.querySelector('#ssid').value || '').trim();
             var wifi_pwd = document.querySelector('#password').value;
             var ext4 = document.querySelector('#ext4').value || '';
             var ext5 = document.querySelector('#ext5').value || '';
@@ -489,7 +500,6 @@ const char provisioning_html[] = R"rawliteral(
             if (!wifi_name) { msg('请输入WIFI账号哦~'); return; }
             if (!wifi_pwd) { msg('请输入WIFI密码哦~'); return; }
             if (!ext5) { msg('请输入服务地址哦~'); return; }
-            if (!ext6) { msg('请输入服务端口哦~'); return; }
 
             loading = true;
             document.querySelector('#submit-btn').innerHTML = '配网中...';

@@ -328,7 +328,6 @@ raise StopPipeline()   # 终止本次 LLM 生成流程（与主进程语义一�
 | `get_logger(name)` / `get_settings()` | 框架日志/配置 | ❌ 仅内置插件 |
 | `get_device_registry()` | 设备注册表对象 | ❌ 仅内置插件 |
 | `speak_direct(channel, ctx, fsm, text)` | 直接 TTS 播放到设备 | ❌ 仅内置插件 |
-| `get_wechat_bot()` / `get_wechat_binding_mgr()` / `get_remote_config_provider()` | 微信/远程配置基础设施 | ❌ 仅内置插件 |
 
 ---
 

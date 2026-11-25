@@ -508,10 +508,10 @@ class TestEnvVarMigration:
 
     def test_wakeup_text_migrates(self, monkeypatch):
         """WAKEUP_TEXT → wakeup.text"""
-        monkeypatch.setenv("WAKEUP_TEXT", "你好小智")
+        monkeypatch.setenv("WAKEUP_TEXT", "你好小明同学")
         from src.infrastructure.config import Settings
         s = Settings()
-        assert s.wakeup.text == "你好小智"
+        assert s.wakeup.text == "你好小明同学"
 
     def test_log_format_migrates(self, monkeypatch):
         """LOG_FORMAT → log.format（仅当默认为 console 时覆盖）"""
@@ -905,14 +905,6 @@ class TestAdditionalConfigModels:
         cfg = RateLimitConfig()
         assert cfg.max_rpm == 0
 
-    def test_remote_config_defaults(self):
-        """RemoteConfigSettings 默认值"""
-        from src.infrastructure.config import RemoteConfigSettings
-        cfg = RemoteConfigSettings()
-        assert cfg.enabled is False
-        assert cfg.cache_ttl == 300
-        assert cfg.refresh_interval == 60
-        assert cfg.timeout == 10.0
 
     def test_music_config_defaults(self):
         """MusicConfig 默认值"""

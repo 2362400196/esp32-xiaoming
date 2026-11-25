@@ -1,10 +1,11 @@
 {
     "id":  "device_control",
-    "name":  "设备控制",
+    "name":  "Lua 脚本",
     "version":  "1.0.0",
     "author":  "system",
-    "description":  "执行设备硬件指令、重启、测试等操作",
+    "description":  "运行 Lua 脚本在设备上画图、清屏，以及重启/测试等硬件控制",
     "api_version":  "1.0",
+    "optional":  true,
     "requires":  [
 
                  ],

@@ -148,6 +148,10 @@ static int lua_print_capture(lua_State *L)
 }
 
 /* 超时/停止钩子 — 每 10 条指令触发一次 */
+/* 外部停止请求：由 lua_runtime_request_stop() 置位，钩子检测后中断脚本。
+ * 用于游戏模式长按 BOOT 退出 / stop_lua 立即停止。 */
+static volatile bool s_stop_requested;
+
 static void lua_timeout_hook(lua_State *L, lua_Debug *ar)
 {
     (void)ar;
@@ -161,6 +165,12 @@ static void lua_timeout_hook(lua_State *L, lua_Debug *ar)
         taskYIELD();
     }
 
+    /* 外部停止请求（游戏模式长按 BOOT / stop_lua） */
+    if (s_stop_requested) {
+        s_stop_requested = false;
+        luaL_error(L, "stopped");
+    }
+
     lua_getglobal(L, "__lua_rt_ctx");
     ctx = (lua_runtime_exec_ctx_t *)lua_touserdata(L, -1);
     lua_pop(L, 1);
@@ -170,11 +180,14 @@ static void lua_timeout_hook(lua_State *L, lua_Debug *ar)
         luaL_error(L, "execution timed out");
     }
 
-    /* 如果执行超过 3000ms 仍未完成，主动超时以防止阻塞 TTS */
-    if (ctx->start_us == 0) {
-        ctx->start_us = now;
-    } else if ((now - ctx->start_us) > 3000000) {
-        luaL_error(L, "execution exceeded 3s limit");
+    /* 普通脚本超过 3000ms 仍未完成则主动超时，防止阻塞 TTS；
+     * 游戏脚本（timeout_ms=0）不受此限制，改由停止标志中断。 */
+    if (ctx->deadline_us != 0) {
+        if (ctx->start_us == 0) {
+            ctx->start_us = now;
+        } else if ((now - ctx->start_us) > 3000000) {
+            luaL_error(L, "execution exceeded 3s limit");
+        }
     }
 }
 
@@ -255,6 +268,11 @@ static void append_output(lua_runtime_exec_ctx_t *ctx, const char *text, size_t 
 /* ==================== 持久状态（避免反复创建销毁 Lua 状态） ==================== */
 
 static lua_State *s_persistent_L = NULL;
+
+void lua_runtime_request_stop(void)
+{
+    s_stop_requested = true;
+}
 
 esp_err_t lua_runtime_init_persistent(void)
 {
@@ -382,9 +400,8 @@ bool lua_runtime_stop_requested(lua_State *L)
     lua_getglobal(L, "__lua_rt_ctx");
     lua_runtime_exec_ctx_t *ctx = (lua_runtime_exec_ctx_t *)lua_touserdata(L, -1);
     lua_pop(L, 1);
-    /* 当前简化版不实现外部停止，只支持超时 */
     (void)ctx;
-    return false;
+    return s_stop_requested;
 }
 
 esp_err_t lua_runtime_run_file(const char *path,
@@ -399,6 +416,7 @@ esp_err_t lua_runtime_run_file(const char *path,
         return ESP_ERR_INVALID_ARG;
     }
     output[0] = '\0';
+    s_stop_requested = false;
 
     if (!path || !path[0]) {
         snprintf(output, output_size, "Error: path is empty");
