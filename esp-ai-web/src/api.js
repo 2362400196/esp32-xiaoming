@@ -146,7 +146,31 @@ export const api = {
       body: fd,
     }).then(r => r.json()).catch(() => null)
   },
-getActiveEmoPack: (deviceId) => request('/api/v1/emos/active/' + encodeURIComponent(deviceId)),
+// 壁纸（服务端按设备屏幕裁成 RGB565 下发，前端只管上传/删除/预览）
+  wallpapers: () => request('/api/v1/wallpapers'),
+  uploadWallpaper: async (file, name = '') => {
+    const fd = new FormData()
+    fd.append('file', file)
+    fd.append('name', name)
+    const headers = {}
+    if (_token) headers['Authorization'] = 'Bearer ' + _token
+    const res = await fetch(BASE + '/api/v1/wallpapers/upload', { method: 'POST', headers, body: fd })
+    let data = null; try { data = await res.json() } catch { data = null }
+    if (res.status === 401) setAuth('', null)
+    return { status: res.status, data }
+  },
+  deleteWallpaper: (id) => request('/api/v1/wallpapers/' + encodeURIComponent(id), 'DELETE'),
+  // 预览接口要带 Authorization，只能取 blob 再转 objectURL
+  wallpaperPreview: async (id) => {
+    const headers = {}
+    if (_token) headers['Authorization'] = 'Bearer ' + _token
+    try {
+      const res = await fetch(BASE + '/api/v1/wallpapers/' + encodeURIComponent(id) + '/preview', { headers })
+      if (!res.ok) return null
+      return await res.blob()
+    } catch { return null }
+  },
+  getActiveEmoPack: (deviceId) => request('/api/v1/emos/active/' + encodeURIComponent(deviceId)),
   setActiveEmoPack: (deviceId, pack) => request('/api/v1/emos/active/' + encodeURIComponent(deviceId) + '?pack=' + encodeURIComponent(pack), 'POST'),
   // GIF 制作器（服务端 Pillow 抽帧/合并/裁剪/缩放/压缩）
   emoMakerSources: async (files) => {

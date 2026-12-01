@@ -63,6 +63,7 @@ if(_LUA_ENABLED)
         "lua/modules/lua_module_sound.c"
         "lua/modules/lua_driver_rmt.c"
         "lua/modules/lua_module_http.c"
+        "lua/modules/lua_module_net.c"
         "lua/modules/lua_module_sci.c"
         "lua/modules/lua_module_thread.c"
         "lua/modules/thread_job.c"
@@ -110,19 +111,32 @@ idf_component_register(
          "assets/launcher_ebook_icon.c"
          "assets/launcher_friend_icon.c"
          "assets/launcher_settings_icon.c"
+         "assets/launcher_store_icon.c"
+         "assets/launcher_weather_icon.c"
          # 关于页抖音二维码（200x200 RGB565 不透明）
          "assets/about_qr.c"
          # 设置页（WiFi 网络 / 关于）与 WiFi 记录持久化
          "settings_mode.c"
          "wifi_store.c"
+         # 天气应用（全屏页面，数据来自服务端 /sdk/weather）
+         "weather_app.c"
+         # 天气页背景插画（240x240 RGB565 不透明，整图铺满；
+         # 天气状态靠染色 + 代码叠加雨雪实现，不再按状态各存一张图）
+         "assets/weather_bg.c"
          # 系统配色主题（深色薄荷青 / 米白浅色 / 纯黑极简）
          "ui_theme.c"
+         # 系统壁纸（竖向渐变预设 + NVS 持久化）
+         "ui_wallpaper.c"
          # 统一样式基础件（头部 / 列表行 / 卡片 / 弹窗 / 状态集群）
          "ui_kit.c"
          # 中文字库按目标选择：4MB flash 无屏板型（C3）用空壳版省 2.1MB
          ${FONT_PUHUI_SRC}
          ${FONT_PUHUI_22_SRC}
          "fonts/weather_icons.c"
+         # 夜间月亮（32x32，月牙）
+         "fonts/weather_icon_moon.c"
+         # 天气页超大温度数字（72px，0-9 ° - .）
+         "fonts/font_weather_num_72.c"
          # 音频编解码器（menuconfig → 音频编解码器 选择，未选 ES8311 时函数不被调用）
          "audio_codec/es8311.c"
          ${COMMAND_SOURCES}

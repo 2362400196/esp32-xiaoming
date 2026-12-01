@@ -6290,6 +6290,16 @@
                 "range": null,
                 "title": "[ESP32S3] esp32s3_breadboard_1.54_lcd - ESP32-S3 \u9762\u5305\u677f (1.54\u5bf8 LCD)",
                 "type": "bool"
+            },
+            {
+                "children": [],
+                "depends_on": "IDF_TARGET_ESP32S3 && <choice BOARD_TYPE>",
+                "help": null,
+                "id": "BOARD_ESP32S3_BREADBOARD_2_8_LCD",
+                "name": "BOARD_ESP32S3_BREADBOARD_2_8_LCD",
+                "range": null,
+                "title": "[ESP32S3] esp32s3_breadboard_2.8_lcd - ESP32-S3 \u9762\u5305\u677f (2.8\u5bf8 LCD 240x320)",
+                "type": "bool"
             }
         ],
         "depends_on": null,

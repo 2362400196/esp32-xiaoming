@@ -967,10 +967,17 @@ static void button_wakeup_task(void *arg)
     int last_state = 1;
     int loop_count = 0;
 
+    /* BOOT 消抖：连续 3 次采样（10ms/次 ≈ 30ms）一致才认账。
+       不消抖时松手抖动会产生"松开→按下→松开"的假序列，一次按压会被
+       算成两次：既可能触发两次唤醒，也会把"4 次按键进配网"提前凑满。 */
+    int dbg_raw = 1, dbg_cnt = 0;
+    int debounced_state = 1;
+
     // 4 次按键进入配网检测
     const int REPROV_PRESS_THRESHOLD = 4;
     int s_press_count = 0;
     TickType_t s_first_press_tick = 0;
+    int64_t s_last_counted_us = 0;   /* 上一次计入的按键时间（防抖动重复计数） */
 
     // 长按 BOOT 切换游戏模式（约 1.2 秒）；短按松手后才触发唤醒
     const int64_t GAME_LONG_PRESS_US = 1200 * 1000;
@@ -985,12 +992,31 @@ static void button_wakeup_task(void *arg)
             s_btn_cycle_ui_owned = true;
             press_start_us = 0;
             long_handled = false;
+            /* UI 占用期间的按键一律不计入"4 次连按进配网"：
+               设置页/菜单/对讲里反复按 BOOT 导航，累计满 4 次就会清配置+重启
+               （现场表现："在设置页想按 BOOT 退回桌面，结果设备重启了"）。 */
+            s_press_count = 0;
+            s_first_press_tick = 0;
             last_state = gpio_get_level(board_get_config()->wake_button_gpio);
+            debounced_state = last_state;
+            dbg_raw = last_state;
+            dbg_cnt = 0;
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
         }
 
-        int current_state = gpio_get_level(board_get_config()->wake_button_gpio);
+        /* 消抖：原始电平连续 3 次一致才更新 debounced_state */
+        {
+            int raw = gpio_get_level(board_get_config()->wake_button_gpio);
+            if (raw != dbg_raw) {
+                dbg_raw = raw;
+                dbg_cnt = 0;
+            } else if (dbg_cnt < 3) {
+                dbg_cnt++;
+                if (dbg_cnt == 3) debounced_state = raw;
+            }
+        }
+        int current_state = debounced_state;
 
         // 每100次循环打印一次状态（约1秒）
         loop_count++;
@@ -1093,10 +1119,15 @@ static void button_wakeup_task(void *arg)
             }
 
             // 更新按键计数（滑动窗口：同一 2s 窗口内计数）
-            if (s_press_count == 0) {
-                s_first_press_tick = xTaskGetTickCount();
+            // 抖动保护：距上次计入不足 150ms 的"松开"视为同一次按压，不重复计数
+            int64_t release_us = esp_timer_get_time();
+            if (s_last_counted_us == 0 || release_us - s_last_counted_us >= 150 * 1000) {
+                s_last_counted_us = release_us;
+                if (s_press_count == 0) {
+                    s_first_press_tick = xTaskGetTickCount();
+                }
+                s_press_count++;
             }
-            s_press_count++;
 
             if (s_press_count >= REPROV_PRESS_THRESHOLD) {
                 ESP_LOGW(TAG, "=========================================");

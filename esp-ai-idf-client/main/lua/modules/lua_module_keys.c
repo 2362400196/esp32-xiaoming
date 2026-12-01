@@ -30,6 +30,18 @@ static int l_keys_poll(lua_State *L)
     return 1;
 }
 
+static int l_keys_flush(lua_State *L)
+{
+    keys_flush_events();
+    return 0;
+}
+
+static int l_keys_suppressed(lua_State *L)
+{
+    lua_pushboolean(L, keys_input_suppressed());
+    return 1;
+}
+
 static int l_keys_game(lua_State *L)
 {
     lua_pushboolean(L, keys_game_mode_active());
@@ -59,6 +71,10 @@ int luaopen_keys(lua_State *L)
     lua_newtable(L);
     lua_pushcfunction(L, l_keys_poll);
     lua_setfield(L, -2, "poll");
+    lua_pushcfunction(L, l_keys_flush);
+    lua_setfield(L, -2, "flush");
+    lua_pushcfunction(L, l_keys_suppressed);
+    lua_setfield(L, -2, "suppressed");
     lua_pushcfunction(L, l_keys_game);
     lua_setfield(L, -2, "game");
     lua_pushcfunction(L, l_keys_down);

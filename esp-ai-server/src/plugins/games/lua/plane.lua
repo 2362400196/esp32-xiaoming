@@ -3,6 +3,7 @@ local lvgl = require("lvgl")
 local keys = require("keys")
 local sound = require("sound")
 local delay = require("delay")
+local kit = require("gamekit")
 
 local W = lvgl.disp_hor_res()
 local H = lvgl.disp_ver_res()
@@ -14,29 +15,21 @@ lvgl.obj_set_size(root, W, H)
 lvgl.set_style_bg_color(root, lvgl.color_hex(0x0B1B2B))
 lvgl.set_style_bg_opa(root, 255)
 lvgl.set_style_radius(root, 0)
+lvgl.set_style_pad_all(root, 0)
 
-local function rect(p, x, y, w, h, color)
-    local o = lvgl.obj(p)
-    lvgl.obj_set_pos(o, x, y)
-    lvgl.obj_set_size(o, w, h)
-    lvgl.set_style_bg_color(o, lvgl.color_hex(color))
-    lvgl.set_style_bg_opa(o, 255)
-    lvgl.set_style_radius(o, 0)
-    return o
+-- 深空：上深下略亮，远星云一层，星星两层
+kit.grad(root, 0, 0, W, H, 0x060D18, 0x18324A, 12)
+kit.box(root, -30, 60, 190, 120, 0x2B4D6B, 60, 24)
+kit.box(root, 110, 150, 170, 100, 0x35597A, 50, 18)
+kit.dots(root, 22, 4, W - 6, 6, H - 40, 0x9FB6C9, 1, 130, 7711)
+kit.dots(root, 6, 8, W - 10, 8, H - 60, 0xE6F0F8, 2, 180, 9933)
+
+local function rect(p, x, y, w, h, color, radius)
+    return kit.box(p, x, y, w, h, color, radius or 0)
 end
 
 local function text(p, x, y, s, color)
-    local l = lvgl.label(p)
-    lvgl.obj_set_pos(l, x, y)
-    lvgl.label_set_text(l, s)
-    lvgl.set_style_text_font(l, "puhui")
-    lvgl.set_style_text_color(l, lvgl.color_hex(color))
-    return l
-end
-
--- 星空
-for i = 1, 9 do
-    rect(root, (i * 41) % (W - 4), (i * 53) % (H - 60), 2, 2, 0x546E7A)
+    return kit.text(p, x, y, s, color, "puhui")
 end
 
 -- 我方战机（机身 / 机翼 / 机头 / 座舱 / 尾翼）
@@ -45,6 +38,9 @@ local pwing = rect(root, 0, 0, 30, 4, 0x1E88E5)
 local pnose = rect(root, 0, 0, 6, 6, 0x90CAF9)
 local pcock = rect(root, 0, 0, 6, 5, 0xB3E5FC)
 local ptail = rect(root, 0, 0, 10, 4, 0x1565C0)
+local pwing_tip_l = rect(root, 0, 0, 5, 3, 0x1565C0, 1)
+local pwing_tip_r = rect(root, 0, 0, 5, 3, 0x1565C0, 1)
+local flame = kit.box(root, 0, 0, 6, 8, 0xFFB74D, 3, 200)
 
 -- 子弹（自动发射，必要时多发）
 local bullets = {}
@@ -79,6 +75,9 @@ while keys.game() do
     delay.delay_ms(40)
 end
 lvgl.obj_del(intro)
+
+-- 等开始那一按松开：A 是"左移"，按住进来飞机会一开局就往左飘
+kit.ready(900)
 
 local function hide_enemy(e)
     e.on = false
@@ -127,7 +126,7 @@ local function run()
     local frames = 0
 
     while keys.game() do
-        local k = keys.poll()
+        local k = kit.poll(0)     -- 左右移动靠 down() 读电平
         if k == "L" then return false end
 
         frames = frames + 1
@@ -145,6 +144,11 @@ local function run()
         lvgl.obj_set_pos(pnose, pxi + 12, PY + 2)
         lvgl.obj_set_pos(pcock, pxi + 6, PY + 2)
         lvgl.obj_set_pos(ptail, pxi + 4, PY + 10)
+        lvgl.obj_set_pos(pwing_tip_l, pxi - 8, PY + 3)
+        lvgl.obj_set_pos(pwing_tip_r, pxi + 21, PY + 3)
+        -- 尾焰随帧轻微伸缩，看起来像在喷
+        lvgl.obj_set_pos(flame, pxi + 6, PY + 14)
+        lvgl.obj_set_size(flame, 6, (frames % 4 < 2) and 8 or 5)
 
         -- 自动射击：等级越高射得越快、弹数越多
         fire_cd = fire_cd - 1
@@ -254,6 +258,7 @@ end
 
 while keys.game() do
     if not run() then break end
+    kit.ready(900)
 end
 
 lvgl.obj_del(root)

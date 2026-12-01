@@ -285,7 +285,8 @@
 |------|------|------|
 | 表情引擎 | LVGL 9 + EEUI | 13 个标准 GIF 槽位（快乐/聆听/说话/休息/错误/配网…），按需下载并缓存 |
 | 多屏支持 | 驱动注册制 | SPI TFT（ST7789）/ UART 串口屏 |
-| 启动菜单 | launcher | AI 聊天 / 游戏 / 电子书 / 对讲 / 设置，A·B 切换、BOOT 确认，12 秒超时默认进 AI |
+| 启动菜单 | launcher | AI 聊天 / 游戏 / 商店 / 电子书 / 对讲 / 设置，A·B 切换、BOOT 确认，12 秒超时默认进 AI |
+| 应用商店 | store.lua | 设备上直接浏览/下载/卸载游戏：封面卡片横滑，短按 BOOT 安装或开始，长按 B 卸载（预装游戏锁定）；开机只同步已装游戏，不再全量拉取 |
 | 设置页 | settings | WiFi 网络切换与关于信息，长按 BOOT 返回 |
 | 字幕显示 | TTS 节拍同步 | 识别文本与回答实时上屏，支持字级时间戳 |
 | 歌词显示 | lyric_line | 播放音乐时逐行歌词 |
@@ -297,7 +298,7 @@
 | 模块 | 功能 | 说明 |
 |------|------|------|
 | Lua 脚本 | Lua 5.4 | `lvgl/gpio/led/i2c/spi/uart/pwm/adc/ir/knob/http/json/storage/thread` 等模块，远程下发执行 |
-| 小游戏 | 单键 Lua 游戏 | SD 卡 `/sdcard/games`，无卡时回退 SPIFFS 并从服务端同步 |
+| 小游戏 | 单键 Lua 游戏 | SD 卡 `/sdcard/games`，无卡时回退 SPIFFS；出厂仅预装 4 款，其余在设备的应用商店里按需下载 |
 | 电子书 | Lua 阅读器 | SD 卡 `/sdcard/ebook`，支持安装与翻页 |
 | 对讲 | 设备间通话 | 好友列表、呼入振铃、双向音频中继、文字留言 |
 | 电量检测 | ADC | 板型配置 `battery_adc_gpio` 后生效，AI 可通过 `get_battery` 查询 |

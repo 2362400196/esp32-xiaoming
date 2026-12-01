@@ -806,6 +806,14 @@ def _register_routes(app: FastAPI) -> None:
     from src.infrastructure.routes.site import router as site_router
     app.include_router(site_router)
 
+    # 壁纸路由（服务端下发图片壁纸：/api/v1/wallpapers 管理接口 + /sdk/wallpapers 设备接口）
+    from src.infrastructure.routes.wallpaper import router as wallpaper_router
+    app.include_router(wallpaper_router)
+
+    # 天气路由（设备端天气应用取数：/sdk/weather，高德 + 体感/气压补算）
+    from src.infrastructure.routes.weather import router as weather_router
+    app.include_router(weather_router)
+
 
 def get_server_ips() -> list[str]:
     ips = []

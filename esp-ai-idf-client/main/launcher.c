@@ -24,12 +24,27 @@
 #include "game_mode.h"
 #include "intercom.h"
 #include "settings_mode.h"
+#include "weather_app.h"
 
 static const char *TAG = "launcher";
 
 #define LAUNCHER_TIMEOUT_US   (12LL * 1000 * 1000)
 #define LAUNCHER_POLL_MS      20
-#define LAUNCHER_CHOICE_COUNT 5
+#define LAUNCHER_CHOICE_COUNT 7
+
+/* 选中项名称（日志/调试用；原先是一串嵌套三元，加第 7 项后没法维护） */
+static const char *launcher_choice_name(int sel)
+{
+    switch (sel) {
+    case LAUNCHER_CHOICE_GAMES:    return "游戏";
+    case LAUNCHER_CHOICE_STORE:    return "应用商店";
+    case LAUNCHER_CHOICE_EBOOK:    return "电子书";
+    case LAUNCHER_CHOICE_INTERCOM: return "好友";
+    case LAUNCHER_CHOICE_SETTINGS: return "设置";
+    case LAUNCHER_CHOICE_WEATHER:  return "天气";
+    default:                       return "AI 聊天";
+    }
+}
 
 static volatile bool s_launcher_active = false;
 static volatile bool s_task_running = false;
@@ -66,7 +81,10 @@ static bool launcher_bind_prompt_dialog(void)
 
     int gpio = cfg->wake_button_gpio;
     int sel = 0;                                 // 0=确认 1=取消
-    bool boot_prev = gpio_get_level(gpio) == 0;  // 弹窗出现时已按住的键不算
+    /* 消抖：绑定码弹窗里抖动会把"短按切换选项"触发两次 */
+    keys_edge_t ebt;
+    keys_edge_init(&ebt, gpio);
+    bool boot_prev = keys_edge_down(&ebt);        // 弹窗出现时已按住的键不算
     int64_t press_us = 0;
     bool long_done = false;
     bool confirm = false;
@@ -86,7 +104,8 @@ static bool launcher_bind_prompt_dialog(void)
             ESP_LOGI(TAG, "绑定码已刷新：%s", shown_code);
         }
 
-        bool boot = gpio_get_level(gpio) == 0;
+        keys_edge_poll(&ebt);
+        bool boot = keys_edge_down(&ebt);
         int64_t now = esp_timer_get_time();
 
         if (boot && !boot_prev) {
@@ -131,7 +150,15 @@ int launcher_run(void)
     int gpio_a = cfg->volume_up_gpio;
     int gpio_b = cfg->volume_down_gpio;
     int gpio_boot = cfg->wake_button_gpio;
-    if (gpio_a < 0 || gpio_b < 0 || gpio_boot < 0) return LAUNCHER_CHOICE_AI;
+    if (gpio_a < 0 || gpio_b < 0 || gpio_boot < 0) {
+        /* 板型没配按键时静默 return 会让屏幕「一片空白」：
+           开机流程已把 AI 界面挂起，菜单又不创建，只剩 lv_scr_act() 底色。
+           新板型适配时最容易漏这一项，这里必须把原因打出来。 */
+        ESP_LOGE(TAG, "跳过开机菜单：板型按键未配置 (A=%d B=%d BOOT=%d)，"
+                      "请检查板型文件的 BOARD_BATTERY_KEYS",
+                 gpio_a, gpio_b, gpio_boot);
+        return LAUNCHER_CHOICE_AI;
+    }
 
     ESP_LOGI(TAG, "显示开机菜单（A/B 切换，BOOT 确认）");
     s_launcher_active = true;
@@ -149,11 +176,17 @@ int launcher_run(void)
     }
 
     int64_t start_us = esp_timer_get_time();
-    bool a_prev = false;
-    bool b_prev = false;
     int choice = LAUNCHER_CHOICE_AI;
     bool done = false;
     bool boot_block = false;   /* 未接弹窗期间的按键不落到菜单上 */
+
+    /* A/B 走统一消抖：机械抖动会被当成"又按了一下"，表现是一次按下翻两格 */
+    keys_edge_t ea, eb;
+    keys_edge_init(&ea, gpio_a);
+    keys_edge_init(&eb, gpio_b);
+    keys_edge_sync(&ea);
+    keys_edge_sync(&eb);
+    int64_t boot_confirm_us = 0;   /* 确认冷却：防止松手抖动触发二次确认 */
 
     while (!done) {
         /* 语音唤醒命中：菜单立刻让位给 AI 会话（主循环 handle_wakeup 发起） */
@@ -175,24 +208,20 @@ int launcher_run(void)
             return LAUNCHER_CHOICE_AI;
         }
 
-        bool a = gpio_get_level(gpio_a) == 0;
-        bool b = gpio_get_level(gpio_b) == 0;
+        int ev_a = keys_edge_poll(&ea);
+        int ev_b = keys_edge_poll(&eb);
 
         /* 未接来电/新消息弹窗 / OTA 升级页在前台时：菜单不抢焦点、不置顶、不响应按键，
            按键只用于关弹窗；升级结束或弹窗关闭后仍回到原来的菜单界面 */
         if (eeui_port_missed_call_visible() || eeui_port_msg_popup_visible() ||
             eeui_port_ota_visible()) {
             boot_block = true;
-            a_prev = a;
-            b_prev = b;
             vTaskDelay(pdMS_TO_TICKS(LAUNCHER_POLL_MS));
             continue;
         }
         /* 弹窗关闭时 BOOT 可能还按着：等松手，避免被当成确认 */
         if (boot_block) {
             if (gpio_get_level(gpio_boot) == 0) {
-                a_prev = a;
-                b_prev = b;
                 vTaskDelay(pdMS_TO_TICKS(LAUNCHER_POLL_MS));
                 continue;
             }
@@ -205,36 +234,47 @@ int launcher_run(void)
         if (device_bind_popup_pending(bind_code, sizeof(bind_code))) {
             ESP_LOGW(TAG, "收到绑定码 %s：弹窗提示用户绑定", bind_code);
             launcher_bind_prompt_dialog();
-            a_prev = gpio_get_level(gpio_a) == 0;
-            b_prev = gpio_get_level(gpio_b) == 0;
+            keys_edge_sync(&ea);
+            keys_edge_sync(&eb);
             continue;
         }
 
-        if (a && !a_prev) {
+        if (ev_a == KEYS_EDGE_PRESS) {
             /* A：下一个 */
             sel = (sel + 1) % LAUNCHER_CHOICE_COUNT;
             eeui_port_show_launcher(sel);
         }
-        if (b && !b_prev) {
+        if (ev_b == KEYS_EDGE_PRESS) {
             /* B：上一个 */
             sel = (sel + LAUNCHER_CHOICE_COUNT - 1) % LAUNCHER_CHOICE_COUNT;
             eeui_port_show_launcher(sel);
         }
-        a_prev = a;
-        b_prev = b;
 
         if (gpio_get_level(gpio_boot) == 0) {
-            /* 等松手，避免同一次按键再触发唤醒/长按逻辑 */
             int64_t press_us = esp_timer_get_time();
+            /* 确认冷却：短时间内的第二次"按下"视为同一次按键的抖动 */
+            if (boot_confirm_us != 0 && (press_us - boot_confirm_us) < 300 * 1000) {
+                vTaskDelay(pdMS_TO_TICKS(LAUNCHER_POLL_MS));
+                continue;
+            }
+            /* 等松手，避免同一次按键再触发唤醒/长按逻辑 */
             while (gpio_get_level(gpio_boot) == 0 &&
                    (esp_timer_get_time() - start_us) < LAUNCHER_TIMEOUT_US) {
                 vTaskDelay(pdMS_TO_TICKS(LAUNCHER_POLL_MS));
             }
-            ESP_LOGI(TAG, "BOOT 确认：%s",
-                     sel == LAUNCHER_CHOICE_GAMES ? "游戏"
-                     : (sel == LAUNCHER_CHOICE_EBOOK ? "电子书"
-                        : (sel == LAUNCHER_CHOICE_INTERCOM ? "好友"
-                           : (sel == LAUNCHER_CHOICE_SETTINGS ? "设置" : "AI 聊天"))));
+            /* 松手后再多等两个采样周期：机械抖动会让这里读到一瞬间的"松开"，
+               紧接着又变回按下，于是同一次按压被确认两次 */
+            for (int i = 0; i < 4; i++) {
+                vTaskDelay(pdMS_TO_TICKS(LAUNCHER_POLL_MS));
+                if (gpio_get_level(gpio_boot) == 0) {
+                    while (gpio_get_level(gpio_boot) == 0) {
+                        vTaskDelay(pdMS_TO_TICKS(LAUNCHER_POLL_MS));
+                    }
+                    i = 0;
+                }
+            }
+            boot_confirm_us = esp_timer_get_time();
+            ESP_LOGI(TAG, "BOOT 确认：%s", launcher_choice_name(sel));
             /* 松手后停一会儿：让 wakeup 任务在菜单期间采样到"已松开"，
                否则同一次按键会被当成菜单里的短按（会直接开始第一个游戏） */
             vTaskDelay(pdMS_TO_TICKS(150));
@@ -249,6 +289,8 @@ int launcher_run(void)
                 ESP_LOGW(TAG, "设备未绑定，拦截进入 AI 聊天，弹窗提示绑定码");
                 launcher_bind_prompt_dialog();
                 vTaskDelay(pdMS_TO_TICKS(150));
+                keys_edge_sync(&ea);
+                keys_edge_sync(&eb);
                 continue;
             }
             choice = sel;
@@ -272,6 +314,8 @@ int launcher_run(void)
     if (choice == LAUNCHER_CHOICE_AI) {
         keys_set_game_mode(false);
         eeui_port_set_ui_suspended(false);
+        /* 全屏应用期间跳过的 OTA 检查在这里补做（任务内部自带延时，非阻塞） */
+        websocket_trigger_ota_check();
     }
     return choice;
 }
@@ -288,6 +332,17 @@ static void launcher_entry_task(void *arg)
     if (choice == LAUNCHER_CHOICE_GAMES) {
         ESP_LOGI(TAG, "功能入口：游戏（内部栈）");
         game_mode_enter();
+    } else if (choice == LAUNCHER_CHOICE_STORE) {
+        ESP_LOGI(TAG, "功能入口：应用商店（内部栈）");
+        /* 注意：game_mode_enter_store() 内部是 game_mode_enter_file() →
+           lua_commands_start_file()，只是把 store.lua 投给 Lua 队列后**立即返回**，
+           并不会阻塞。所以这里千万不能再跟一句 launcher_open_async()：
+           那会在商店刚建好 2ms 后就把桌面画回去，把商店盖住
+           （现场表现：按 BOOT 菜单闪一下又回到桌面，像"点了没反应"）。
+           退出商店走长按 BOOT：此时 keys_in_game() 为 false，
+           wakeup 会调 game_mode_exit() + launcher_open_async()，
+           与游戏菜单（menu.lua）的退出路径完全一致。 */
+        game_mode_enter_store();
     } else if (choice == LAUNCHER_CHOICE_EBOOK) {
         ESP_LOGI(TAG, "功能入口：电子书（内部栈）");
         game_mode_enter_file(LAUNCHER_EBOOK_PATH);
@@ -299,6 +354,13 @@ static void launcher_entry_task(void *arg)
         settings_mode_enter();      /* 阻塞，长按 BOOT 退出 */
         s_task_running = false;
         launcher_open_async();      /* 退出设置后回到功能选择菜单 */
+        vTaskDelete(NULL);
+        return;
+    } else if (choice == LAUNCHER_CHOICE_WEATHER) {
+        ESP_LOGI(TAG, "功能入口：天气（内部栈）");
+        weather_app_enter();        /* 阻塞，长按 BOOT 退出 */
+        s_task_running = false;
+        launcher_open_async();      /* 退出天气后回到功能选择菜单 */
         vTaskDelete(NULL);
         return;
     }
@@ -322,6 +384,13 @@ static void launcher_async_task(void *arg)
         return;
     }
     if (!s_reopen_after_session) {
+        /* 兜底：菜单没显示起来时（如板型按键没配），launcher_run 会提前 return，
+           跳过了下面 283 行的解除挂起，ui_suspended 一直是 true →
+           display_show_emotion 被丢弃，屏幕停在空白底色（看着就是"一片白"）。
+           set_ui_suspended 是幂等的，正常路径重复调用无副作用。 */
+        keys_set_game_mode(false);
+        eeui_port_set_ui_suspended(false);
+        websocket_trigger_ota_check();   /* 补做全屏应用期间跳过的 OTA 检查 */
         /* 选「AI 聊天」：补一次待机渲染（开机期间 AI 界面被挂起，
            菜单关闭后需要恢复）。被语音唤醒打断时由会话接管，不覆盖界面。 */
         display_show_emotion("休息中");

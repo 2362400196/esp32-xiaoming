@@ -22,9 +22,16 @@ class SplitterWorkerMixin:
         pending = ""
         pending_seq = -1
         first_emitted = False
+        emitted_blocks = 0
+        emitted_chars = 0
+        exit_reason = "unknown"
         try:
             while True:
                 if self.cancel_event.is_set():
+                    exit_reason = "cancel_event"
+                    logger.warning(
+                        f"[Pipeline] Splitter 因取消退出，丢弃 pending {len(pending)}字: {pending[:40]}"
+                    )
                     return
 
                 seq_id, sentence = await self.queues.text.get()
@@ -32,8 +39,11 @@ class SplitterWorkerMixin:
                     if seq_id == -1 or sentence is None:
                         if pending:
                             await self.queues.audio.put((pending_seq, pending, pending))
+                            emitted_blocks += 1
+                            emitted_chars += len(pending)
                             pending = ""
                         await self.queues.audio.put((-1, None, None))
+                        exit_reason = "text_queue_end"
                         return
 
                     if not sentence.strip() or len(sentence.strip()) <= 1:
@@ -41,6 +51,8 @@ class SplitterWorkerMixin:
 
                     if not first_emitted:
                         await self.queues.audio.put((seq_id, sentence, sentence))
+                        emitted_blocks += 1
+                        emitted_chars += len(sentence)
                         first_emitted = True
                         continue
 
@@ -50,10 +62,17 @@ class SplitterWorkerMixin:
                     is_hard_stop = sentence[-1] in "。！？.!?"
                     if is_hard_stop or len(pending) >= self.MERGE_THRESHOLD:
                         await self.queues.audio.put((pending_seq, pending, pending))
+                        emitted_blocks += 1
+                        emitted_chars += len(pending)
                         pending = ""
                 finally:
                     self.queues.text.task_done()
         except asyncio.CancelledError:
-            pass
+            exit_reason = "cancelled"
         except Exception as e:
+            exit_reason = f"error: {e}"
             logger.error(f"[Pipeline] Splitter 任务异常: {e}")
+        finally:
+            logger.info(
+                f"[Pipeline] Splitter 退出({exit_reason})，转发 {emitted_blocks} 块/{emitted_chars}字 → TTS"
+            )

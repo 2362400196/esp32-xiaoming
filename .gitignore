@@ -74,3 +74,14 @@ yarn-error.log*
 # ========== vuepress-starter ==========
 node_modules/
 **/docs/.vuepress/.temp/
+
+# ========== 构建产物 / 临时文件（不入库） ==========
+# 多板型的独立构建目录（build_vox3 等历史上已入库，此处只挡新增的构建产物）
+esp-ai-idf-client/build_b28/
+esp-ai-idf-client/build_preview/
+esp-ai-idf-client/build_vox3/
+esp-ai-web/.tmp-esbuild/
+.tmp-build/
+.tmp-*
+tmp_shots/
+tmpn8qbdlki/

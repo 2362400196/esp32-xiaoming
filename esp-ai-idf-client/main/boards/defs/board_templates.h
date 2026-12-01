@@ -124,7 +124,9 @@ static const es8311_config_t ES8311_CFG = {
     .display_bl       = -1, \
     .display_i2c_sda  = -1, \
     .display_i2c_scl  = -1, \
-    .display_i2c_addr = 0
+    .display_i2c_addr = 0, \
+    .display_invert   = false, \
+    .display_spi_mhz  = 0
 
 /** ST7789 SPI LCD 240x240（常见 1.54 寸屏），无背光控制（BCLK 需接 3V3 常亮） */
 #define BOARD_DISPLAY_ST7789_240(cs, dc, clk, mosi) \
@@ -144,7 +146,34 @@ static const es8311_config_t ES8311_CFG = {
     .display_bl       = bl, \
     .display_i2c_sda  = -1, \
     .display_i2c_scl  = -1, \
-    .display_i2c_addr = 0
+    .display_i2c_addr = 0, \
+    .display_invert   = true, \
+    .display_spi_mhz  = 80
+
+/**
+ * ST7789 SPI LCD 240x320（常见 2.8 寸 IPS）+ 背光控制
+ *
+ * @param invert true: 发 INVON（IPS 屏多为反相面板，不反相就是负片）；
+ *               false: 普通 TN 屏
+ *
+ * 竖屏使用（宽 240 / 高 320），与 240x240 的 UI 代码通过 s_screen_height 自适应。
+ */
+#define BOARD_DISPLAY_ST7789_240X320_BL(cs, dc, clk, mosi, bl, invert) \
+    .display_type     = DISPLAY_TYPE_LCD_ST7789, \
+    .display_width    = 240, \
+    .display_height   = 320, \
+    .display_spi_host = SPI_HOST_2, \
+    .display_spi_cs   = cs, \
+    .display_spi_dc   = dc, \
+    .display_spi_clk  = clk, \
+    .display_spi_mosi = mosi, \
+    .display_rst      = -1, \
+    .display_bl       = bl, \
+    .display_i2c_sda  = -1, \
+    .display_i2c_scl  = -1, \
+    .display_i2c_addr = 0, \
+    .display_invert   = invert, \
+    .display_spi_mhz  = 40
 
 /** ILI9341 SPI LCD 320x240（常见 2.4/2.8 寸屏） */
 #define BOARD_DISPLAY_ILI9341_320X240(cs, dc, clk, mosi) \
@@ -160,7 +189,9 @@ static const es8311_config_t ES8311_CFG = {
     .display_bl       = -1, \
     .display_i2c_sda  = -1, \
     .display_i2c_scl  = -1, \
-    .display_i2c_addr = 0
+    .display_i2c_addr = 0, \
+    .display_invert   = true, \
+    .display_spi_mhz  = 80
 
 /** SSD1306 I2C OLED 128x64 */
 #define BOARD_DISPLAY_SSD1306_128X64(sda, scl) \
@@ -176,7 +207,9 @@ static const es8311_config_t ES8311_CFG = {
     .display_bl       = -1, \
     .display_i2c_sda  = sda, \
     .display_i2c_scl  = scl, \
-    .display_i2c_addr = 0x3C
+    .display_i2c_addr = 0x3C, \
+    .display_invert   = false, \
+    .display_spi_mhz  = 0
 
 // ==================== 电池与本地按键宏 ====================
 

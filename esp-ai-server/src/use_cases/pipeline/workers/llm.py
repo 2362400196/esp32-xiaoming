@@ -51,7 +51,14 @@ class LlmWorkerMixin:
                     # 避免"哈哈，"这类称呼片段浪费句数预算导致回复被截断。
                     # fed_chars>0 保证首句始终送入 TTS，避免单句超长时整轮静音
                     if self._hard_sentence_count >= self.max_sentences or (fed_chars > 0 and fed_chars + len(sentence) > self.MAX_CHARS):
-                        logger.debug(f"[Pipeline] 超过回复上限，丢弃后续片段: {sentence[:30]}...")
+                        # 这里是唯一会"静默丢掉已生成文本"的地方：一旦触发，
+                        # 故事/长回答会稳定地在同一处断尾（LLM 全文在、设备只听到前半段）。
+                        # 所以必须是 WARNING，且把触发原因和实际阈值打出来。
+                        logger.warning(
+                            f"[Pipeline] 丢弃后续片段（超回复上限）: 硬句数={self._hard_sentence_count}"
+                            f"/{self.max_sentences} 已入队={fed_chars}字 本片={len(sentence)}字"
+                            f"/MAX_CHARS={self.MAX_CHARS} → {sentence[:30]}..."
+                        )
                         continue
                     await self.queues.text.put((seq_id, sentence))
                     logger.debug(f"[Pipeline] 句子 #{seq_id} 入 text_queue: {sentence[:50]}...")
@@ -81,7 +88,10 @@ class LlmWorkerMixin:
                 _llm_input = getattr(llm, "last_prompt_tokens", 0) or 0
                 _llm_cache_hit = getattr(llm, "last_cache_hit_tokens", 0) or 0
                 self.billing.add_llm(output_tokens=_llm_tokens, input_tokens=_llm_input, cache_hit_tokens=_llm_cache_hit)
-            logger.info(f"[Pipeline] LLM 结束，共 {seq_id} 句，full_text={len(full_text)}字符")
+            logger.info(
+                f"[Pipeline] LLM 结束，共 {seq_id} 句，full_text={len(full_text)}字符，"
+                f"入队 {fed_chars}字符（差 {len(full_text) - fed_chars} 字未送 TTS）"
+            )
 
         memory_enabled = True
         if self.user_config and getattr(self.user_config, "llm_memory_enabled", None) is not None:

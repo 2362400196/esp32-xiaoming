@@ -83,6 +83,46 @@ static bool game_http_fetch_to_file(const char *url, const char *path, int expec
     return ok;
 }
 
+/* 本机已安装的游戏 id（store.lua 维护的 installed.json），拼成 "a,b,c"。
+ * 文件不存在（没进过商店的老设备）时返回空串：服务端按全量下发，
+ * 行为与新增商店前一致，不会因为升级固件把已有游戏清掉。 */
+static void game_installed_csv(const char *dir, char *out, size_t out_len)
+{
+    out[0] = '\0';
+    char path[96];
+    snprintf(path, sizeof(path), "%s/installed.json", dir);
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) return;
+    char buf[1024];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    cJSON *root = cJSON_Parse(buf);
+    if (root == NULL) return;
+    cJSON *arr = cJSON_GetObjectItem(root, "installed");
+    if (cJSON_IsArray(arr)) {
+        size_t used = 0;
+        cJSON *it = NULL;
+        cJSON_ArrayForEach(it, arr) {
+            if (!cJSON_IsString(it) || it->valuestring[0] == '\0') continue;
+            const char *id = it->valuestring;
+            /* 只接受 id 字符集，防注入额外 query 参数 */
+            bool safe = true;
+            for (const char *c = id; *c; c++) {
+                if (!((*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '_')) {
+                    safe = false;
+                    break;
+                }
+            }
+            if (!safe) continue;
+            int need = snprintf(out + used, out_len - used, used ? ",%s" : "%s", id);
+            if (need < 0 || (size_t)need >= out_len - used) break;
+            used += (size_t)need;
+        }
+    }
+    cJSON_Delete(root);
+}
+
 /* 同步目标目录：SD 卡上已有游戏就更新 SD（设备优先跑 SD 上的脚本），
  * 否则写内置存储。以前 SD 有菜单就直接跳过整个同步，服务端后来对
  * menu.lua / 游戏脚本的修正永远到不了 SD 卡，设备会一直跑旧脚本
@@ -110,8 +150,12 @@ int game_sync_run_once(void)
     }
     const char *dir = game_sync_dir();
 
-    char url[192];
-    snprintf(url, sizeof(url), "%s/api/v1/plugins/games/content/lua/index.json", base);
+    char url[640];
+    char csv[512];
+    game_installed_csv(dir, csv, sizeof(csv));
+    /* 带 installed 时服务端只下发菜单 + 已装游戏，开机不再拉整个商店 */
+    snprintf(url, sizeof(url), "%s/api/v1/plugins/games/content/lua/index.json%s%s",
+             base, csv[0] ? "?installed=" : "", csv);
     size_t n = 0;
     uint8_t *idx = gif_downloader_fetch_url(url, &n);
     if (idx == NULL || n == 0) {
@@ -266,6 +310,38 @@ void game_mode_enter(void)
         return;
     }
     game_mode_enter_file(menu);
+}
+
+/* 商店脚本位置：与游戏同一目录（SD 卡优先，其次内置存储） */
+static const char *game_store_path(void)
+{
+    struct stat st;
+    if (stat(GAME_SD_DIR "/store.lua", &st) == 0) {
+        return GAME_SD_DIR "/store.lua";
+    }
+    if (stat(GAME_SPIFFS_DIR "/store.lua", &st) == 0) {
+        return GAME_SPIFFS_DIR "/store.lua";
+    }
+    return NULL;
+}
+
+void game_mode_enter_store(void)
+{
+    const char *store = game_store_path();
+    if (store == NULL) {
+        /* 开机同步还没跑完（或首次升级到带商店的固件）：现场补一次 */
+        ESP_LOGW(TAG, "未找到 store.lua，先同步一次");
+        game_sync_start();
+        game_sync_wait();
+        store = game_store_path();
+    }
+    if (store == NULL) {
+        ESP_LOGE(TAG, "应用商店不可用：store.lua 未同步成功");
+        keys_set_game_mode(false);
+        eeui_port_set_ui_suspended(false);
+        return;
+    }
+    game_mode_enter_file(store);
 }
 
 void game_mode_enter_file(const char *path)

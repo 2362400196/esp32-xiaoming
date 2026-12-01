@@ -1,9 +1,11 @@
 -- 接礼物：A 键切换 3 个接球位，接住掉落的礼物盒
+-- 画面：夜空渐变 + 星点 + 银河；篮子有编织纹，礼物盒带丝带高光
 local lvgl = require("lvgl")
 local keys = require("keys")
 local sound = require("sound")
 local delay = require("delay")
 local system = require("system")
+local kit = require("gamekit")
 
 local W = lvgl.disp_hor_res()
 local H = lvgl.disp_ver_res()
@@ -28,55 +30,22 @@ local GUY = {
 local root = lvgl.obj(lvgl.scr_act())
 lvgl.obj_set_pos(root, 0, 0)
 lvgl.obj_set_size(root, W, H)
-lvgl.set_style_bg_color(root, lvgl.color_hex(0x182634))
+lvgl.set_style_bg_color(root, lvgl.color_hex(0x101C2A))
 lvgl.set_style_bg_opa(root, 255)
 lvgl.set_style_radius(root, 0)
+lvgl.set_style_pad_all(root, 0)
 
+-- 这两个名字保留，游戏其余部分大量用到，内部转给 gamekit
 local function rect(parent, x, y, w, h, color, radius)
-    local o = lvgl.obj(parent)
-    lvgl.obj_set_pos(o, x, y)
-    lvgl.obj_set_size(o, w, h)
-    lvgl.set_style_bg_color(o, lvgl.color_hex(color))
-    lvgl.set_style_bg_opa(o, 255)
-    lvgl.set_style_radius(o, radius or 0)
-    return o
+    return kit.box(parent, x, y, w, h, color, radius or 0)
 end
+local sprite = kit.sprite
 
-local function sprite(parent, rows, color, cell)
-    cell = cell or CELL
-    local cols = string.len(rows[1])
-    local w = math.floor(cols * cell)
-    local h = math.floor(#rows * cell)
-    local c = lvgl.obj(parent)
-    lvgl.obj_set_pos(c, 0, 0)
-    lvgl.obj_set_size(c, w, h)
-    lvgl.set_style_bg_opa(c, 0)
-    lvgl.set_style_radius(c, 0)
-    for r = 1, #rows do
-        local line = rows[r]
-        local i = 1
-        while i <= cols do
-            local s = string.find(line, "X", i, true)
-            if not s then break end
-            local e = s
-            while e + 1 <= cols and string.sub(line, e + 1, e + 1) == "X" do
-                e = e + 1
-            end
-            local x0 = math.floor((s - 1) * cell)
-            local x1 = math.floor(e * cell)
-            local y0 = math.floor((r - 1) * cell)
-            local y1 = math.floor(r * cell)
-            local px = lvgl.obj(c)
-            lvgl.obj_set_pos(px, x0, y0)
-            lvgl.obj_set_size(px, x1 - x0, y1 - y0)
-            lvgl.set_style_bg_color(px, lvgl.color_hex(color))
-            lvgl.set_style_bg_opa(px, 255)
-            lvgl.set_style_radius(px, 0)
-            i = e + 1
-        end
-    end
-    return c, w, h
-end
+-- ── 夜空：渐变 + 星点 + 一条淡淡的银河 ───────────────
+kit.grad(root, 0, 0, W, GROUND, 0x0B1826, 0x28435F, 12)
+kit.dots(root, 30, 3, W - 4, 6, GROUND - 40, 0xE8F1FA, 1, 150, 4477)
+kit.box(root, -20, 30, 130, 40, 0x2E4C6D, 20, 26)     -- 银河（很淡）
+kit.box(root, 90, 96, 170, 46, 0x35567A, 24, 20)
 
 -- 云朵（圆角色块，简单但看得出来）
 local function cloud(x, y, w, h)
@@ -86,10 +55,11 @@ end
 cloud(20, 44, 46, 16)
 cloud(150, 70, 54, 18)
 
--- 地面
-rect(root, 0, GROUND, W, H - GROUND, 0x20303C)
+-- 地面：夜色草地，分两层做出厚度
+rect(root, 0, GROUND, W, H - GROUND, 0x1E3524)
+rect(root, 0, GROUND, W, 3, 0x2F7D5A)
 for i = 1, 6 do
-    rect(root, i * 38 - 12, GROUND - 4, 3, 4, 0x2F7D5A)
+    rect(root, i * 38 - 12, GROUND - 5, 2, 5, 0x2F7D5A, 1)
 end
 
 local hud = lvgl.label(root)
@@ -110,19 +80,34 @@ local BASKET_W = 40
 local BASKET_H = 24
 local BASKET_Y = GROUND - BASKET_H - 4
 
--- 篮子（1 个，整体移动）
+-- 篮子（1 个，整体移动）：柳编纹理 + 内壁暗部 + 两侧提手
 local basket = lvgl.obj(root)
 lvgl.obj_set_size(basket, BASKET_W, BASKET_H)
 lvgl.set_style_bg_opa(basket, 0)
-rect(basket, 0, 6, BASKET_W, BASKET_H - 6, 0xD39A3D, 3)
-rect(basket, 3, 9, BASKET_W - 6, BASKET_H - 12, 0x8A5C1E, 2)
+rect(basket, 0, 6, BASKET_W, BASKET_H - 6, 0xD39A3D, 4)
+rect(basket, 3, 9, BASKET_W - 6, BASKET_H - 12, 0x8A5C1E, 3)
+-- 编织横纹：两条浅色线，立刻不像一块纯色板
+rect(basket, 3, 13, BASKET_W - 6, 2, 0xC98A2E, 0)
+rect(basket, 3, 19, BASKET_W - 6, 2, 0xC98A2E, 0)
+-- 口沿高光
+rect(basket, 2, 6, BASKET_W - 4, 3, 0xEFC06A, 1)
 rect(basket, 4, 0, 4, 10, 0xD39A3D, 2)
 rect(basket, BASKET_W - 8, 0, 4, 10, 0xD39A3D, 2)
 lvgl.obj_set_pos(basket, 0, BASKET_Y)
 
 -- 接礼者（跟在篮子后面，篮子会挡住下半身）
 local guy, GW, GH = sprite(root, GUY, 0xF2C9A0)
+local guy_sh = kit.shadow(root, 0, GROUND - 3, GW + 6, 70)
 lvgl.obj_set_pos(guy, -100, BASKET_Y)
+
+-- 角色 + 脚下投影一起摆位（阴影固定在角色中心，不随上下轻微摆动）。
+-- 必须定义在 guy/guy_sh 之后：Lua 的 upvalue 要求局部变量已声明，
+-- 写在前面会变成访问全局 nil。
+local function place_guy(lane, bob)
+    local x = LANES[lane] - math.floor(GW / 2)
+    lvgl.obj_set_pos(guy, x, BASKET_Y - 10 + (bob or 0))
+    lvgl.obj_set_pos(guy_sh, x + math.floor(GW / 2) - 3, GROUND - 3)
+end
 
 -- 礼物盒（容器 + 盒身 + 丝带 + 蝴蝶结）
 local function make_gift()
@@ -168,6 +153,9 @@ while keys.game() do
 end
 lvgl.obj_del(intro)
 
+-- 等开始那一按松开：catch 里 A 是切接球位，多读一次就会多跳一格
+kit.ready(900)
+
 -- 游戏结束弹框：A 重新开始 / 短按 BOOT 返回菜单
 local function game_over(info)
     sound.play("over")
@@ -211,7 +199,7 @@ local function run()
     local tick = 0
 
     lvgl.obj_set_pos(basket, LANES[lane] - math.floor(BASKET_W / 2), BASKET_Y)
-    lvgl.obj_set_pos(guy, LANES[lane] - math.floor(GW / 2), BASKET_Y - 10)
+    place_guy(lane, 0)
     for i = 1, #gifts do
         gifts[i].active = false
         gifts[i].checked = false
@@ -220,7 +208,7 @@ local function run()
     lvgl.label_set_text(hud, "得分 0   生命 3")
 
     while keys.game() do
-        local k = keys.poll()
+        local k = kit.poll(55)
         if k == "L" then return false end
 
         if dead then
@@ -229,7 +217,7 @@ local function run()
             if k == "a" then
                 lane = lane % 3 + 1
                 lvgl.obj_set_pos(basket, LANES[lane] - math.floor(BASKET_W / 2), BASKET_Y)
-                lvgl.obj_set_pos(guy, LANES[lane] - math.floor(GW / 2), BASKET_Y - 10)
+                place_guy(lane, 0)
             end
 
             -- 生成礼物（时间越久间隔越短）
@@ -284,7 +272,7 @@ local function run()
         tick = tick + 1
         local bob = 0
         if tick % 20 < 10 then bob = 1 end
-        lvgl.obj_set_pos(guy, LANES[lane] - math.floor(GW / 2), BASKET_Y - 10 + bob)
+        place_guy(lane, bob)
 
         delay.delay_ms(20)
     end
@@ -293,7 +281,7 @@ end
 
 while keys.game() do
     if not run() then break end
-    lvgl.label_set_text(tip, "A=切换  B=减速  短按BOOT返回")
+    kit.ready(900)
 end
 
 lvgl.obj_del(root)

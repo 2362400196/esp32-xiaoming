@@ -10,6 +10,7 @@
 #include "launcher.h"
 #include "settings_mode.h"
 #include "ui_theme.h"
+#include "ui_wallpaper.h"
 #include "intercom.h"
 #include "game_mode.h"
 #include "wifi_store.h"
@@ -270,6 +271,11 @@ void app_main(void)
     esp_log_level_set("game_mode", ESP_LOG_INFO);  // 游戏同步/菜单（无 SD 卡内置存储同步）
     esp_log_level_set("sdcard", ESP_LOG_INFO);     // SD 卡挂载/目录
     esp_log_level_set("settings", ESP_LOG_INFO);   // 设置页进入/退出、WiFi 列表（排查设置页重启）
+    esp_log_level_set("wallpaper", ESP_LOG_INFO);  // 壁纸配置恢复/缓存命中/图片尺寸（排查开机无壁纸）
+    // 天气页：外观切换（天光色/太阳月亮坐标/遮罩浓度）与取数结果。
+    // 之前漏了这一行，TAG="weather" 全被全局 WARN 压掉，天光模型跑起来
+    // 串口一片空白，既没法确认太阳在哪、也看不到取天气失败的重试。
+    esp_log_level_set("weather", ESP_LOG_INFO);
 #ifdef CONFIG_LOG_LEVEL_DEBUG
     esp_log_level_set("cmd_lyric", ESP_LOG_DEBUG);
     esp_log_level_set("websocket", ESP_LOG_DEBUG);
@@ -291,6 +297,8 @@ void app_main(void)
 
     // 读取上次选择的配色主题（深色薄荷青 / 米白浅色 / 纯黑极简）
     ui_theme_init();
+    // 读取上次选择的壁纸（跟随主题 / 深空 / 极夜蓝 …）
+    ui_wallpaper_init();
 
     // 生成并保存设备ID（基于WiFi MAC地址）
     {
@@ -491,6 +499,9 @@ void app_main(void)
 
     // 无 SD 卡板型：开机联网后把游戏脚本同步到内置 SPIFFS 存储（有卡则跳过）
     game_sync_start();
+
+    // 服务端壁纸：等 WebSocket 建连后拉清单 + 下载当前选中的那张（后台任务，不阻塞）
+    ui_wallpaper_sync_start();
 
     // 初始化音频（使用 wakeup 创建的共享麦克风句柄）
     ESP_LOGI(TAG, "audio_init 前剩余堆: %d bytes (内部)",

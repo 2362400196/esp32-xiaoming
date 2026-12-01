@@ -6,6 +6,7 @@ local lvgl = require("lvgl")
 local keys = require("keys")
 local delay = require("delay")
 local sound = require("sound")
+local kit = require("gamekit")
 
 local W = lvgl.disp_hor_res()
 local H = lvgl.disp_ver_res()
@@ -35,12 +36,19 @@ local function box(x, y, w, h, color, radius, bw, bc)
     return o
 end
 
--- 天空 / 云 / 草地
+-- 天空：上蓝下浅，近地平线带一点暖白
+kit.grad(root, 0, 0, W, GROUND, 0x6FC3EC, 0xE8F6FD, 14)
+
+-- 云 / 草地
 box(20, 34, 34, 10, 0xFFFFFF, 5)
 box(34, 26, 22, 10, 0xFFFFFF, 5)
 box(150, 52, 30, 9, 0xFFFFFF, 4)
 box(0, GROUND, W, H - GROUND, 0x6AB04C, 0)
 box(0, GROUND, W, 4, 0x4E8A38, 0)
+for i = 0, 11 do
+    box(i * 21 + (i % 2) * 5, GROUND - 5, 2, 6, 0x58A03E, 1)
+    box(i * 21 + 6, GROUND - 3, 2, 4, 0x76BC56, 1)
+end
 
 -- 弹弓
 box(30, 170, 5, 34, 0x8B5A2B, 2)
@@ -138,6 +146,10 @@ end
 
 -- ---------- 结束 / 重开 ----------
 local panel = nil
+-- 射完一只鸟后，如果 B 还按着，不能立刻给下一只蓄力（否则一松手就是满力发射）。
+-- 必须声明在 reset() 之前：Lua 的 upvalue 只认已经声明过的局部变量，
+-- 写在后面会变成全局变量，reset 里那次赋值就丢了。
+local need_release_b = false
 
 local function game_over(info)
     sound.play("over")
@@ -181,6 +193,8 @@ local function reset()
     clear_level()
     build_level()
     update_hud()
+    kit.ready(700)
+    need_release_b = false
 end
 
 -- ---------- 瞄准 ----------
@@ -266,7 +280,7 @@ while keys.game() do
         if k then reset() end
         delay.delay_ms(40)
     else
-        local k = keys.poll()
+        local k = kit.poll(70)
         if k == "L" then break end
 
         if k == "a" and not charging then
@@ -276,7 +290,9 @@ while keys.game() do
             update_aim()
         end
 
-        if keys.down_b() then
+        if need_release_b then
+            if not keys.down_b() then need_release_b = false end
+        elseif kit.down_b() then
             charging = true
             power = math.min(1, power + 0.025)
             update_aim()
@@ -286,6 +302,7 @@ while keys.game() do
             local rad = math.rad(angle)
             local v = 250 * p
             power = 0
+            need_release_b = true
             update_aim()
             sound.play("jump")
             local res = flight(math.cos(rad) * v, -math.sin(rad) * v)

@@ -32,7 +32,11 @@ static const char *TAG = "lua_rt";
 /* ==================== 内部常量 ==================== */
 
 #define LUA_RUNTIME_MAX_MODULES     32
-#define LUA_RUNTIME_MAX_SCRIPT_SIZE (16 * 1024)
+/* 脚本大小上限：只用来挡住误投的巨型文件（例如把 .bin 当脚本执行）。
+   Lua 走 luaL_dofile() 分块读取，不按此值预分配缓冲区，所以放宽不会增加
+   常驻内存。原值 16KB 太小：store.lua 18941B、xiangqi.lua 21262B 都会被
+   直接拒掉，现场只看到 "invalid script size: N bytes"、屏幕一片空白。 */
+#define LUA_RUNTIME_MAX_SCRIPT_SIZE (64 * 1024)
 #define LUA_RUNTIME_DEFAULT_TIMEOUT 60000
 
 /* ==================== 执行上下文 ==================== */
@@ -94,6 +98,60 @@ size_t lua_runtime_get_module_count(void)
 }
 
 /* ==================== 内部辅助函数 ==================== */
+
+/*[[ 把脚本所在目录塞到 package.path 最前面，让 require 能找到同目录的 .lua 模块。
+
+    为什么必须有：Lua 默认 package.path 是编译期的 LUA_PATH_DEFAULT，在 ESP-IDF 上
+    只是 "./?.lua" 之类，而进程 CWD 是 "/"。游戏脚本放在 /sdcard/games/ 或
+    /spiffs/games/，于是 require("gamekit") 会去找 /gamekit.lua、./gamekit.lua，
+    全都找不到，返回一长串 "no file ..." 的错误 —— 游戏第一行就挂。
+
+    之前没暴露是因为所有 require 的目标（lvgl/keys/sound/system/…）都是
+    luaL_requiref 预注册的 C 模块，走 package.loaded 直接命中，不经过文件搜索器。
+    gamekit.lua 是第一个真正的"文件模块"。
+
+    做法：path = "<脚本目录>?.lua;" .. 原 path，只加一项，不影响别处。 ]]
+*/
+static void lua_push_script_dir_to_path(lua_State *L, const char *script_path)
+{
+    if (!L || !script_path || !script_path[0]) {
+        return;
+    }
+
+    /* 取最后一个路径分隔符（同时兼容 / 和 \） */
+    const char *sep = strrchr(script_path, '/');
+    const char *bsep = strrchr(script_path, '\\');
+    if (!sep || (bsep && bsep > sep)) {
+        sep = bsep;
+    }
+    if (!sep) {
+        return;                     /* 纯文件名，没有目录可加 */
+    }
+
+    size_t dir_len = (size_t)(sep - script_path) + 1;   /* 含结尾分隔符 */
+
+    char prefix[192];
+    if (dir_len + sizeof("?.lua;") > sizeof(prefix)) {
+        ESP_LOGW(TAG, "脚本路径过长，跳过 package.path 注入: %s", script_path);
+        return;
+    }
+    memcpy(prefix, script_path, dir_len);
+    memcpy(prefix + dir_len, "?.lua;", sizeof("?.lua;"));   /* 含结尾 '\0' */
+
+    lua_getglobal(L, "package");
+    if (!lua_istable(L, -1)) {
+        lua_pop(L, 1);              /* 没有 package 库（裁剪版）时直接放弃 */
+        return;
+    }
+    lua_getfield(L, -1, "path");
+    const char *old_path = lua_tostring(L, -1);
+
+    /* new = prefix .. old ；old 为空时补 "./?.lua" 保证 require 仍能工作 */
+    lua_pushfstring(L, "%s%s", prefix,
+                    (old_path && old_path[0]) ? old_path : "./?.lua");
+    lua_setfield(L, -3, "path");    /* package.path = new（弹出 new） */
+    lua_pop(L, 2);                  /* 弹出 package 与旧的 path */
+}
 
 static void load_registered_modules(lua_State *L)
 {
@@ -465,6 +523,9 @@ esp_err_t lua_runtime_run_file(const char *path,
 
     /* 设置超时钩子 */
     lua_sethook(L, lua_timeout_hook, LUA_MASKCOUNT, 10);
+
+    /* 让至少 require 指向脚本同目录：gamekit.lua 这类"文件模块"靠这句才找得到 */
+    lua_push_script_dir_to_path(L, path);
 
     /* 执行文件 */
     int status = luaL_dofile(L, path);

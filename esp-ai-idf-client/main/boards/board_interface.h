@@ -185,6 +185,12 @@ typedef struct {
     int display_i2c_scl;            // -1 无效
     int display_i2c_addr;           // I2C 地址
 
+    // 面板颜色反相（IPS 屏常见：不发 INVON 就显示成负片，白底变黑底）
+    // true = 发 INVON 打开反相；false = 发 INVOFF（普通 TN 屏）
+    bool display_invert;
+    // SPI 像素时钟（MHz）。0 = 默认 80MHz；面包板飞线/大屏建议 40MHz 更稳
+    int display_spi_mhz;
+
     // ==================== 电池与本地按键（可选）====================
     int battery_adc_gpio;           // 电池电压检测 ADC 引脚（-1 = 无）
     float battery_divider_ratio;    // 分压比：Vbat = Vadc * ratio（0 表示按 2.0 处理）

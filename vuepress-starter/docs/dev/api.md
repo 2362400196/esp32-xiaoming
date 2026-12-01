@@ -333,10 +333,48 @@ POST `/api/v1/skills` 请求体：
 |------|------|------|
 | `/api/v1/plugins/frontend-pages` | GET | 已注册的插件页面清单（导航用）|
 | `/api/v1/plugins/{name}/frontend/{path}` | GET | 插件前端静态文件 |
-| `/api/v1/plugins/{name}/content/{path}` | GET | 插件内容资源 |
+| `/api/v1/plugins/{name}/content/{path}` | GET | 插件内容资源；games 插件另有 `lua/store.json`（应用商店目录）和 `lua/index.json?installed=a,b`（只下发菜单 + 已装游戏）|
 | `/api/v1/plugins/{name}/tools` | GET | 插件工具（仅 `name` / `description`）|
 | `/api/v1/plugins/theme.css` | GET | 插件注入的主题样式 |
 | `/api/v1/plugins/{name}/exec` | POST | 插件前端调用后端能力 |
+
+### 游戏应用商店（games 插件）
+
+设备上的「商店」入口直接调用这两个接口，不需要登录态（内网设备 HTTP 直连）。
+
+**商店目录** `GET /api/v1/plugins/games/content/lua/store.json`
+
+```json
+{
+  "version": 1,
+  "preinstalled": ["flappy", "stack", "whack", "snake"],
+  "items": [
+    {
+      "id": "flappy",
+      "title": "像素小鸟",
+      "desc": "按一下扇一次翅膀，别撞上水管",
+      "tag": "动作",
+      "size": 48614,
+      "preinstalled": true,
+      "files": [
+        {"name": "flappy.lua", "size": 10982},
+        {"name": "cover_flappy.bin", "size": 37632}
+      ]
+    }
+  ]
+}
+```
+
+上架/下架只改 `src/plugins/games/store.json`：`games` 里删掉一条即下架（已装设备不受影响），
+新增一条且 `lua/` 下存在同名 `.lua` 即上架。`preinstalled` 决定设备端「不允许卸载」的名单。
+
+**按需同步清单** `GET /api/v1/plugins/games/content/lua/index.json?installed=flappy,stack`
+
+| 参数 | 说明 |
+|------|------|
+| `installed` | 设备已安装的游戏 id（逗号分隔）。传了只下发 `menu.lua`/`store.lua` + 这些游戏的文件；不传返回全量（兼容没有商店的旧固件）|
+
+设备开机同步一次，之后装/卸游戏只影响下次同步的下发内容，不会重复下载已存在的同名同大小文件。
 
 ### 插件市场
 

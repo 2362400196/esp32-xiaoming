@@ -34,8 +34,9 @@ typedef struct {
     int gpio;
     float delta;
     const char *name;
-    int raw;
-    int stable_cnt;
+    int raw;            /* 上一次原始电平 */
+    int stable_cnt;     /* 连续一致采样数 */
+    int stable_level;   /* 消抖后的稳定电平：0=按下 1=松开（边沿只认它的变化） */
     bool pressed;
     bool long_sent;
     int64_t next_repeat_ms;
@@ -48,6 +49,18 @@ static bool s_volume_dirty;
 static volatile bool s_game_mode;
 static volatile bool s_in_game;
 static QueueHandle_t s_event_q;
+/*
+ * 输入抑制窗口：进入游戏 / 重开一局后置位，直到【所有按键都已松开】才解除。
+ *
+ * 解决的正是"按 A 开始游戏，手指还没松开"这一类问题：
+ *   - jump.lua 用 keys.down() 读电平，按 A 开始后立刻进入蓄力，
+ *     松手瞬间就跳出去，短蓄力必然掉坑里 —— 一局没开始就没了。
+ *   - 松手时的机械抖动会被当成第二次"按下"，于是游戏第一帧就收到一个
+ *     多出来的 'a'（dino 立刻起跳、whack 直接判错）。
+ * 抑制期间：不投递任何新事件、down()/down_b() 一律返回 false。
+ * 状态机本身照常更新，所以解除抑制后按键状态是准的。
+ */
+static volatile bool s_suppress;
 
 void keys_set_game_mode(bool on)
 {
@@ -56,12 +69,16 @@ void keys_set_game_mode(bool on)
         xQueueReset(s_event_q);
     }
     if (on) {
-        // 进入游戏模式时清理按下状态，避免残留的长按连发
+        /* 进入游戏模式时清理按下状态，避免残留的长按连发；
+           同时开一段抑制窗口：长按 BOOT 进来的手指还按着，不能算游戏输入 */
+        s_suppress = true;
         for (int i = 0; i < s_key_count; i++) {
             s_keys[i].pressed = false;
         }
+    } else {
+        s_suppress = false;
     }
-    ESP_LOGI(TAG, "游戏按键模式: %s", on ? "开启" : "关闭");
+    ESP_LOGI(TAG, "游戏按键模式: %s", on ? "开启（抑制中，松开后生效）" : "关闭");
 }
 
 bool keys_game_mode_active(void)
@@ -72,6 +89,19 @@ bool keys_game_mode_active(void)
 void keys_set_in_game(bool on)
 {
     s_in_game = on;
+    if (on) {
+        /* 每局开始/重开都重新开抑制窗口：把上一局残留的事件丢掉，
+           并屏蔽"上一局按下的那个键"延续到新一局。 */
+        s_suppress = true;
+        if (s_event_q) {
+            xQueueReset(s_event_q);
+        }
+        for (int i = 0; i < s_key_count; i++) {
+            s_keys[i].pressed = false;
+            s_keys[i].long_sent = false;
+        }
+        ESP_LOGI(TAG, "进入游戏：抑制输入直到按键松开");
+    }
 }
 
 bool keys_in_game(void)
@@ -94,11 +124,27 @@ char keys_poll_event(void)
     return xQueueReceive(s_event_q, &ev, 0) == pdTRUE ? ev : 0;
 }
 
+void keys_flush_events(void)
+{
+    if (s_event_q) {
+        xQueueReset(s_event_q);
+    }
+}
+
+bool keys_input_suppressed(void)
+{
+    return s_suppress;
+}
+
 bool keys_a_down(void)
 {
+    if (s_suppress) {
+        return false;
+    }
     for (int i = 0; i < s_key_count; i++) {
         if (s_keys[i].event == 'a') {
-            return gpio_get_level(s_keys[i].gpio) == 0;
+            /* 用消抖后的按下状态：蓄力/转向类玩法读原始电平会在抖动时闪断 */
+            return s_keys[i].pressed;
         }
     }
     return false;
@@ -106,12 +152,61 @@ bool keys_a_down(void)
 
 bool keys_b_down(void)
 {
+    if (s_suppress) {
+        return false;
+    }
     for (int i = 0; i < s_key_count; i++) {
         if (s_keys[i].event == 'b') {
-            return gpio_get_level(s_keys[i].gpio) == 0;
+            return s_keys[i].pressed;
         }
     }
     return false;
+}
+
+/* ==================== 消抖边沿读取 ==================== */
+
+void keys_edge_init(keys_edge_t *e, int gpio)
+{
+    if (!e) return;
+    e->gpio = gpio;
+    e->cnt = 0;
+    e->inited = (gpio >= 0);
+    e->stable = e->inited ? gpio_get_level(gpio) : 1;
+    e->raw = e->stable;
+}
+
+void keys_edge_sync(keys_edge_t *e)
+{
+    if (!e || e->gpio < 0) return;
+    e->stable = gpio_get_level(e->gpio);
+    e->raw = e->stable;
+    e->cnt = 0;
+}
+
+int keys_edge_poll(keys_edge_t *e)
+{
+    if (!e || e->gpio < 0) return KEYS_EDGE_NONE;
+
+    int level = gpio_get_level(e->gpio);
+    if (level != e->raw) {
+        /* 原始电平变了：重新计数，不立刻认账 */
+        e->raw = level;
+        e->cnt = 0;
+        return KEYS_EDGE_NONE;
+    }
+    if (e->cnt < KEYS_EDGE_STABLE) {
+        e->cnt++;
+        if (e->cnt == KEYS_EDGE_STABLE && level != e->stable) {
+            e->stable = level;
+            return (level == 0) ? KEYS_EDGE_PRESS : KEYS_EDGE_RELEASE;
+        }
+    }
+    return KEYS_EDGE_NONE;
+}
+
+bool keys_edge_down(const keys_edge_t *e)
+{
+    return e && e->gpio >= 0 && e->stable == 0;
 }
 
 /* BOOT 是否被 UI 占用（统一判断，wakeup 与各界面共用）。
@@ -179,6 +274,21 @@ static void keys_task(void *arg)
             }
         }
 
+        /* 抑制窗口解除条件：所有按键都已物理松开 */
+        if (s_suppress) {
+            bool all_up = true;
+            for (int i = 0; i < s_key_count; i++) {
+                if (gpio_get_level(s_keys[i].gpio) == 0) {
+                    all_up = false;
+                    break;
+                }
+            }
+            if (all_up) {
+                s_suppress = false;
+                ESP_LOGI(TAG, "输入抑制解除（按键已全部松开）");
+            }
+        }
+
         for (int i = 0; i < s_key_count; i++) {
             volume_key_t *k = &s_keys[i];
             int level = gpio_get_level(k->gpio);
@@ -186,51 +296,70 @@ static void keys_task(void *arg)
             if (level != k->raw) {
                 k->raw = level;
                 k->stable_cnt = 0;
-                now = esp_timer_get_time() / 1000;
-            } else if (k->stable_cnt < KEY_DEBOUNCE_CNT) {
+                continue;               /* 电平刚变，还没稳定够，本次不判定 */
+            }
+            if (k->stable_cnt < KEY_DEBOUNCE_CNT) {
                 k->stable_cnt++;
-                if (k->stable_cnt == KEY_DEBOUNCE_CNT) {
-                    now = esp_timer_get_time() / 1000;
-                    if (level == 0) {
-                        /* A/B 按下沿同样立即恢复熄屏亮度（先于各种界面逻辑） */
-                        power_manager_notify_user_activity();
-                    }
-                    if (popup) {
-                        k->pressed = false;
+            }
+            if (k->stable_cnt < KEY_DEBOUNCE_CNT) {
+                continue;               /* 连续一致采样数不足，继续等 */
+            }
+
+            /* 稳定了。只有"稳定电平发生变化"才算真边沿。
+               以前用 level != k->raw 判定，松手抖动会让计数反复清零，
+               最后稳定回按下态时又发一次 press —— 一次按压变成两次事件，
+               游戏第一帧就凭空多出一个按键（dino 立刻起跳、whack 直接判错）。*/
+            if (level == k->stable_level) {
+                if (!popup && !s_game_mode && k->pressed && level == 0 && now >= k->next_repeat_ms) {
+                    volume_step(k->delta);
+                    k->next_repeat_ms = now + KEY_REPEAT_PERIOD;
+                } else if (!popup && s_game_mode && !s_suppress && k->pressed && level == 0
+                           && !k->long_sent && now >= k->next_repeat_ms) {
+                    /* 游戏模式：B 长按 800ms 产生 'l' 事件（返回游戏菜单） */
+                    if (k->event == 'b' && s_event_q) {
+                        char ev = 'l';
                         k->long_sent = true;
-                    } else if (s_game_mode) {
-                        // 游戏模式：按键只产生事件供 Lua 读取，不调音量
-                        k->pressed = (level == 0);
-                        if (level == 0) {
-                            k->long_sent = false;
-                            k->next_repeat_ms = now + KEY_GAME_LONG_MS;
-                            if (s_event_q) {
-                                xQueueSend(s_event_q, &k->event, 0);
-                            }
-                        }
-                    } else if (level == 0) {
-                        volume_step(k->delta);
-                        k->pressed = true;
-                        k->next_repeat_ms = now + KEY_REPEAT_DELAY;
-                    } else if (k->pressed) {
-                        k->pressed = false;
-                        if (s_volume_dirty) {
-                            save_volume(audio_get_volume());
-                            s_volume_dirty = false;
-                        }
+                        xQueueSend(s_event_q, &ev, 0);
                     }
                 }
-            } else if (!popup && !s_game_mode && k->pressed && level == 0 && now >= k->next_repeat_ms) {
-                volume_step(k->delta);
-                k->next_repeat_ms = now + KEY_REPEAT_PERIOD;
-            } else if (!popup && s_game_mode && k->pressed && level == 0 && !k->long_sent
-                       && now >= k->next_repeat_ms) {
-                // 游戏模式：B 长按 800ms 产生 'l' 事件（返回游戏菜单）
-                if (k->event == 'b' && s_event_q) {
-                    char ev = 'l';
+                continue;
+            }
+
+            k->stable_level = level;
+            now = esp_timer_get_time() / 1000;
+
+            if (level == 0) {
+                /* 按下沿：先恢复熄屏亮度，任何界面一致 */
+                power_manager_notify_user_activity();
+                if (popup) {
+                    k->pressed = false;
                     k->long_sent = true;
-                    xQueueSend(s_event_q, &ev, 0);
+                } else if (s_game_mode) {
+                    k->long_sent = false;
+                    k->next_repeat_ms = now + KEY_GAME_LONG_MS;
+                    if (s_suppress) {
+                        /* 抑制期间按下：只记状态，不产生事件。
+                           全部松开解除抑制后这一按也不会补发。 */
+                        k->pressed = false;
+                    } else {
+                        k->pressed = true;
+                        if (s_event_q) {
+                            xQueueSend(s_event_q, &k->event, 0);
+                        }
+                    }
+                } else {
+                    volume_step(k->delta);
+                    k->pressed = true;
+                    k->next_repeat_ms = now + KEY_REPEAT_DELAY;
                 }
+            } else {
+                /* 松开沿 */
+                if (k->pressed && !s_game_mode && s_volume_dirty) {
+                    save_volume(audio_get_volume());
+                    s_volume_dirty = false;
+                }
+                k->pressed = false;
+                k->long_sent = false;
             }
         }
 
@@ -252,6 +381,7 @@ void keys_init(void)
             .delta = VOLUME_STEP,
             .name = "A",
             .raw = 1,
+            .stable_level = 1,      /* 上电时按键是松开的，别把 0 当成"已按下" */
             .event = 'a',
         };
     }
@@ -261,6 +391,7 @@ void keys_init(void)
             .delta = -VOLUME_STEP,
             .name = "B",
             .raw = 1,
+            .stable_level = 1,
             .event = 'b',
         };
     }

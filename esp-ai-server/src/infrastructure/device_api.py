@@ -1428,10 +1428,22 @@ def firmware_type_from_signature_or_filename(sig: dict, filename: str) -> str:
     return firmware_type_from_filename(filename)
 
 
+def _normalize_board(name: str) -> str:
+    """板卡名归一化：只用字母数字，分隔符统一成下划线并转小写。
+
+    两边取名口径不同，必须归一化后再比：
+      - 固件签名里的 board 来自板型 def 文件名（esp32s3_breadboard_2_8_lcd）；
+      - 设备 OTA 上报的是 board_config_t.name（esp32s3_breadboard_2.8_lcd）。
+    同一个板子只因「点 vs 下划线」写法不同就匹配不到槽位，会回退到别的板型固件，
+    表现为「开机一直在检测升级」。
+    """
+    return re.sub(r"[^0-9a-zA-Z]+", "_", (name or "").strip()).strip("_").lower()
+
+
 def firmware_board(m: dict) -> str:
-    """固件所属板卡名（取自内嵌签名 board=xxx）；老固件无此标识返回空串。"""
+    """固件所属板卡名（取自内嵌签名 board=xxx，已归一化）；老固件无此标识返回空串。"""
     sig = m.get("fw_sig") or {}
-    return (sig.get("board") or m.get("fw_board") or "").strip()
+    return _normalize_board(sig.get("board") or m.get("fw_board") or "")
 
 
 def firmware_slot_key(m: dict, filename: str) -> str:
@@ -1500,7 +1512,8 @@ def get_active_firmware(fw_type: Optional[str] = None, board: Optional[str] = No
     if not candidates:
         return None
 
-    board = (board or "").strip()
+    # 设备上报的板名与固件签名里的板名写法可能不同（点/下划线），统一归一化后再比
+    board = _normalize_board(board)
     chosen = None
     if board:
         # 1) 板卡 + 类型完全匹配
@@ -1941,7 +1954,7 @@ async def sdk_query_new_ota(
     prov_norm = prov_type.strip().lower()
     matched_fw_type = prov_norm if prov_norm in ("ble", "wifi") else None
     # 板卡名：设备上报优先；老固件不上报时用 bin_id 反查登记过的固件所属板卡
-    matched_board = board.strip() or pick_slot_for_bin(bin_id).get("board", "")
+    matched_board = _normalize_board(board.strip() or pick_slot_for_bin(bin_id).get("board", ""))
     active = get_active_firmware(matched_fw_type, matched_board)
     active_bin_id = (active or {}).get("bin_id", "")
     active_bin_url = (active or {}).get("download_url", "")

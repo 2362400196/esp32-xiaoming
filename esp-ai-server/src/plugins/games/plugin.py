@@ -44,7 +44,7 @@ BULK_CHUNK_BYTES = 4000  # 书籍等大文件：贴近上限，减少往返次�
 MAX_UPLOAD_BYTES = 16 * 1024
 NAME_RE = re.compile(r"^[a-z0-9_]{1,24}$")
 # Windows 保留名 + 设备菜单自身文件
-RESERVED_NAMES = {"menu", "titles"} | {f"com{i}" for i in range(1, 10)} | {
+RESERVED_NAMES = {"menu", "titles", "store"} | {f"com{i}" for i in range(1, 10)} | {
     f"lpt{i}" for i in range(1, 10)
 } | {"con", "prn", "aux", "nul"}
 ALLOWED_MODULES = {"lvgl", "keys", "delay", "system", "storage", "sound"}
@@ -115,10 +115,14 @@ def _save_index(data: dict) -> None:
     os.replace(tmp, _index_path())
 
 
+# lua/ 目录里不是游戏的脚本：菜单、商店、中文名映射、游戏公共库
+NON_GAME_SCRIPTS = {"menu", "store", "titles", "gamekit"}
+
+
 def _builtin_names() -> set[str]:
     if not LUA_DIR.is_dir():
         return set()
-    return {f.stem for f in LUA_DIR.glob("*.lua") if f.name != "menu.lua"}
+    return {f.stem for f in LUA_DIR.glob("*.lua") if f.stem not in NON_GAME_SCRIPTS}
 
 
 def _split_chunks(content: str, limit: int = CHUNK_BYTES) -> list[str]:
@@ -179,7 +183,7 @@ def _all_games() -> list[dict]:
     """内置 + 上传，统一结构。"""
     items: list[dict] = []
     for f in sorted(LUA_DIR.glob("*.lua")):
-        if f.name == "menu.lua":
+        if f.stem in NON_GAME_SCRIPTS:
             continue
         name = f.stem
         items.append({

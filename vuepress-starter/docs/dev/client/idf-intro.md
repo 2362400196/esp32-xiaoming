@@ -191,11 +191,11 @@ main/
 │   ├── eeui_port.h              # EEUI C 接口声明
 │   ├── gif_downloader.cpp       # 表情 GIF 下载器 + 本地缓存
 │   ├── ui_theme.c               # 配色与主题
-│   ├── launcher.c               # 开机功能选择菜单（AI/游戏/电子书/对讲/设置）
+│   ├── launcher.c               # 开机功能选择菜单（AI/游戏/商店/电子书/对讲/设置）
 │   ├── settings_mode.c          # 设置页（WiFi 网络 / 关于）
-│   ├── game_mode.c              # 游戏模式（A/B 键改作游戏键）
+│   ├── game_mode.c              # 游戏模式（A/B 键改作游戏键；含商店入口与按需同步）
 │   ├── emos/                    # 内置表情 GIF 与 C 数组
-│   ├── assets/                  # 启动菜单图标、二维码图
+│   ├── assets/                  # 启动菜单图标（含商店图标）、二维码图
 │   └── fonts/                   # 中文点阵字体（16/22px）
 │
 ├── 指令系统 ★

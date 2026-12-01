@@ -32,6 +32,11 @@
 #define ACTIVE_BOARD_CONFIG (&BOARD_CONFIG)
 #endif
 
+#ifdef CONFIG_BOARD_ESP32S3_BREADBOARD_2_8_LCD
+#include "boards/defs/esp32s3_breadboard_2_8_lcd.h"
+#define ACTIVE_BOARD_CONFIG (&BOARD_CONFIG)
+#endif
+
 #ifndef ACTIVE_BOARD_CONFIG
 #error "未选择板型，请在 menuconfig → 选择开发板型号 中设置"
 #endif

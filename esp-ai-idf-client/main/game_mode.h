@@ -15,6 +15,11 @@ extern "C" {
  */
 bool game_mode_active(void);
 void game_mode_enter(void);
+/**
+ * 进入应用商店：跑 store.lua（浏览商店目录、下载/卸载游戏）。
+ * 和游戏菜单共用「游戏模式」的按键与 UI 挂起机制，退出方式同样是长按 BOOT。
+ */
+void game_mode_enter_store(void);
 /** 进入游戏模式并直接运行指定 Lua 文件（服务端指定玩某个游戏时用） */
 void game_mode_enter_file(const char *path);
 void game_mode_exit(void);

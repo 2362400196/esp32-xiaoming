@@ -179,6 +179,23 @@ class StructuredLogger:
 _loggers: dict[str, StructuredLogger] = {}
 
 
+def _bind_to_base(lg: StructuredLogger, base: StructuredLogger) -> None:
+    """把子 logger 的 handler 指向 base（esp_ai）的 handler。
+
+    背景：业务代码统一用 get_logger(__name__)，每个模块名都会 new 一个
+    StructuredLogger。旧实现只给 "esp_ai" 挂 RotatingFileHandler，子 logger
+    (propagate=False) 只有自己的 console handler —— 结果是**所有业务日志
+    只打到控制台、从不落盘**，logs/esp_ai.log 里只有启动那几行，出问题
+    （如"故事讲一半停"）时完全无法回溯。
+    """
+    target = lg.logger
+    target.handlers.clear()
+    for h in base.logger.handlers:
+        target.addHandler(h)
+    target.setLevel(base.logger.level)
+    target.propagate = False
+
+
 def setup_logging(
     level: LogLevel = LogLevel.INFO,
     log_format: str = "console",
@@ -196,6 +213,12 @@ def setup_logging(
     )
     _loggers["esp_ai"] = logger
 
+    # setup_logging 之前就创建过的子 logger（模块顶层 get_logger）要重新绑定，
+    # 否则它们的 handler 还是旧的 console-only，业务日志依旧不落盘。
+    for _name, _lg in list(_loggers.items()):
+        if _name != "esp_ai":
+            _bind_to_base(_lg, logger)
+
     _root = logging.getLogger()
     if _root.handlers:
         _root.handlers.clear()
@@ -206,7 +229,11 @@ def setup_logging(
 
 def get_logger(name: str = "esp_ai") -> StructuredLogger:
     if name not in _loggers:
-        _loggers[name] = StructuredLogger(name=name)
+        lg = StructuredLogger(name=name)
+        base = _loggers.get("esp_ai")
+        if base is not None and base is not lg:
+            _bind_to_base(lg, base)
+        _loggers[name] = lg
     return _loggers[name]
 
 

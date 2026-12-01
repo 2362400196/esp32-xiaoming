@@ -7,6 +7,7 @@
 #include <stdio.h>
 
 #include "ui_theme.h"
+#include "ui_wallpaper.h"
 
 /* ---------- 内部工具 ---------- */
 
@@ -56,8 +57,9 @@ lv_obj_t *uik_screen(lv_obj_t *parent)
     lv_obj_remove_style_all(scr);
     lv_obj_set_pos(scr, 0, 0);
     lv_obj_set_size(scr, UIK_W, UIK_H);
-    lv_obj_set_style_bg_color(scr, lv_color_hex(ui_theme_palette()->bg), 0);
-    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+    /* 底色走壁纸（"跟随主题"时退化为主题 bg 纯色），渐变由 LVGL 直接绘制，
+       不额外占内存；列表行/卡片仍是主题色，任何壁纸下对比度都成立 */
+    ui_wallpaper_apply(scr);
     lv_obj_set_style_radius(scr, 0, 0);
     lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
     return scr;
@@ -253,11 +255,29 @@ void uik_status_update(uik_status_t *st, int wifi_strength, bool srv_online,
 
 /* ---------- 列表行 ---------- */
 
+/* "返回"行左侧板里的 ‹ 箭头：用折线画，不依赖字库里有没有 ‹ 这个字形。
+   点坐标相对底板（28x28），静态存储——lv_line 只保存指针不拷贝。 */
+static const lv_point_precise_t s_back_arrow_pts[] = {
+    {18, 8}, {11, 14}, {18, 20},
+};
+
+static void back_arrow_color(lv_obj_t *plate, uint32_t color)
+{
+    if (!plate || !lv_obj_is_valid(plate)) return;
+    for (uint32_t i = 1; i < lv_obj_get_child_count(plate); i++) {
+        lv_obj_t *ch = lv_obj_get_child(plate, i);
+        if (ch && lv_obj_is_valid(ch)) {
+            lv_obj_set_style_line_color(ch, lv_color_hex(color), 0);
+        }
+    }
+}
+
 lv_obj_t *uik_row(lv_obj_t *parent, int x, int y, int w, int h,
                   const char *mono, const char *title, const char *value,
                   uik_row_style_t style, bool selected)
 {
     const ui_palette_t *p = ui_theme_palette();
+    const bool is_back = (style == UIK_ROW_BACK);
 
     lv_obj_t *row = lv_obj_create(parent);
     lv_obj_remove_style_all(row);
@@ -283,7 +303,16 @@ lv_obj_t *uik_row(lv_obj_t *parent, int x, int y, int w, int h,
     lv_obj_clear_flag(plate, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_t *plate_lbl = uik_label(plate, "", p->accent, &font_puhui_16_4,
                                     0, 3, 28, LV_TEXT_ALIGN_CENTER);
-    if (mono && mono[0]) {
+    if (is_back) {
+        /* 返回行：底板照旧，内容换成箭头 —— 与其它行同构，风格一致 */
+        lv_obj_add_flag(plate_lbl, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_t *ln = lv_line_create(plate);
+        lv_line_set_points(ln, s_back_arrow_pts, 3);
+        lv_obj_set_style_line_width(ln, 2, 0);
+        lv_obj_set_style_line_rounded(ln, true, 0);
+        lv_obj_set_style_line_color(ln, lv_color_hex(p->accent), 0);
+        text_x = 48;
+    } else if (mono && mono[0]) {
         lv_label_set_text(plate_lbl, mono);
         text_x = 48;
     } else {
@@ -296,11 +325,16 @@ lv_obj_t *uik_row(lv_obj_t *parent, int x, int y, int w, int h,
     else if (value && value[0]) tw -= 58;
     lv_obj_t *t = uik_label(row, title ? title : "", p->text, &font_puhui_16_4,
                             text_x, (h - 20) / 2, tw, LV_TEXT_ALIGN_LEFT);
+    /* 高度钉死一行：不设高度时 LV_LABEL_LONG_DOT 会先折行再裁切，
+       长 WiFi 名会变成"两行、第二行被切一半"（现场截图就是这样） */
+    lv_obj_set_height(t, 20);
     lv_label_set_long_mode(t, LV_LABEL_LONG_DOT);
 
     /* 4 右值 */
-    uik_label(row, value ? value : "", p->dim, &font_puhui_16_4,
-              w - 66, (h - 20) / 2, 56, LV_TEXT_ALIGN_RIGHT);
+    lv_obj_t *v = uik_label(row, value ? value : "", p->dim, &font_puhui_16_4,
+                            w - 66, (h - 20) / 2, 56, LV_TEXT_ALIGN_RIGHT);
+    lv_obj_set_height(v, 20);
+    lv_label_set_long_mode(v, LV_LABEL_LONG_DOT);
 
     /* 5 箭头 */
     uik_label(row, style == UIK_ROW_ACTION ? ">" : "", p->dim,
@@ -308,6 +342,21 @@ lv_obj_t *uik_row(lv_obj_t *parent, int x, int y, int w, int h,
 
     uik_row_set(row, title, value, selected, style == UIK_ROW_DANGER);
     return row;
+}
+
+void uik_row_title_marquee(lv_obj_t *row, bool enable)
+{
+    if (!row || !lv_obj_is_valid(row)) return;
+    lv_obj_t *t = lv_obj_get_child(row, 2);
+    if (!t || !lv_obj_is_valid(t)) return;
+
+    if (!enable) {
+        lv_label_set_long_mode(t, LV_LABEL_LONG_DOT);
+        return;
+    }
+    /* 循环滚动：宽度固定（uik_row 已设），只在文字真的超宽时才会动 */
+    lv_label_set_long_mode(t, LV_LABEL_LONG_SCROLL_CIRCULAR);
+    lv_obj_set_style_anim_duration(t, 8000, 0);   /* 一圈 8s，慢一点好读 */
 }
 
 void uik_row_set(lv_obj_t *row, const char *title, const char *value,
@@ -336,11 +385,11 @@ void uik_row_set(lv_obj_t *row, const char *title, const char *value,
     if (plate && !lv_obj_has_flag(plate, LV_OBJ_FLAG_HIDDEN)) {
         uint32_t plate_bg = danger ? p->track
                                    : (selected ? p->accent : p->accent_bg);
+        uint32_t plate_fg = danger ? p->danger
+                                   : (selected ? p->on_accent : p->accent);
         lv_obj_set_style_bg_color(plate, lv_color_hex(plate_bg), 0);
-        if (plate_lbl) {
-            lv_obj_set_style_text_color(plate_lbl,
-                lv_color_hex(danger ? p->danger : (selected ? p->on_accent : p->accent)), 0);
-        }
+        if (plate_lbl) lv_obj_set_style_text_color(plate_lbl, lv_color_hex(plate_fg), 0);
+        back_arrow_color(plate, plate_fg);   /* 返回行的箭头跟着同一语义色 */
     }
     if (t) {
         if (title) lv_label_set_text(t, title);

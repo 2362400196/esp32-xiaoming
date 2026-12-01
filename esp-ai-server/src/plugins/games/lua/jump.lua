@@ -1,13 +1,14 @@
 -- 跳一跳：按住 A 蓄力，松开跳到下一个平台
+-- 版式：夜空渐变 + 远山剪影 + 星点；平台有草皮/土壤分层和草叶；角色带脚下投影
 local lvgl = require("lvgl")
 local keys = require("keys")
 local sound = require("sound")
 local delay = require("delay")
 local system = require("system")
+local kit = require("gamekit")
 
 local W = lvgl.disp_hor_res()
 local H = lvgl.disp_ver_res()
-local CELL = 2
 local GROUND = H - 46
 
 local GUY_STAND = {
@@ -40,110 +41,85 @@ local GUY_JUMP = {
 local root = lvgl.obj(lvgl.scr_act())
 lvgl.obj_set_pos(root, 0, 0)
 lvgl.obj_set_size(root, W, H)
-lvgl.set_style_bg_color(root, lvgl.color_hex(0x1B2A3A))
+lvgl.set_style_bg_color(root, lvgl.color_hex(0x0E1B2E))
 lvgl.set_style_bg_opa(root, 255)
 lvgl.set_style_radius(root, 0)
+lvgl.set_style_pad_all(root, 0)
 
-local function rect(parent, x, y, w, h, color, radius)
-    local o = lvgl.obj(parent)
-    lvgl.obj_set_pos(o, x, y)
-    lvgl.obj_set_size(o, w, h)
-    lvgl.set_style_bg_color(o, lvgl.color_hex(color))
-    lvgl.set_style_bg_opa(o, 255)
-    lvgl.set_style_radius(o, radius or 0)
+-- ── 背景：竖向渐变的夜空 ──────────────────────────────
+kit.grad(root, 0, 0, W, GROUND, 0x0A1524, 0x33506E, 14)
+
+-- 星星：只在天空上半部，靠 seed 固定，不会每帧乱跳
+local stars = kit.dots(root, 26, 4, W - 6, 8, 110, 0xDFE9F5, 1, 190, 8891)
+
+-- 远山：两层剪影，用大圆角块叠出起伏，比三角形更软
+do
+    local back = kit.box(root, -30, GROUND - 74, W + 60, 90, 0x22344B, 90)
+    local front = kit.box(root, -60, GROUND - 52, W + 120, 80, 0x1A2A3C, 80)
+    -- 山顶一点点月光描边
+    kit.box(root, 18, GROUND - 66, 52, 3, 0x3D5875, 2, 120)
+    kit.box(root, 150, GROUND - 48, 60, 3, 0x3D5875, 2, 90)
+    local _ = { back, front }
+end
+
+-- 月亮
+kit.box(root, W - 62, 30, 26, 26, 0xF4EFD5, 13, 235)
+kit.box(root, W - 68, 26, 20, 20, 0x0A1524, 10, 255)   -- 咬出月牙
+kit.box(root, W - 58, 34, 6, 6, 0xFFFDF0, 3, 120)      -- 一点点辉光
+
+-- ── HUD ───────────────────────────────────────────────
+local hud = kit.text(root, 10, 7, "步数 0", 0xFFD166, "puhui", nil, nil, 0x000000)
+
+-- ── 平台：草皮 / 土壤分层 + 草叶 + 边缘阴影 ─────────
+-- 每个平台 7 个对象。跑远了的平台必须回收，否则对象无限增长会拖慢帧率。
+local function make_platform(x, w)
+    local o = {}
+    o.grass = kit.box(root, x, GROUND, w, 9, 0x4FA85A, 3)
+    o.grass_hi = kit.box(root, x + 2, GROUND + 1, math.max(2, w - 4), 3, 0x86D98C, 2, 140)
+    o.soil = kit.box(root, x, GROUND + 9, w, H - GROUND - 9, 0x6A4A30, 0)
+    o.soil_dk = kit.box(root, x, GROUND + 9, w, 3, 0x4A3320, 0)      -- 草土交界的暗缝
+    o.stone1 = kit.box(root, x + 7, GROUND + 18, 5, 4, 0x543A25, 1, 210)
+    o.stone2 = kit.box(root, x + math.max(9, w - 15), GROUND + 26, 6, 4, 0x543A25, 1, 210)
+    -- 草叶：三根小竖条，平台宽时多一根
+    o.leaf = kit.box(root, x + math.floor(w * 0.28), GROUND - 4, 2, 5, 0x63C06C, 1)
     return o
 end
 
-local function sprite(parent, rows, color, cell)
-    cell = cell or CELL
-    local cols = string.len(rows[1])
-    local w = math.floor(cols * cell)
-    local h = math.floor(#rows * cell)
-    local c = lvgl.obj(parent)
-    lvgl.obj_set_pos(c, 0, 0)
-    lvgl.obj_set_size(c, w, h)
-    lvgl.set_style_bg_opa(c, 0)
-    lvgl.set_style_radius(c, 0)
-    for r = 1, #rows do
-        local line = rows[r]
-        local i = 1
-        while i <= cols do
-            local s = string.find(line, "X", i, true)
-            if not s then break end
-            local e = s
-            while e + 1 <= cols and string.sub(line, e + 1, e + 1) == "X" do
-                e = e + 1
-            end
-            local x0 = math.floor((s - 1) * cell)
-            local x1 = math.floor(e * cell)
-            local y0 = math.floor((r - 1) * cell)
-            local y1 = math.floor(r * cell)
-            local px = lvgl.obj(c)
-            lvgl.obj_set_pos(px, x0, y0)
-            lvgl.obj_set_size(px, x1 - x0, y1 - y0)
-            lvgl.set_style_bg_color(px, lvgl.color_hex(color))
-            lvgl.set_style_bg_opa(px, 255)
-            lvgl.set_style_radius(px, 0)
-            i = e + 1
-        end
-    end
-    return c, w, h
+local plat_pairs = {}   -- 与 plats 同下标，回收时一起删
+
+local function free_platform(o)
+    lvgl.obj_del(o.grass)
+    lvgl.obj_del(o.grass_hi)
+    lvgl.obj_del(o.soil)
+    lvgl.obj_del(o.soil_dk)
+    lvgl.obj_del(o.stone1)
+    lvgl.obj_del(o.stone2)
+    lvgl.obj_del(o.leaf)
 end
 
--- 远景云
-rect(root, 24, 40, 44, 14, 0x2A3D50, 7)
-rect(root, 40, 34, 26, 14, 0x2A3D50, 7)
-rect(root, 150, 66, 52, 16, 0x2A3D50, 8)
+-- 蓄力条（默认藏起来）
+local bar_bg = kit.box(root, 40, H - 34, 160, 9, 0x22384F, 4, 220)
+local bar_fill = kit.box(root, 42, H - 32, 0, 5, 0x35E0A1, 3)
+local bar_tip = kit.box(root, 40, H - 46, 160, 1, 0x33506E, 0, 0)
+lvgl.obj_set_pos(bar_bg, -400, 0)
+lvgl.obj_set_pos(bar_fill, -400, 0)
 
--- 平台（草地 + 土块 + 石子）
-local function make_platform(x, w)
-    local objs = {}
-    objs[1] = rect(root, x, GROUND, w, 10, 0x4CAF50, 2)
-    objs[2] = rect(root, x, GROUND + 10, w, H - GROUND - 10, 0x7A5230)
-    objs[3] = rect(root, x + 8, GROUND + 16, 5, 4, 0x5E3E24)
-    objs[4] = rect(root, x + w - 14, GROUND + 20, 6, 4, 0x5E3E24)
-    return objs
-end
-
-local hud = lvgl.label(root)
-lvgl.obj_set_pos(hud, 10, 6)
-lvgl.set_style_text_font(hud, "puhui")
-lvgl.set_style_text_color(hud, lvgl.color_hex(0xFFD166))
-lvgl.label_set_text(hud, "步数 0")
-
-local tip = lvgl.label(root)
-lvgl.obj_set_pos(tip, 8, H - 18)
-lvgl.set_style_text_font(tip, "puhui")
-lvgl.set_style_text_color(tip, lvgl.color_hex(0x8899A6))
-lvgl.label_set_text(tip, "按住 A 蓄力，松开起跳")
-
--- 蓄力条
-local bar_bg = rect(root, 40, H - 34, 160, 8, 0x33455A, 4)
-local bar = rect(root, 41, H - 33, 0, 6, 0x00E5A0, 3)
-lvgl.obj_set_pos(bar_bg, -300, 0)
-lvgl.obj_set_pos(bar, -300, 0)
-
-local guy_a, GW, GH = sprite(root, GUY_STAND, 0xF2C9A0)
-local guy_b = sprite(root, GUY_JUMP, 0xF2C9A0)
+-- 角色：站立 / 跳跃两帧 + 脚下投影
+local guy_a, GW, GH = kit.sprite(root, GUY_STAND, 0xF2C9A0)
+local guy_b = kit.sprite(root, GUY_JUMP, 0xF2C9A0)
+local guy_sh = kit.shadow(root, 0, 0, GW + 10, 70)
 lvgl.obj_set_pos(guy_a, -100, 0)
 lvgl.obj_set_pos(guy_b, -100, 0)
+lvgl.obj_set_pos(guy_sh, -100, 0)
 
--- 玩法说明
-local intro = rect(root, 6, 46, W - 12, 138, 0x22384A, 4)
-local it = lvgl.label(intro)
-lvgl.obj_set_pos(it, 10, 8)
-lvgl.obj_set_size(it, W - 40, 96)
-lvgl.label_set_text(it, "跳一跳\n按住 A 蓄力，松开起跳\n蓄力越久跳得越远\n掉下去就结束")
-lvgl.set_style_text_font(it, "puhui")
-lvgl.set_style_text_color(it, lvgl.color_hex(0xFFFFFF))
-local ib = lvgl.label(intro)
-lvgl.obj_set_pos(ib, 10, 112)
-lvgl.label_set_text(ib, "按 A 开始")
-lvgl.set_style_text_font(ib, "puhui")
-lvgl.set_style_text_color(ib, lvgl.color_hex(0x00E5A0))
+-- ── 玩法说明 ─────────────────────────────────────────
+local intro = kit.modal(root, W, H, W - 24, 140, 0x14243A, 12)
+local it = kit.text(intro.panel, 12, 12, "跳一跳", 0xFFFFFF, "puhui22", nil, nil, 0x000000)
+local id = kit.text(intro.panel, 12, 42, "按住 A 蓄力，松开起跳\n蓄力越久跳得越远\n掉下去就结束", 0xC6D8EA, "puhui")
+local ib = kit.text(intro.panel, 12, 106, "松开 A 开始", 0x35E0A1, "puhui", nil, nil, 0x000000)
 
 while keys.game() do
-    local k = keys.poll()
+    local k = kit.poll()
     if k == "L" then
         lvgl.obj_del(root)
         return
@@ -151,50 +127,39 @@ while keys.game() do
     if k == "a" then break end
     delay.delay_ms(40)
 end
-lvgl.obj_del(intro)
+lvgl.obj_del(intro.root)
 
-local plats = {}
+-- 关键：等玩家把开始那一按松开，否则进游戏立刻进入蓄力
+kit.ready(900)
 
--- 游戏结束弹框：A 重新开始 / 短按 BOOT 返回菜单
+-- ── 结束弹层 ─────────────────────────────────────────
 local function game_over(info)
     sound.play("over")
-    local p = lvgl.obj(root)
-    lvgl.obj_set_pos(p, 18, 58)
-    lvgl.obj_set_size(p, W - 36, 126)
-    lvgl.set_style_bg_color(p, lvgl.color_hex(0x101A22))
-    lvgl.set_style_bg_opa(p, 255)
-    lvgl.set_style_radius(p, 8)
-    local function t(x, y, s, c)
-        local l = lvgl.label(p)
-        lvgl.obj_set_pos(l, x, y)
-        lvgl.label_set_text(l, s)
-        lvgl.set_style_text_font(l, "puhui")
-        lvgl.set_style_text_color(l, lvgl.color_hex(c))
-    end
-    t(12, 10, "游戏结束", 0xFF6B6B)
-    t(12, 38, info, 0xFFFFFF)
-    t(12, 70, "按 A 重新开始", 0xFFD166)
-    t(12, 96, "短按 BOOT 返回菜单", 0x8899A6)
+    local m = kit.modal(root, W, H, W - 36, 126, 0x101A22, 10)
+    kit.text(m.panel, 12, 12, "掉下去了", 0xFF8A8A, "puhui22", nil, nil, 0x000000)
+    kit.text(m.panel, 12, 42, info, 0xFFFFFF, "puhui")
+    kit.text(m.panel, 12, 70, "按 A 重新开始", 0xFFD166, "puhui")
+    kit.text(m.panel, 12, 96, "下键长按返回菜单", 0x8899A6, "puhui")
     local ret = false
     while keys.game() do
-        local k = keys.poll()
+        local k = kit.poll()
         if k == "L" then break end
         if k == "a" then ret = true break end
         delay.delay_ms(40)
     end
-    lvgl.obj_del(p)
+    lvgl.obj_del(m.root)
     return ret
 end
 
 local function run()
-    -- 清掉上一局的平台，避免重开时残留对象
-    for i = 1, #plats do
-        for j = 1, #plats[i].objs do lvgl.obj_del(plats[i].objs[j]) end
-    end
-    plats = {}
+    -- 清掉上一局的平台
+    for i = 1, #plat_pairs do free_platform(plat_pairs[i]) end
+    plat_pairs = {}
+    local plats = {}
+
     local score = 0
     local px = 80
-    local py = 0          -- 相对地面的高度（0 = 站在地上）
+    local py = 0
     local cam = 0
     local dead = false
     local jumping = false
@@ -203,13 +168,12 @@ local function run()
     local jx0, jx1 = 0, 0
     local charging = false
     local charge_start = 0
-    local have_down = (keys.down ~= nil)
 
     local function add_platform(x, w)
-        plats[#plats + 1] = {x = x, w = w, objs = make_platform(x, w)}
+        plats[#plats + 1] = { x = x, w = w }
+        plat_pairs[#plat_pairs + 1] = make_platform(x, w)
     end
 
-    -- 初始平台
     add_platform(40, 90)
     local last = plats[#plats]
     add_platform(last.x + last.w + 70, 60)
@@ -220,14 +184,31 @@ local function run()
 
     local function layout()
         for i = 1, #plats do
-            local p = plats[i]
+            local p, o = plats[i], plat_pairs[i]
             local sx = math.floor(p.x - cam)
-            lvgl.obj_set_pos(p.objs[1], sx, GROUND)
-            lvgl.obj_set_size(p.objs[1], p.w, 10)
-            lvgl.obj_set_pos(p.objs[2], sx, GROUND + 10)
-            lvgl.obj_set_size(p.objs[2], p.w, H - GROUND - 10)
-            lvgl.obj_set_pos(p.objs[3], sx + 8, GROUND + 16)
-            lvgl.obj_set_pos(p.objs[4], sx + p.w - 14, GROUND + 20)
+            local w = p.w
+            -- 整块屏外的直接挪走，别在屏幕边缘反复重排
+            if sx + w < -20 or sx > W + 20 then
+                lvgl.obj_set_pos(o.grass, -400, GROUND)
+                lvgl.obj_set_pos(o.grass_hi, -400, GROUND)
+                lvgl.obj_set_pos(o.soil, -400, GROUND)
+                lvgl.obj_set_pos(o.soil_dk, -400, GROUND)
+                lvgl.obj_set_pos(o.stone1, -400, GROUND)
+                lvgl.obj_set_pos(o.stone2, -400, GROUND)
+                lvgl.obj_set_pos(o.leaf, -400, GROUND)
+            else
+                lvgl.obj_set_pos(o.grass, sx, GROUND)
+                lvgl.obj_set_size(o.grass, w, 9)
+                lvgl.obj_set_pos(o.grass_hi, sx + 2, GROUND + 1)
+                lvgl.obj_set_size(o.grass_hi, math.max(2, w - 4), 3)
+                lvgl.obj_set_pos(o.soil, sx, GROUND + 9)
+                lvgl.obj_set_size(o.soil, w, H - GROUND - 9)
+                lvgl.obj_set_pos(o.soil_dk, sx, GROUND + 9)
+                lvgl.obj_set_size(o.soil_dk, w, 3)
+                lvgl.obj_set_pos(o.stone1, sx + 7, GROUND + 18)
+                lvgl.obj_set_pos(o.stone2, sx + math.max(9, w - 15), GROUND + 26)
+                lvgl.obj_set_pos(o.leaf, sx + math.floor(w * 0.28), GROUND - 4)
+            end
         end
     end
 
@@ -241,6 +222,10 @@ local function run()
             lvgl.obj_set_pos(guy_a, sx, sy)
             lvgl.obj_set_pos(guy_b, -100, sy)
         end
+        -- 投影：跳得越高越小越淡（这里只改宽度，够用）
+        local shrink = math.max(6, math.floor((GW + 10) * (1 - py / 160)))
+        lvgl.obj_set_pos(guy_sh, math.floor(sx + GW / 2 - shrink / 2), GROUND - 3)
+        lvgl.obj_set_size(guy_sh, shrink, 5)
     end
 
     local function ensure_ahead()
@@ -254,13 +239,19 @@ local function run()
                 break
             end
         end
+        -- 回收：镜头左后方 80px 以外的平台删掉（对象不回收会越跑越卡）
+        while #plats > 2 and plats[1].x + plats[1].w < cam - 80 do
+            free_platform(plat_pairs[1])
+            table.remove(plat_pairs, 1)
+            table.remove(plats, 1)
+        end
     end
 
     layout()
     draw_guy()
 
     while keys.game() do
-        local k = keys.poll()
+        local k = kit.poll(50)
         if k == "L" then return false end
 
         if dead then
@@ -281,20 +272,19 @@ local function run()
                 if landed then
                     score = score + 1
                     sound.play("score")
-                    lvgl.label_set_text(hud, "步数 " .. score)
+                    kit.text_set(hud, "步数 " .. score)
                     ensure_ahead()
                 else
                     dead = true
-                    lvgl.label_set_text(hud, "掉了！走了 " .. score .. " 步")
                 end
             end
         else
-            local down = have_down and keys.down() or (k == "a")
+            local down = kit.down()
             if down and not charging then
                 charging = true
                 charge_start = system.millis()
                 lvgl.obj_set_pos(bar_bg, 40, H - 34)
-                lvgl.obj_set_pos(bar, 41, H - 33)
+                lvgl.obj_set_pos(bar_fill, 42, H - 32)
             elseif charging and not down then
                 local held = system.millis() - charge_start
                 local power = held / 1000
@@ -305,15 +295,22 @@ local function run()
                 jt = 0
                 jumping = true
                 charging = false
-                lvgl.obj_set_pos(bar_bg, -300, 0)
-                lvgl.obj_set_pos(bar, -300, 0)
+                sound.play("jump")
+                lvgl.obj_set_pos(bar_bg, -400, 0)
+                lvgl.obj_set_pos(bar_fill, -400, 0)
             end
 
             if charging then
                 local held = system.millis() - charge_start
                 local power = held / 1000
                 if power > 1 then power = 1 end
-                lvgl.obj_set_size(bar, math.floor(158 * power), 6)
+                lvgl.obj_set_size(bar_fill, math.floor(158 * power), 5)
+                -- 蓄满时换成暖色，提示"可以松手了"
+                if power >= 1 then
+                    lvgl.set_style_bg_color(bar_fill, lvgl.color_hex(0xFFD166))
+                else
+                    lvgl.set_style_bg_color(bar_fill, lvgl.color_hex(0x35E0A1))
+                end
             end
         end
 
@@ -331,7 +328,7 @@ end
 
 while keys.game() do
     if not run() then break end
-    lvgl.label_set_text(tip, "按住 A 蓄力，松开起跳")
+    kit.ready(900)     -- 重开一局：同样等松手，避免"按 A 重开"直接进入蓄力
 end
 
 lvgl.obj_del(root)

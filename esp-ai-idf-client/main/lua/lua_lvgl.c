@@ -17,6 +17,8 @@
 #include "config.h"
 #include "ui_theme.h"
 #include <string.h>
+#include <stdio.h>
+#include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -597,6 +599,90 @@ static int l_theme_color(lua_State *L)
     return 1;
 }
 
+/* ---- 图片：从文件加载 RGB565A8 位图（游戏封面等静态图） ----
+ * 文件格式：w*h*2 字节 RGB565 小端 + w*h 字节 A8 透明度平面 = w*h*3 字节
+ * （与 launcher 图标位图同一格式）。像素缓存放 PSRAM，
+ * 随图片对象的 LV_EVENT_DELETE 事件释放，Lua 侧无需手动管理。 */
+typedef struct {
+    lv_image_dsc_t dsc;
+    uint8_t *pixels;
+} lua_img_data_t;
+
+static void lua_img_delete_cb(lv_event_t *e)
+{
+    lua_img_data_t *d = (lua_img_data_t *)lv_event_get_user_data(e);
+    if (d) {
+        free(d->pixels);
+        free(d);
+    }
+}
+
+static int l_img_create(lua_State *L)
+{
+    lvgl_check_obj(L, 1);
+    lv_obj_t *parent = *(lv_obj_t **)lua_touserdata(L, 1);
+    const char *path = luaL_checkstring(L, 2);
+    int w = (int)luaL_checkinteger(L, 3);
+    int h = (int)luaL_checkinteger(L, 4);
+    if (w <= 0 || h <= 0 || w > 240 || h > 240) {
+        return luaL_error(L, "img: 尺寸非法 %dx%d", w, h);
+    }
+    size_t need = (size_t)w * h * 3;
+
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) {
+        lua_pushnil(L);
+        return 1;
+    }
+    uint8_t *pixels = heap_caps_malloc(need, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (pixels == NULL) pixels = malloc(need);
+    if (pixels == NULL) {
+        fclose(f);
+        return luaL_error(L, "img: 内存不足");
+    }
+    size_t got = fread(pixels, 1, need, f);
+    fclose(f);
+    if (got != need) {
+        free(pixels);
+        lua_pushnil(L);
+        return 1;
+    }
+
+    lua_img_data_t *d = malloc(sizeof(lua_img_data_t));
+    if (d == NULL) {
+        free(pixels);
+        return luaL_error(L, "img: 内存不足");
+    }
+    memset(d, 0, sizeof(*d));
+    d->pixels = pixels;
+    d->dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+    d->dsc.header.cf = LV_COLOR_FORMAT_RGB565A8;
+    d->dsc.header.w = (uint32_t)w;
+    d->dsc.header.h = (uint32_t)h;
+    d->dsc.header.stride = (uint32_t)(w * 2);
+    d->dsc.data_size = need;
+    d->dsc.data = pixels;
+
+    lv_obj_t *img = NULL;
+    if (LVGL_LOCK()) {
+        img = lv_image_create(parent);
+        if (img) {
+            lv_image_set_src(img, &d->dsc);
+            lv_obj_add_event_cb(img, lua_img_delete_cb, LV_EVENT_DELETE, d);
+        }
+        LVGL_UNLOCK();
+    }
+    if (img == NULL) {
+        free(pixels);
+        free(d);
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_lvgl_track_obj(img);
+    lvgl_push_obj(L, img);
+    return 1;
+}
+
 /* ==================== 模块注册 ==================== */
 
 static const struct luaL_Reg lvgl_funcs[] = {
@@ -641,6 +727,9 @@ static const struct luaL_Reg lvgl_funcs[] = {
     {"color_make", l_color_make},
     {"color_hex", l_color_hex},
     {"theme_color", l_theme_color},
+    /* 图片（RGB565A8 文件） */
+    {"img_create", l_img_create},
+    {"img", l_img_create},
     {NULL, NULL}
 };
 

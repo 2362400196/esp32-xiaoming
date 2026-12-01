@@ -15,7 +15,10 @@
 ########################
 
 //No help, variable specified on the command line.
-CCACHE_ENABLE:UNINITIALIZED=False
+CCACHE_ENABLE:UNINITIALIZED=True
+
+//Path to a program.
+CCACHE_FOUND:FILEPATH=C:/Espressif/tools/ccache/4.12.1/ccache-4.12.1-windows-x86_64/ccache.exe
 
 //Path to a program.
 CMAKE_ADDR2LINE:FILEPATH=D:/idf/.espressif/v6.0.2/tools/xtensa-esp-elf/esp-15.2.0_20251204/xtensa-esp-elf/bin/xtensa-esp32s3-elf-addr2line.exe

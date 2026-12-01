@@ -3,6 +3,7 @@ local lvgl = require("lvgl")
 local keys = require("keys")
 local sound = require("sound")
 local delay = require("delay")
+local kit = require("gamekit")
 
 local W = lvgl.disp_hor_res()
 local H = lvgl.disp_ver_res()
@@ -49,15 +50,13 @@ lvgl.obj_set_size(root, W, H)
 lvgl.set_style_bg_color(root, lvgl.color_hex(SKY))
 lvgl.set_style_bg_opa(root, 255)
 lvgl.set_style_radius(root, 0)
+lvgl.set_style_pad_all(root, 0)
+
+-- 夜空：上深下浅，近地面更亮一点，木箱轮廓才浮得出来
+kit.grad(root, 0, 0, W, H, 0x0C131C, 0x24313F, 14)
 
 local function rect(parent, x, y, w, h, color, radius)
-    local o = lvgl.obj(parent)
-    lvgl.obj_set_pos(o, x, y)
-    lvgl.obj_set_size(o, w, h)
-    lvgl.set_style_bg_color(o, lvgl.color_hex(color))
-    lvgl.set_style_bg_opa(o, 255)
-    lvgl.set_style_radius(o, radius or 0)
-    return o
+    return kit.box(parent, x, y, w, h, color, radius or 0)
 end
 
 -- 点阵精灵：同一行的连续像素合并成一个矩形
@@ -100,10 +99,11 @@ end
 -- 木箱：外框 + 亮面 + 两条木板缝
 local function crate(parent, x, y, w, h)
     local objs = {}
-    objs[1] = rect(parent, x, y, w, h, WOOD, 2)
-    objs[2] = rect(parent, x + 2, y + 2, w - 4, h - 4, WOOD_HI, 1)
-    objs[3] = rect(parent, x + math.floor(w / 3), y + 2, 1, h - 4, WOOD_DK)
-    objs[4] = rect(parent, x + math.floor(w * 2 / 3), y + 2, 1, h - 4, WOOD_DK)
+    objs[1] = rect(parent, x, y, w, h, WOOD, 3)                        -- 箱体
+    objs[2] = rect(parent, x + 2, y + 2, w - 4, h - 5, WOOD_HI, 2)     -- 亮面
+    objs[3] = rect(parent, x + math.floor(w / 3), y + 3, 1, h - 6, WOOD_DK)
+    objs[4] = rect(parent, x + math.floor(w * 2 / 3), y + 3, 1, h - 6, WOOD_DK)
+    objs[5] = rect(parent, x + 2, y + 1, w - 4, 2, 0xE3B273, 1)        -- 顶部受光
     return objs
 end
 
@@ -111,18 +111,22 @@ local function move_crate(objs, x, y, w, h)
     lvgl.obj_set_pos(objs[1], x, y)
     lvgl.obj_set_size(objs[1], w, h)
     lvgl.obj_set_pos(objs[2], x + 2, y + 2)
-    lvgl.obj_set_size(objs[2], w - 4, h - 4)
-    lvgl.obj_set_pos(objs[3], x + math.floor(w / 3), y + 2)
-    lvgl.obj_set_size(objs[3], 1, h - 4)
-    lvgl.obj_set_pos(objs[4], x + math.floor(w * 2 / 3), y + 2)
-    lvgl.obj_set_size(objs[4], 1, h - 4)
+    lvgl.obj_set_size(objs[2], w - 4, h - 5)
+    lvgl.obj_set_pos(objs[3], x + math.floor(w / 3), y + 3)
+    lvgl.obj_set_size(objs[3], 1, h - 6)
+    lvgl.obj_set_pos(objs[4], x + math.floor(w * 2 / 3), y + 3)
+    lvgl.obj_set_size(objs[4], 1, h - 6)
+    if objs[5] then
+        lvgl.obj_set_pos(objs[5], x + 2, y + 1)
+        lvgl.obj_set_size(objs[5], w - 4, 2)
+    end
 end
 
 -- 星空 + 地面
-for i = 1, 7 do
-    rect(root, (i * 37) % W, 10 + (i * 19) % 70, 2, 2, 0x3A4A5A)
-end
+kit.dots(root, 16, 4, W - 6, 8, 96, 0xB9C9DA, 1, 120, 3311)
+kit.dots(root, 5, 6, W - 8, 10, 70, 0xE8F1FA, 2, 170, 5522)
 rect(root, 0, GROUND, W, 2, 0x2A3644)
+rect(root, 0, GROUND + 2, W, H - GROUND - 2, 0x18222C)
 
 local hud = lvgl.label(root)
 lvgl.obj_set_pos(hud, 10, 8)
@@ -170,6 +174,9 @@ while keys.game() do
     delay.delay_ms(40)
 end
 lvgl.obj_del(intro)
+
+-- 等开始那一按松开：stack 里 A 是"落箱"，多读一次就等于第一层乱放
+kit.ready(900)
 
 local best = 0
 
@@ -230,7 +237,7 @@ local function run()
     lvgl.label_set_text(hud, "层数 0")
 
     while keys.game() do
-        local k = keys.poll()
+        local k = kit.poll(50)
         if k == "L" then return false end
 
         if dead then
@@ -297,7 +304,7 @@ end
 
 while keys.game() do
     if not run() then break end
-    lvgl.label_set_text(tip, "A=落下  B=加速  短按BOOT返回")
+    kit.ready(900)
 end
 
 lvgl.obj_del(root)

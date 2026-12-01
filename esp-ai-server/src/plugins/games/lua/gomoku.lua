@@ -7,6 +7,7 @@ local keys = require("keys")
 local delay = require("delay")
 local system = require("system")
 local sound = require("sound")
+local kit = require("gamekit")
 
 local W = lvgl.disp_hor_res()
 local H = lvgl.disp_ver_res()
@@ -253,6 +254,11 @@ local function ai_pick()
 end
 
 -- ---------- 结束 / 重开 ----------
+-- 输入状态：必须在 reset() 之前声明，否则 reset 里赋值会落到全局变量上，
+-- 主循环再用另一份 local 变量，两边状态就对不上了。
+local last_release_key, last_release_t = nil, 0
+local hold_start, hold_done = nil, false
+
 local function game_over(info)
     sound.play("over")
     over = true
@@ -303,12 +309,17 @@ local function reset()
         panel = nil
     end
     over = false
+    last_release_key, last_release_t = nil, 0
+    hold_start, hold_done = nil, false
     moves = 0
     cx, cy = 7, 7
     cursor_sync()
     lvgl.obj_set_pos(mark, -10, -10)
     lvgl.label_set_text(status, status_text())
     lvgl.set_style_text_color(status, lvgl.color_hex(0x00E5A0))
+    -- 重开一局也要等松手：这局是靠"按一下 A"重开的，
+    -- 如果这一按还按着，hold 计时会立刻跑起来，白走一步/白落一子
+    kit.ready(700)
 end
 
 -- 按当前方向移动一格（横向时到边换行，纵向时到边换列），跳过已有棋子
@@ -383,8 +394,12 @@ local key_state = {
     a = { down = false, acted = false },
     b = { down = false, acted = false },
 }
-local last_release_key, last_release_t = nil, 0
-local hold_start, hold_done = nil, false
+last_release_key, last_release_t = nil, 0
+hold_start, hold_done = nil, false
+
+-- 开局先等按键松开：棋盘用"按住 0.6 秒落子"，
+-- 如果进入时某个键还按着，hold 计时会立刻开始，白落一子
+kit.ready(700)
 
 while keys.game() do
     local k = keys.poll()

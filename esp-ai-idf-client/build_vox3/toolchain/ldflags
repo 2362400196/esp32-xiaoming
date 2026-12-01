@@ -1,2 +1,2 @@
--nostartfiles
 -fno-rtti
+-nostartfiles

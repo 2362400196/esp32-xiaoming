@@ -1,4 +1,5 @@
 #include "config.h"
+#include "eeui_port.h"   /* eeui_port_ui_suspended：全屏应用期间跳过 OTA */
 #include "boards/board_interface.h"
 #include "boards/extras/extras_status_led.h"
 #include "board_compat.h"  /* BOARD_STACK_CAPS_AUDIO / BOARD_TASK_CORE_1 */
@@ -886,6 +887,11 @@ static void ota_check_task(void *arg)
         // 会话进行中（麦克风采集/音频播放）不做 OTA：写 flash 会卡顿音频、打断会话
         ESP_LOGW(TAG, "会话进行中（mic=%d spk=%d），跳过本次 OTA 检查",
                  audio_mic_is_running(), audio_spk_is_playing());
+    } else if (eeui_port_ui_suspended()) {
+        /* 正在某个全屏应用里（开机菜单/游戏/设置/对讲/天气）：此刻升级会在
+           下载完成后重启，把用户从当前画面踢回 AI 聊天界面。跳过本轮，
+           退出应用回到主界面时由 launcher 重新触发。 */
+        ESP_LOGW(TAG, "全屏应用占用中，跳过本次 OTA 检查（退出后重新检查）");
     } else if (s_server_http_base[0] == '\0') {
         ESP_LOGW(TAG, "服务器 HTTP 地址为空，跳过 OTA 检查");
     } else {

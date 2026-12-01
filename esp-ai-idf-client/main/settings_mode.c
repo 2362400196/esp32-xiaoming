@@ -32,6 +32,7 @@
 #include "provisioning.h"
 #include "ui_theme.h"
 #include "ui_kit.h"
+#include "ui_wallpaper.h"
 #include "wifi_store.h"
 
 static const char *TAG = "settings";
@@ -58,6 +59,7 @@ extern const lv_img_dsc_t about_qr;
 #define PAGE_QR     3
 #define PAGE_RESET  4   /* 恢复出厂设置确认页 */
 #define PAGE_THEME  5   /* 主题配色选择页 */
+#define PAGE_WALL   6   /* 壁纸选择页 */
 
 static lv_obj_t *s_root = NULL;
 static int s_page = PAGE_MAIN;
@@ -85,13 +87,14 @@ static int wifi_item_count(void)
 static int page_item_count(void)
 {
     switch (s_page) {
-    case PAGE_MAIN:  return 5;   /* WiFi / 关于 / 主题配色 / 恢复出厂 / 返回 */
+    case PAGE_MAIN:  return 6;   /* WiFi / 关于 / 主题配色 / 壁纸 / 恢复出厂 / 返回 */
     /* 网络列表 + 「连接新WiFi」 + 末行「返回」；无记录时用一行占位 */
     case PAGE_WIFI:  return wifi_item_count() + 2;
     case PAGE_ABOUT: return 4;   /* 版本 / 作者 / 二维码 / 返回 */
     case PAGE_QR:    return 1;   /* 预览页：BOOT 返回 */
     case PAGE_RESET: return 2;   /* 取消 / 确认恢复 */
     case PAGE_THEME: return 4;   /* 3 套主题 + 返回 */
+    case PAGE_WALL:  return ui_wallpaper_count() + 1;  /* 壁纸预设 + 返回 */
     default:         return 0;
     }
 }
@@ -134,6 +137,7 @@ static const char *page_title(void)
     case PAGE_QR:    return "抖音二维码";
     case PAGE_RESET: return "恢复出厂设置";
     case PAGE_THEME: return "主题配色";
+    case PAGE_WALL:  return "壁纸";
     default:         return "设置";
     }
 }
@@ -147,6 +151,7 @@ static const char *page_hint(void)
     case PAGE_QR:    return "返回";
     case PAGE_RESET: return "确认";
     case PAGE_THEME: return "应用";
+    case PAGE_WALL:  return "应用";
     default:         return "查看";
     }
 }
@@ -177,6 +182,33 @@ static void row_value_color(lv_obj_t *row, uint32_t color)
 }
 
 /**
+ * 「返回」行：与其它行完全同构 —— 左侧同样有 28x28 底板，里面画的是 ‹ 箭头。
+ * 之前返回行没有底板，文本起点比别的行靠左 34px，一眼看出"不是一个风格"。
+ */
+static lv_obj_t *add_back_row(int visual_idx, const char *title, bool selected)
+{
+    return uik_row(s_root, UIK_MARGIN, LIST_TOP + visual_idx * ROW_STEP, UIK_CONTENT_W,
+                   ROW_H, NULL, title, "", UIK_ROW_BACK, selected);
+}
+
+/** 行首插入 44x28 小样后，把主文本/右值右移，避免叠字（主题页/壁纸页共用） */
+static void row_after_chip(lv_obj_t *row, uint32_t value_color)
+{
+    if (!row || !lv_obj_is_valid(row)) return;
+    lv_obj_t *title = lv_obj_get_child(row, 2);
+    if (title && lv_obj_is_valid(title)) {
+        lv_obj_set_pos(title, 64, (ROW_H - 20) / 2);
+        lv_obj_set_width(title, 88);
+    }
+    lv_obj_t *value = lv_obj_get_child(row, 3);
+    if (value && lv_obj_is_valid(value)) {
+        lv_obj_set_pos(value, UIK_CONTENT_W - 74, (ROW_H - 20) / 2);
+        lv_obj_set_width(value, 64);
+        lv_obj_set_style_text_color(value, lv_color_hex(value_color), 0);
+    }
+}
+
+/**
  * 主题预览行：左侧 44x28 配色小样（底色 + 强调色 + 文本色三点），
  * 右侧主题名与「使用中」，选中态与普通行完全一致（焦点条 + 强调描边）。
  */
@@ -197,18 +229,37 @@ static void add_theme_row(int visual_idx, ui_theme_id_t id, bool selected, bool 
     make_obj(chip, 17, 11, 6, 6, tp->accent, LV_RADIUS_CIRCLE);
     make_obj(chip, 28, 11, 6, 6, tp->text, LV_RADIUS_CIRCLE);
 
-    lv_obj_t *title = lv_obj_get_child(row, 2);
-    if (title && lv_obj_is_valid(title)) {
-        lv_obj_set_pos(title, 64, (ROW_H - 20) / 2);
-        lv_obj_set_width(title, 88);
+    row_after_chip(row, current ? cur->success : cur->dim);
+}
+
+/** 壁纸预览行：渐变项画竖向渐变小样，服务端图片项画「图」字标（同一尺寸，
+    视觉上属于同一族），右侧「使用中」只跟随当前真正生效的那一项。 */
+static void add_wall_row(int visual_idx, int id, bool selected, bool current)
+{
+    const ui_palette_t *cur = ui_theme_palette();
+    const ui_wallpaper_t *w = ui_wallpaper_of(id);   /* 图片项返回 NULL */
+
+    lv_obj_t *row = add_row_at(LIST_TOP + visual_idx * ROW_STEP, NULL,
+                               ui_wallpaper_name(id), current ? "使用中" : "",
+                               selected, false);
+
+    lv_obj_t *chip;
+    if (w) {
+        uint32_t top = w->follow_theme ? cur->bg : w->top;
+        uint32_t bottom = w->follow_theme ? cur->bg : w->bottom;
+        chip = make_obj(row, 10, (ROW_H - 28) / 2, 44, 28, top, 9);
+        lv_obj_set_style_bg_grad_color(chip, lv_color_hex(bottom), 0);
+        lv_obj_set_style_bg_grad_dir(chip,
+            (top == bottom) ? LV_GRAD_DIR_NONE : LV_GRAD_DIR_VER, 0);
+    } else {
+        chip = make_obj(row, 10, (ROW_H - 28) / 2, 44, 28, cur->track, 9);
+        uik_label(chip, "图", selected ? cur->accent : cur->dim,
+                  &font_puhui_16_4, 0, 4, 44, LV_TEXT_ALIGN_CENTER);
     }
-    lv_obj_t *value = lv_obj_get_child(row, 3);
-    if (value && lv_obj_is_valid(value)) {
-        lv_obj_set_pos(value, UIK_CONTENT_W - 74, (ROW_H - 20) / 2);
-        lv_obj_set_width(value, 64);
-        lv_obj_set_style_text_color(value,
-            lv_color_hex(current ? cur->success : cur->dim), 0);
-    }
+    lv_obj_set_style_border_width(chip, 1, 0);
+    lv_obj_set_style_border_color(chip, lv_color_hex(cur->border), 0);
+
+    row_after_chip(row, current ? cur->success : cur->dim);
 }
 
 /** 把选中项滚动进可视区域（A 上 / B 下，边界不丢失焦点） */
@@ -248,7 +299,7 @@ static void render_wifi_page(void)
 
     for (int i = s_scroll; i <= back_idx && i < s_scroll + LIST_ROWS; i++) {
         if (i == back_idx) {
-            add_row(i - s_scroll, NULL, "返回", "", i == s_sel, false);
+            add_back_row(i - s_scroll, "返回", i == s_sel);
             continue;
         }
         if (i == connect_idx) {
@@ -265,6 +316,10 @@ static void render_wifi_page(void)
         lv_obj_t *row = add_row(i - s_scroll, "网", ssid,
                                 is_cur ? "已连接" : "", i == s_sel, false);
         if (is_cur) row_value_color(row, SET_COLOR_SUCCESS);
+        /* SSID 最长 32 字节，右值区占掉 58px 后一行只放得下十来个字：
+           选中行改成左右循环滚动，其余行仍是省略号（一次只滚一个标签，
+           省下 SPI 带宽） */
+        if (i == s_sel) uik_row_title_marquee(row, true);
     }
 }
 
@@ -289,11 +344,15 @@ static void render_about_page(void)
     static const char *const mono[4] = {"版", "作", "码", NULL};
     static const char *const title[4] = {"固件", "作者", "抖音二维码", "返回"};
     for (int i = s_scroll; i < 4 && i < s_scroll + LIST_ROWS; i++) {
+        if (i == 3) {          /* 返回行：统一成带箭头的行样式 */
+            add_back_row(i - s_scroll, title[i], i == s_sel);
+            continue;
+        }
         const char *val = "";
         if (i == 0) val = ver;
         else if (i == 1) val = "小明同学";
         lv_obj_t *row = add_row(i - s_scroll, mono[i], title[i],
-                                (i == 3) ? "" : (val[0] ? val : NULL), i == s_sel, false);
+                                val[0] ? val : NULL, i == s_sel, false);
         if (i == 0) about_row_value(row, 34, 86, 120);   /* 标题「固件」+ 完整版本号 */
         else if (i == 1) about_row_value(row, 34, 138, 68); /* 标题「作者」+ 4 字昵称 */
     }
@@ -303,8 +362,20 @@ static void render_about_page(void)
         char id[40];
         snprintf(id, sizeof(id), "BIN %.8s", bin);
         uik_footer(s_root, id);
-    } else {
-        uik_footer(s_root, "A/B 选择 · BOOT 确认 · 长按返回");
+    }
+}
+
+/** 壁纸页：小样 + 名称 + 「使用中」，选中即应用（不用再按确认） */
+static void render_wall_page(void)
+{
+    int n = ui_wallpaper_count();
+    int cur = ui_wallpaper_current();
+    for (int i = s_scroll; i <= n && i < s_scroll + LIST_ROWS; i++) {
+        if (i == n) {
+            add_back_row(i - s_scroll, "返回", i == s_sel);
+            continue;
+        }
+        add_wall_row(i - s_scroll, i, i == s_sel, i == cur);
     }
 }
 
@@ -330,14 +401,16 @@ static void render_page(void)
     uik_header(s_root, page_title(), page_hint());
 
     if (s_page == PAGE_MAIN) {
-        static const char *const mono[5] = {"网", "关", "色", "复", NULL};
-        static const char *const items[5] = {
-            "WiFi 网络", "关于", "主题配色", "恢复出厂设置", "返回功能菜单",
+        static const char *const mono[6] = {"网", "关", "色", "纸", "复", NULL};
+        static const char *const items[6] = {
+            "WiFi 网络", "关于", "主题配色", "壁纸", "恢复出厂设置", "返回功能菜单",
         };
-        for (int i = s_scroll; i < 5 && i < s_scroll + LIST_ROWS; i++) {
-            /* 返回项不带右箭头，避免方向语义歧义 */
-            add_row(i - s_scroll, mono[i], items[i],
-                    (i == 4) ? "" : NULL, i == s_sel, i == 3);
+        for (int i = s_scroll; i < 6 && i < s_scroll + LIST_ROWS; i++) {
+            if (i == 5) {      /* 返回功能菜单：和其它页的返回行同一套样式 */
+                add_back_row(i - s_scroll, items[i], i == s_sel);
+                continue;
+            }
+            add_row(i - s_scroll, mono[i], items[i], NULL, i == s_sel, i == 4);
         }
     } else if (s_page == PAGE_THEME) {
         int cur = (int)ui_theme_current();
@@ -345,9 +418,11 @@ static void render_page(void)
             if (i < 3) {
                 add_theme_row(i - s_scroll, (ui_theme_id_t)i, s_sel == i, i == cur);
             } else {
-                add_row(i - s_scroll, NULL, "返回", "", s_sel == i, false);
+                add_back_row(i - s_scroll, "返回", s_sel == i);
             }
         }
+    } else if (s_page == PAGE_WALL) {
+        render_wall_page();
     } else if (s_page == PAGE_RESET) {
         /* 警示图标 + 两行说明 + 双按钮（默认停在「取消」，避免误触清除） */
         lv_obj_t *badge = make_obj(s_root, (UIK_W - 44) / 2, 56, 44, 44,
@@ -371,15 +446,13 @@ static void render_page(void)
         render_about_page();
     }
 
-    if (s_page == PAGE_MAIN || s_page == PAGE_THEME ||
+    if (s_page == PAGE_MAIN || s_page == PAGE_THEME || s_page == PAGE_WALL ||
         s_page == PAGE_WIFI || s_page == PAGE_ABOUT) {
         uik_scroll_hint(s_root, page_item_count(), LIST_ROWS, s_scroll);
     }
-    /* 页脚：WiFi 页面有连接/失败状态时优先显示状态，其余显示按键提示 */
+    /* 页脚：WiFi 页面有连接/失败状态时显示状态（按键提示已移除） */
     if (s_page == PAGE_WIFI && s_wifi_msg[0]) {
         uik_footer(s_root, s_wifi_msg);
-    } else if (s_page != PAGE_ABOUT) {
-        uik_footer(s_root, "A/B 选择 · BOOT 确认 · 长按返回");
     }
     lv_obj_move_foreground(s_root);
     eeui_port_lvgl_unlock();
@@ -508,8 +581,6 @@ static void ap_guide_popup_show(void)
               &font_puhui_16_4, 16, 98, 184, LV_TEXT_ALIGN_LEFT);
     uik_label(card, "4. 保存后设备自动重启", SET_COLOR_MINT,
               &font_puhui_16_4, 16, 122, 184, LV_TEXT_ALIGN_LEFT);
-    uik_label(card, "长按 BOOT 取消", SET_COLOR_DIM, &font_puhui_16_4,
-              16, 164, 184, LV_TEXT_ALIGN_CENTER);
 
     lv_obj_move_foreground(mask);
     s_ap_popup = mask;
@@ -626,13 +697,15 @@ static void factory_reset_execute(void)
     esp_restart();
 }
 
+/** 移动选中项：首尾循环（A 在第一项 → 跳到最后一项，B 在末项 → 回到第一项）。
+    之前是钳位，用户在设置页第一项按 A 没反应，只能一路往下翻。 */
 static void move_selection(int delta)
 {
     int count = page_item_count();
     if (count <= 0) return;
     s_sel += delta;
-    if (s_sel < 0) s_sel = 0;
-    if (s_sel >= count) s_sel = count - 1;
+    if (s_sel < 0) s_sel = count - 1;
+    if (s_sel >= count) s_sel = 0;
 }
 
 static bool confirm_selection(void)
@@ -641,12 +714,21 @@ static bool confirm_selection(void)
         if (s_sel == 0) { s_page = PAGE_WIFI; s_sel = 0; s_scroll = 0; }
         else if (s_sel == 1) { s_page = PAGE_ABOUT; s_sel = 0; s_scroll = 0; }
         else if (s_sel == 2) { s_page = PAGE_THEME; s_sel = 0; s_scroll = 0; }
-        else if (s_sel == 3) { s_page = PAGE_RESET; s_sel = 0; s_scroll = 0; }
+        else if (s_sel == 3) {
+            s_page = PAGE_WALL; s_sel = ui_wallpaper_current(); s_scroll = 0;
+            /* 进壁纸页顺手刷一次清单：服务端刚上传的壁纸不用重启就能看到 */
+            ui_wallpaper_sync_start();
+        }
+        else if (s_sel == 4) { s_page = PAGE_RESET; s_sel = 0; s_scroll = 0; }
         else return true;   // 返回功能菜单
     } else if (s_page == PAGE_THEME) {
         if (s_sel == 3) return go_back();   // 返回
         /* 立即切换并落 NVS，下一帧按新调色板重绘 */
         ui_theme_set((ui_theme_id_t)s_sel);
+    } else if (s_page == PAGE_WALL) {
+        if (s_sel == ui_wallpaper_count()) return go_back();   // 返回
+        /* 选中即应用（落 NVS），下一帧整页按新壁纸重绘 */
+        ui_wallpaper_set(s_sel);
     } else if (s_page == PAGE_RESET) {
         if (s_sel == 1) { factory_reset_execute(); return false; }
         return go_back();   // 取消
@@ -669,7 +751,7 @@ static bool confirm_selection(void)
 
 static bool go_back(void)
 {
-    if (s_page == PAGE_QR) { s_page = PAGE_ABOUT; return false; }
+    if (s_page == PAGE_QR) { s_page = PAGE_ABOUT; s_sel = 3; return false; }
     if (s_page != PAGE_MAIN) { s_page = PAGE_MAIN; s_sel = 0; s_scroll = 0; return false; }
     return true;   // 退出设置
 }
@@ -704,24 +786,33 @@ void settings_mode_enter(void)
         vTaskDelay(pdMS_TO_TICKS(20));
     }
 
-    bool a_prev = false, b_prev = false, boot_prev = false;
+    /* 三个键统一走 keys_edge_* 消抖：直接读电平做边沿判断，松手抖动会被
+       当成"又按了一次"，表现就是 BOOT 确认两次 / 按一下翻两格。 */
+    keys_edge_t ea, eb, ebt;
+    keys_edge_init(&ea, gpio_a);
+    keys_edge_init(&eb, gpio_b);
+    keys_edge_init(&ebt, gpio_boot);
+    keys_edge_sync(&ea);
+    keys_edge_sync(&eb);
+    keys_edge_sync(&ebt);
+
     int64_t boot_press_us = 0;
+    int64_t last_confirm_us = 0;   /* 确认冷却：同一秒内不接受第二次确认 */
     bool done = false;
-    bool boot_block = false;   /* 未接弹窗期间的按键不落到设置页上 */
+    bool boot_block = false;       /* 弹窗期间按下的键不落到设置页上 */
 
     while (!done) {
-        bool a = gpio_get_level(gpio_a) == 0;
-        bool b = gpio_get_level(gpio_b) == 0;
-        bool boot = gpio_get_level(gpio_boot) == 0;
+        /* 先取按键事件（即使下面 continue，事件也已被消费掉，不会积压） */
+        int ev_a = keys_edge_poll(&ea);
+        int ev_b = keys_edge_poll(&eb);
+        int ev_t = keys_edge_poll(&ebt);
+        int64_t now = esp_timer_get_time();
 
         /* OTA 升级页 / 未接来电或新消息弹窗期间：设置页不响应按键、不重绘压住弹窗；
            结束后仍停在原来的设置页 */
         if (eeui_port_missed_call_visible() || eeui_port_msg_popup_visible() ||
             eeui_port_ota_visible()) {
             boot_block = true;
-            a_prev = a;
-            b_prev = b;
-            boot_prev = boot;
             eeui_port_raise_missed_call();
             eeui_port_raise_msg_popup();
             vTaskDelay(pdMS_TO_TICKS(20));
@@ -729,34 +820,36 @@ void settings_mode_enter(void)
         }
         /* 弹窗关闭时 BOOT 可能还按着：等松手，避免被当成确认 */
         if (boot_block) {
-            if (boot) {
-                a_prev = a;
-                b_prev = b;
-                boot_prev = boot;
+            if (keys_edge_down(&ebt)) {
                 vTaskDelay(pdMS_TO_TICKS(20));
                 continue;
             }
             boot_block = false;
+            boot_press_us = 0;
         }
 
-        if (a && !a_prev) { move_selection(-1); render_page(); }
-        if (b && !b_prev) { move_selection(1); render_page(); }
+        if (ev_a == KEYS_EDGE_PRESS) { move_selection(-1); render_page(); }
+        if (ev_b == KEYS_EDGE_PRESS) { move_selection(1); render_page(); }
 
-        if (boot && !boot_prev) {
-            boot_press_us = esp_timer_get_time();
-        } else if (!boot && boot_prev) {
-            int64_t held = esp_timer_get_time() - boot_press_us;
-            if (held >= 800 * 1000) {
-                done = go_back();
+        if (ev_t == KEYS_EDGE_PRESS) {
+            boot_press_us = now;
+        } else if (ev_t == KEYS_EDGE_RELEASE && boot_press_us != 0) {
+            int64_t held = now - boot_press_us;
+            boot_press_us = 0;
+            if (last_confirm_us != 0 && now - last_confirm_us < 250 * 1000) {
+                /* 抖动级的二次确认：丢弃，不执行任何动作 */
+                ESP_LOGW(TAG, "忽略过快的第二次按键（%lld ms）",
+                         (long long)((now - last_confirm_us) / 1000));
             } else {
-                done = confirm_selection();
+                last_confirm_us = now;
+                if (held >= 800 * 1000) {
+                    done = go_back();
+                } else {
+                    done = confirm_selection();
+                }
+                if (!done) render_page();
             }
-            if (!done) render_page();
         }
-
-        a_prev = a;
-        b_prev = b;
-        boot_prev = boot;
 
         /* WiFi 切换状态变化时刷新页面（不阻塞，任务里只改状态） */
         if (s_page == PAGE_WIFI && s_wifi_state != 1 && s_wifi_busy == false) {
@@ -767,12 +860,33 @@ void settings_mode_enter(void)
             }
         }
 
+        /* 壁纸清单/图片像素到位后重建壁纸页（后台同步任务拉完会 ver++） */
+        if (s_page == PAGE_WALL) {
+            static int last_wver = -1;
+            int wv = ui_wallpaper_ver();
+            if (wv != last_wver) {
+                last_wver = wv;
+                render_page();
+            }
+        }
+
         vTaskDelay(pdMS_TO_TICKS(20));
     }
 
     clear_page();
     keys_set_game_mode(false);
     eeui_port_set_ui_suspended(false);
+
+    /* 退出前再确认一次 BOOT 已松开：
+       设置页的退出是"松手触发"的，但抖动/长按尾沿可能让 wakeup 的按键任务
+       把这次按键又当成一次独立短按，累计到"4 次按键进配网"就整机重启
+       （现场表现：设置页按 BOOT 退回桌面，结果设备重启）。 */
+    for (int i = 0; i < 100 && gpio_get_level(gpio_boot) == 0; i++) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    wakeup_suppress_button_wakeup(600);
+
     s_active = false;
-    ESP_LOGI(TAG, "退出设置页");
+    ESP_LOGI(TAG, "退出设置页（栈余量 %u 字节）",
+             (unsigned)uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t));
 }

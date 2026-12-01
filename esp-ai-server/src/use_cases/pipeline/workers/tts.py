@@ -83,6 +83,8 @@ class TtsWorkerMixin:
         _perf = self._perf
         _perf["tts_start"] = time.time()
         synth_stats = {"chunks": 0, "bytes": 0}
+        synth_blocks = 0
+        _synth_chars = 0
         own_session = session is None
         if own_session:
             try:
@@ -94,6 +96,7 @@ class TtsWorkerMixin:
         try:
             while True:
                 if self.cancel_event.is_set():
+                    logger.warning("[Pipeline] TTS 因 cancel_event 退出（后续句子不会再合成）")
                     await self.queues.send.put((-1, None, None))
                     return
 
@@ -101,11 +104,13 @@ class TtsWorkerMixin:
 
                 if self.cancel_event.is_set():
                     self.queues.audio.task_done()
+                    logger.warning("[Pipeline] TTS 取到句后遇 cancel_event，退出")
                     await self.queues.send.put((-1, None, None))
                     return
 
                 if seq_id == -1 or sentence_text is None:
                     self.queues.audio.task_done()
+                    logger.info(f"[Pipeline] TTS 收到结束标记，共合成 {synth_blocks} 块/{_synth_chars}字")
                     await self.queues.send.put((-1, None, None))
                     return
 
@@ -124,6 +129,8 @@ class TtsWorkerMixin:
                 # 计费：累加本次 TTS 合成文本字符数（含标点）
                 if self.billing is not None:
                     self.billing.add_tts(len(sentence_text))
+                synth_blocks += 1
+                _synth_chars += len(sentence_text)
 
                 logger.info(f"[Pipeline] TTS 合成 #{seq_id}: {sentence_text[:60]}...")
 
@@ -223,13 +230,22 @@ class TtsWorkerMixin:
 
                 self.queues.audio.task_done()
         except asyncio.CancelledError:
-            pass
+            logger.warning(f"[Pipeline] TTS worker 被取消，已合成 {synth_blocks} 块/{_synth_chars}字（后续文本未合成）")
         except Exception as e:
-            logger.error(f"[Pipeline] TTS 任务异常: {e}")
+            # 单句异常不该拖垮整轮：这里是 TTS 任务的兜底，出现即意味"后面的句子全静音"
+            logger.error(
+                f"[Pipeline] TTS 任务异常退出，已合成 {synth_blocks} 块/{_synth_chars}字，"
+                f"剩余未合成: {e}",
+                exc_info=True,
+            )
         finally:
             _perf["tts_end"] = time.time()
             _perf["tts_chunks"] = synth_stats["chunks"]
             _perf["tts_audio_bytes"] = synth_stats["bytes"]
+            logger.info(
+                f"[Pipeline] TTS worker 结束：合成 {synth_blocks} 块/{_synth_chars}字，"
+                f"{synth_stats['chunks']} 帧/{synth_stats['bytes']}B 音频，累计 {self._total_duration_ms:.0f}ms"
+            )
             if own_session and session:
                 try:
                     await session.close()

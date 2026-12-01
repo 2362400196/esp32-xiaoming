@@ -32,6 +32,7 @@
 .vp-home-doc-hero .image-src {
   max-width: 460px;
   max-height: 460px;
+  transition: filter 0.3s ease;
 }
 
 /* ---------- 标题：加粗、收紧字距，视觉更有分量 ---------- */
@@ -84,9 +85,21 @@
 }
 
 /* ----------------------------------------------------------------
- * 深色模式兜底
- * 首屏插图是按浅色背景绘制的（深色文字 + 白色描边），
- * 直接放深色底上会看不清，因此给它一个浅色卡片承载。
+ * 深色模式
+ * 首屏图是浅底信息图（深色文字 + 白色底），直接放深色底会看不清。
+ * 不加白卡片（会变成一块突兀的白板，还挡住光晕），
+ * 改为对图做 invert + hue-rotate：亮暗反转、色相基本不变，
+ * 透明区域保持透明，图和光晕都能自然融进深色底。
  * ---------------------------------------------------------------- */
-[data-theme='dark'] .vp-home-doc-hero .image-container {
-  background-c
+[data-theme='dark'] .vp-home-doc-hero {
+  --vp-home-hero-image-background-image: radial-gradient(
+    circle at 50% 45%,
+    rgba(255, 168, 84, 0.4) 0%,
+    rgba(255, 168, 84, 0.16) 46%,
+    rgba(255, 168, 84, 0) 72%
+  );
+}
+
+[data-theme='dark'] .vp-home-doc-hero .image-src {
+  filter: invert(1) hue-rotate(180deg) drop-shadow(0 10px 34px rgba(0, 0, 0, 0.5));
+}

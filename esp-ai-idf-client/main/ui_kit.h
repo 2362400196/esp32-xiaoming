@@ -98,11 +98,15 @@ typedef enum {
     UIK_ROW_PLAIN = 0,
     UIK_ROW_ACTION,   /* 右侧显示 > */
     UIK_ROW_DANGER,   /* 危险操作（红色） */
+    UIK_ROW_BACK,     /* "返回"行：左侧同样有字标底板，但里面画的是 ‹ 箭头 */
 } uik_row_style_t;
 
 /**
  * 列表行：左侧字标底板（mono 为单字，可为 NULL）+ 主文本 + 右侧值 + 选中高亮。
  * 行内直属子对象顺序固定：0 焦点条 / 1 底板（字标是其子对象 0）/ 2 主文本 / 3 右值 / 4 箭头。
+ *
+ * UIK_ROW_BACK：底板里画 ‹ 箭头而不是文字。之前"返回"行没有左侧底板，
+ * 文本起点比其他行靠左 34px，各页面看起来"不是一个风格"，统一成一个样式。
  */
 lv_obj_t *uik_row(lv_obj_t *parent, int x, int y, int w, int h,
                   const char *mono, const char *title, const char *value,
@@ -111,6 +115,13 @@ lv_obj_t *uik_row(lv_obj_t *parent, int x, int y, int w, int h,
 /** 更新已有行（文本 / 选中态 / 危险态） */
 void uik_row_set(lv_obj_t *row, const char *title, const char *value,
                  bool selected, bool danger);
+
+/**
+ * 主文本超长时左右循环滚动（WiFi 名 / 设备名这类不可截断的字符串）。
+ * 只对当前选中行开启：一屏同时滚多个标签会把 30ms/帧 的 SPI 带宽吃满。
+ * enable=false 时恢复省略号截断。
+ */
+void uik_row_title_marquee(lv_obj_t *row, bool enable);
 
 /* ==================== 卡片 / 胶囊 / 头像 ==================== */
 lv_obj_t *uik_card(lv_obj_t *parent, int x, int y, int w, int h,

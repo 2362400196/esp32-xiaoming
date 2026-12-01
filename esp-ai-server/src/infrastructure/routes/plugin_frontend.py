@@ -15,9 +15,10 @@
   }
 """
 
+import json
 import re
 
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Query
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pathlib import Path
 from pydantic import BaseModel
@@ -231,8 +232,78 @@ class ExecRequest(BaseModel):
     args: dict = {}
 
 
+def _games_store(lua_dir: Path) -> dict:
+    """应用商店清单：store.json 决定上架内容，lua/ 目录决定真实文件与大小。
+
+    store.json 里没有的条目视为「未上架」，不出现在商店里（但已安装的设备仍能玩）。
+    games 段 → 分类 game（游戏），apps 段 → 分类 app（软件）；
+    分类只影响客户端分组展示，文件仍在同一 lua/ 目录里。
+    """
+    meta_path = lua_dir.parent / "store.json"
+    try:
+        meta = json.loads(meta_path.read_text("utf-8"))
+    except Exception as e:
+        logger.warning(f"[游戏商店] store.json 读取失败: {e}")
+        meta = {}
+    pre = set(meta.get("preinstalled") or [])
+    # 两段合并成一张 id → (分类, 元数据) 的表；同一 id 不要在两段重复
+    catalog: dict[str, tuple[str, dict]] = {}
+    for category, key in (("game", "games"), ("app", "apps")):
+        for gid, m in (meta.get(key) or {}).items():
+            if gid in catalog:
+                logger.warning(f"[游戏商店] {gid} 同时出现在 games 与 apps，按 {key} 优先")
+            catalog[gid] = (category, m or {})
+
+    items: list[dict] = []
+    for p in sorted(lua_dir.glob("*.lua")):
+        gid = p.stem
+        hit = catalog.get(gid)
+        if hit is None:
+            continue          # 未上架
+        category, m = hit
+        files = [{"name": p.name, "size": p.stat().st_size}]
+        cover = lua_dir / f"cover_{gid}.bin"
+        if cover.is_file():
+            files.append({"name": cover.name, "size": cover.stat().st_size})
+        items.append({
+            "id": gid,
+            "title": m.get("title") or gid,
+            "desc": m.get("desc") or "",
+            "tag": m.get("tag") or "",
+            "category": category,
+            "size": sum(f["size"] for f in files),
+            "preinstalled": gid in pre,
+            "files": files,
+        })
+    # 游戏在前、软件在后；组内预装优先，再按 id 稳定排序
+    items.sort(key=lambda x: (x["category"] != "game",
+                              0 if x["preinstalled"] else 1, x["id"]))
+    return {"version": meta.get("version") or 1, "preinstalled": sorted(pre), "items": items}
+
+
+def _games_index(lua_dir: Path, installed: set[str]) -> dict:
+    """同步清单。installed 为空时返回全量（旧固件 / 未接商店时的行为），
+    否则只下发菜单 + 已安装游戏的文件，避免开机把整个商店都拉下来。
+
+    菜单/商店/中文名这类「基础设施脚本」不属于任何游戏，永远下发；
+    漏掉 store.lua 会让设备升级后进不去商店。
+    """
+    always = {"menu", "store", "titles", "gamekit"}
+    files = []
+    for p in sorted(lua_dir.glob("*.lua")):
+        if installed and p.stem not in installed and p.stem not in always:
+            continue
+        files.append({"name": p.name, "size": p.stat().st_size})
+    for p in sorted(lua_dir.glob("cover_*.bin")):
+        gid = p.stem[len("cover_"):]
+        if installed and gid not in installed:
+            continue
+        files.append({"name": p.name, "size": p.stat().st_size})
+    return {"files": files}
+
+
 @router.get("/api/v1/plugins/{name}/content/{path:path}", tags=["plugin-frontend"])
-async def serve_plugin_content(name: str, path: str):
+async def serve_plugin_content(name: str, path: str, installed: str = Query("", description="设备已安装的游戏 id，逗号分隔")):
     """提供插件目录内大文件（设备 HTTP 直下，无需登录）。
 
     - ebook 插件：/ebook 下的书籍与阅读器脚本
@@ -247,12 +318,11 @@ async def serve_plugin_content(name: str, path: str):
         base = (frontend_dir.parent / "lua").resolve()
         if path.startswith("lua/"):
             path = path[len("lua/"):]
+        if path.endswith("store.json"):
+            return JSONResponse(_games_store(base))
         if path.endswith("index.json"):
-            files = [
-                {"name": p.name, "size": p.stat().st_size}
-                for p in sorted(base.glob("*.lua"))
-            ]
-            return JSONResponse({"files": files})
+            want = {n.strip() for n in installed.split(",") if n.strip()}
+            return JSONResponse(_games_index(base, want))
     else:
         base = (frontend_dir.parent / "ebook").resolve()
     requested = (base / path).resolve()

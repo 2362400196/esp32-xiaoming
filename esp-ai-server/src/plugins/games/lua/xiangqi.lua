@@ -8,6 +8,7 @@ local keys = require("keys")
 local delay = require("delay")
 local system = require("system")
 local sound = require("sound")
+local kit = require("gamekit")
 
 local W = lvgl.disp_hor_res()
 local H = lvgl.disp_ver_res()
@@ -453,6 +454,15 @@ end
 
 local status_text
 
+-- 按键状态必须在 reset() 之前声明：reset 里要重置它们，
+-- 若声明在后面，reset 拿到的是全局 nil，一调用就崩。
+local key_state = {
+    a = { down = false, acted = false },
+    b = { down = false, acted = false },
+}
+local hold_a_start, hold_a_done = nil, false
+local hold_b_start, hold_b_done = nil, false
+
 local function reset()
     if panel then lvgl.obj_del(panel) panel = nil end
     for i = 0, COLS * ROWS - 1 do
@@ -478,9 +488,16 @@ local function reset()
     over = false
     cx, cy = 4, 9
     sel = nil
+    key_state.a.down, key_state.a.acted = false, false
+    key_state.b.down, key_state.b.acted = false, false
+    hold_a_start, hold_a_done = nil, false
+    hold_b_start, hold_b_done = nil, false
     cursor_sync()
     lvgl.label_set_text(status, status_text())
     lvgl.set_style_text_color(status, lvgl.color_hex(0xFFD166))
+    -- 重开一局也要等松手：这一局是按 A 重开的，
+    -- 按键还按着的话 hold 计时立刻开始，会白走一步
+    kit.ready(700)
 end
 
 -- ---------- 光标 ----------
@@ -595,13 +612,8 @@ end
 reset()
 
 -- ---------- 主循环 ----------
-local key_state = {
-    a = { down = false, acted = false },
-    b = { down = false, acted = false },
-}
-local hold_a_start, hold_a_done = nil, false
-local hold_b_start, hold_b_done = nil, false
-
+-- 开局等松手由 reset() 里的 kit.ready 负责（棋盘用"按住 0.6 秒选中/落子"，
+-- 进入时若还有键按着，hold 计时会立刻跑起来，白走一步）
 while keys.game() do
     local k = keys.poll()
     if k == "L" then break end

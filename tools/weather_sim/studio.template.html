@@ -1,0 +1,845 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>天气天光模拟台 · 240×240</title>
+<style>
+  :root{
+    --bg:#0d1117; --panel:#161b22; --panel2:#1c2430; --line:#2a3340;
+    --txt:#e6edf3; --dim:#8b98a8; --accent:#58a6ff; --warm:#ffb86b; --ok:#3fb950;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0; background:var(--bg); color:var(--txt);
+    font:14px/1.55 "Microsoft YaHei","PingFang SC",system-ui,-apple-system,sans-serif;
+    padding:20px;
+  }
+  h1{font-size:17px;margin:0 0 4px;font-weight:600;letter-spacing:.3px}
+  .sub{color:var(--dim);font-size:12.5px;margin-bottom:16px}
+  .wrap{display:flex;gap:22px;align-items:flex-start;flex-wrap:wrap}
+  .left{flex:0 0 auto}
+  .stage{
+    background:#000; border:1px solid var(--line); border-radius:14px;
+    padding:12px; box-shadow:0 12px 40px rgba(0,0,0,.5);
+  }
+  canvas#screen{width:432px;height:432px;display:block;border-radius:8px;image-rendering:auto}
+  .right{flex:1 1 420px;min-width:380px}
+
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin-bottom:14px}
+  .card h2{font-size:13px;margin:0 0 10px;color:var(--dim);font-weight:600;letter-spacing:.6px}
+
+  .clockrow{display:flex;align-items:baseline;gap:12px;margin-bottom:10px}
+  .clock{font-size:40px;font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:1px}
+  .clock small{font-size:14px;color:var(--dim);font-weight:400;margin-left:6px}
+
+  input[type=range]{width:100%;accent-color:var(--accent);height:22px}
+  .ticks{display:flex;justify-content:space-between;color:var(--dim);font-size:11px;margin-top:-4px}
+
+  .btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+  button{
+    background:var(--panel2);color:var(--txt);border:1px solid var(--line);
+    border-radius:8px;padding:6px 11px;font-size:12.5px;cursor:pointer;
+    font-family:inherit;transition:.15s;
+  }
+  button:hover{border-color:var(--accent);color:#fff;background:#20293a}
+  button.on{background:var(--accent);border-color:var(--accent);color:#06121f;font-weight:600}
+
+  .fields{display:flex;gap:14px;flex-wrap:wrap;align-items:center;margin-top:12px;font-size:12.5px;color:var(--dim)}
+  .fields label{display:flex;align-items:center;gap:6px}
+  input[type=date],select{
+    background:var(--panel2);color:var(--txt);border:1px solid var(--line);
+    border-radius:7px;padding:4px 8px;font-family:inherit;font-size:12.5px;
+  }
+
+  table{width:100%;border-collapse:collapse;font-size:12.5px}
+  td{padding:3px 0;border-bottom:1px solid rgba(42,51,64,.55)}
+  td:first-child{color:var(--dim);width:110px}
+  td:last-child{font-family:ui-monospace,Consolas,"Cascadia Mono",monospace}
+  tr:last-child td{border-bottom:none}
+  .sw{display:inline-block;width:10px;height:10px;border-radius:2px;border:1px solid rgba(255,255,255,.35);vertical-align:-1px;margin-right:5px}
+  .k{color:var(--warm)}
+  .g{color:var(--ok)}
+  .m{color:var(--dim)}
+
+  .logbox{
+    background:#0a0e14;border:1px solid var(--line);border-radius:8px;
+    padding:10px 12px;font-family:ui-monospace,Consolas,monospace;font-size:12px;
+    color:#9fdcff;white-space:pre-wrap;word-break:break-all;line-height:1.6;
+  }
+  .strip{width:100%;height:64px;display:block;border-radius:8px}
+  .film{display:grid;grid-template-columns:repeat(6,1fr);gap:8px}
+  .film figure{margin:0;cursor:pointer;text-align:center}
+  .film canvas{width:100%;display:block;border-radius:6px;border:1px solid var(--line)}
+  .film figcaption{font-size:11px;color:var(--dim);margin-top:3px;font-variant-numeric:tabular-nums}
+  .film figure:hover canvas{border-color:var(--accent)}
+  .badge{display:inline-block;padding:1px 7px;border-radius:99px;font-size:11px;background:#233042;color:#9fdcff;margin-left:6px}
+  .hint{color:var(--dim);font-size:11.5px;margin-top:8px;line-height:1.7}
+  code{background:#20293a;padding:1px 5px;border-radius:4px;font-size:11.5px}
+</style>
+</head>
+<body>
+<h1>天气天光模拟台</h1>
+<div class="sub">同一套公式（<code>sky_calc()</code>）在浏览器里跑一遍 —— 拨时间就能看每个时间段的样子，不用刷固件，也不用在设备上长按 A 按 11 次。</div>
+
+<div class="wrap">
+  <div class="left">
+    <div class="stage"><canvas id="screen" width="720" height="720"></canvas></div>
+  </div>
+
+  <div class="right">
+    <div class="card">
+      <div class="clockrow">
+        <div class="clock" id="clock">18:30</div>
+        <div id="phase" style="color:var(--dim);font-size:12.5px"></div>
+      </div>
+      <input type="range" id="slider" min="0" max="23.99" step="0.01" value="18.5">
+      <div class="ticks"><span>0</span><span>4</span><span>8</span><span>12</span><span>16</span><span>20</span><span>24</span></div>
+      <div class="btns" id="jumps"></div>
+      <div class="fields">
+        <label>日期 <input type="date" id="date"></label>
+        <label>天气
+          <select id="icon">
+            <option value="sun">晴</option>
+            <option value="sun_cloud">晴间多云</option>
+            <option value="cloud">多云</option>
+            <option value="overcast">阴</option>
+            <option value="fog">雾</option>
+            <option value="snow">雪</option>
+            <option value="rain">雨</option>
+            <option value="storm">雷阵雨</option>
+            <option value="moon">夜晴</option>
+            <option value="moon_cloud">夜间多云</option>
+          </select>
+        </label>
+        <button id="play">▶ 走一整天</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>这一帧算出来的数</h2>
+      <table id="readout"></table>
+    </div>
+
+    <div class="card">
+      <h2>设备串口会打的日志</h2>
+      <div class="logbox" id="logline"></div>
+      <div class="hint">格式与 <code>apply_weather_style()</code> 的 <code>ESP_LOGI</code> 完全一致，可以逐字和串口对照。</div>
+    </div>
+  </div>
+</div>
+
+<div class="card" style="margin-top:6px">
+  <h2>一整天（点任意一格跳过去）</h2>
+  <canvas id="strip" class="strip" width="1200" height="64"></canvas>
+  <div class="hint" id="stripnote"></div>
+</div>
+
+<div class="card">
+  <h2>胶片：每 2 小时一格</h2>
+  <div class="film" id="film"></div>
+</div>
+
+<div class="card">
+  <h2>同一套结果也能用接口拿（不开浏览器时）</h2>
+  <div class="logbox"># 拨到某一刻：返回那一刻的天光色/浓度、太阳与月亮坐标
+curl "http://192.168.31.176:8088/sdk/weather/sim?hour=18.5&amp;icon=moon&amp;date=2026-12-21"
+
+# 一整天：每 0.5 小时一个采样点，49 个点
+curl "http://192.168.31.176:8088/sdk/weather/sim/timeline?step=0.5&amp;date=2026-12-21&amp;icon=sun"</div>
+  <div class="hint">
+    <code>hour</code> 可带小数（18.5 = 18:30）；<code>date</code> 影响昼长（试试冬至 12-21 和夏至 06-21）；
+    <code>icon</code> 取 sun / sun_cloud / cloud / overcast / fog / snow / rain / storm / moon / moon_cloud。
+    返回里的 <code>sky.sun.&#123;x,y,ele,color&#125;</code>、<code>sky.moon.&#123;x,y&#125;</code>、<code>sky.sky.&#123;color,opa&#125;</code>
+    就是固件 <code>sky_calc()</code> 的原值。<br>
+    这份页面的 JS 版与 <code>sky_model.py</code> 已做过逐点比对：<code>node tools/weather_sim/verify.js</code>
+    → 1767 项一致。两边公式若有人改了忘了同步，这个脚本会直接报出是哪个时刻、哪个字段差了。
+  </div>
+</div>
+
+<script>
+const BG_B64 = "__BG_B64__";
+const MOON_B64 = "__MOON_B64__";
+
+/* ── 固件常量（改这里必须同步 weather_app.c） ───────────── */
+/* 方向按地理：上北下南、左西右东 → 太阳从右侧（东）升起、落到左侧（西） */
+const SKY_XE = 222, SKY_XW = 14, SKY_Y_HOR = 96, SKY_Y_TOP = 34;
+const SKY_KEYS = [
+  [0.0,0x0A1730,196],[4.0,0x0E1E3E,184],[5.2,0x2C2B58,158],[5.9,0x8E4C63, 96],
+  [6.6,0xE08A50, 64],[7.6,0xFFC98C, 20],[9.0,0xDFF0FF,  0],[15.0,0xFFF2D8, 0],
+  [16.6,0xFFCE8C,22],[17.4,0xF09050,60],[18.3,0x9A4E6E,104],[19.6,0x2A3560,168],
+  [21.5,0x101E3E,188],[24.0,0x0A1730,196]
+];
+const STYLE = {
+  sun:        {tint:0,        opa:0,   rain:0,  snow:0,  stars:0,  sun:1, moon:0, fog:0},
+  sun_cloud:  {tint:0xBFD6E2, opa:16,  rain:0,  snow:0,  stars:0,  sun:1, moon:0, fog:0},
+  cloud:      {tint:0x93AABD, opa:40,  rain:0,  snow:0,  stars:0,  sun:0, moon:0, fog:0},
+  overcast:   {tint:0x7E93A6, opa:96,  rain:0,  snow:0,  stars:0,  sun:0, moon:0, fog:0},
+  fog:        {tint:0xB6C0C5, opa:168,  rain:0,  snow:0,  stars:0,  sun:0, moon:0, fog:1},
+  snow:       {tint:0xAEBCC8, opa:150,  rain:0,  snow:1, stars:0,  sun:0, moon:0, fog:0},
+  rain:       {tint:0x4A5D70, opa:170, rain:1, snow:0,  stars:0,  sun:0, moon:0, fog:0},
+  storm:      {tint:0x33404C, opa:200, rain:1, snow:0,  stars:0,  sun:0, moon:0, fog:0},
+  moon:       {tint:0,        opa:0,   rain:0,  snow:0,  stars:26, sun:0, moon:1, fog:0},
+  moon_cloud: {tint:0,        opa:0,   rain:0,  snow:0,  stars:12, sun:0, moon:1, fog:0}
+};
+
+/* 每种天气配一个典型风速（m/s），喂给粒子层决定风档。
+   实机上风速来自高德实况，预览台只能按天气给个代表值。 */
+const WIND_SPEED = {
+  sun:2.0, sun_cloud:2.6, cloud:4.0, overcast:4.5, fog:1.2,
+  snow:3.2, rain:6.5, storm:13.0, moon:1.8, moon_cloud:2.2
+};
+
+/* ── 数学 ───────────────────────────────────────────────── */
+/* 与固件 col_lerp() 完全一致：`ar + (int)((br-ar)*t + 0.5f)`
+   —— 注意是「先算增量再截断」，不是「先加再截断」。
+   两者在 12.4999999 这种值上会差 1（26 vs 27），逐点比对时立刻暴露 */
+function mix(a,b,t){
+  t = Math.max(0, Math.min(1, t));
+  const ch = (s)=>{
+    const ca=(a>>s)&255, cb=(b>>s)&255;
+    return (ca + Math.trunc((cb-ca)*t + 0.5)) & 255;
+  };
+  return (ch(16)<<16) | (ch(8)<<8) | ch(0);
+}
+function hex2css(c, alpha){
+  const r=(c>>16)&255, g=(c>>8)&255, b=c&255;
+  return `rgba(${r},${g},${b},${alpha})`;
+}
+function hex6(c){ return '#' + c.toString(16).padStart(6,'0').toUpperCase(); }
+function dayLength(doy){
+  const d = 12 + 2.3 * Math.sin(2*Math.PI*(doy-80)/365);
+  return Math.min(16, Math.max(8, d));
+}
+function doyOf(dateStr){
+  const d = dateStr ? new Date(dateStr+'T00:00:00') : new Date();
+  const start = new Date(d.getFullYear(),0,1);
+  return Math.floor((d - start)/86400000) + 1;
+}
+
+/* 与固件 wind_grade() 一致：真实风速 → 风档 0..3 */
+function windGrade(speed, icon){
+  let v = speed;
+  if (icon === 'storm') v += 6;
+  if (v >= 10) return 3;
+  if (v >= 6)  return 2;
+  if (v >= 2.5) return 1;
+  return 0;
+}
+
+/* 与 sky_calc() 一一对应 */
+function skyCalc(hour, doy, icon){
+  hour = ((hour % 24) + 24) % 24;
+  const dl = dayLength(doy);
+  const sunrise = 12 - dl/2, sunset = 12 + dl/2;
+
+  let sun = {up:false,x:0,y:0,ele:0,color:0,halo:0};
+  if (hour >= sunrise && hour <= sunset){
+    const p = (hour - sunrise)/(sunset - sunrise);
+    const ele = Math.sin(Math.PI*p);
+    sun = {
+      up:true, p,
+      x: Math.trunc(SKY_XE + p*(SKY_XW-SKY_XE)),   // 东（右）→ 西（左）
+      y: Math.trunc(SKY_Y_HOR - ele*(SKY_Y_HOR-SKY_Y_TOP)),
+      ele,
+      color: mix(0xFF9A4A,0xFFF8D8, ele*ele),
+      halo:  mix(0xFF8A3A,0xFFECAE, ele)
+    };
+  }
+
+  const night = 24 - dl;
+  let mp = -1;
+  if (hour > sunset) mp = (hour - sunset)/night;
+  else if (hour < sunrise) mp = (hour + 24 - sunset)/night;
+  let moon = {up:false,x:0,y:0,ele:0,p:0};
+  if (mp >= 0 && mp <= 1){
+    const ele = Math.sin(Math.PI*mp);
+    moon = { up:true, p:mp,
+      x: Math.trunc(SKY_XE + mp*(SKY_XW-SKY_XE)),
+      y: Math.trunc(SKY_Y_HOR - ele*(SKY_Y_HOR-SKY_Y_TOP)), ele };
+  }
+
+  let i = 0;
+  while (i < SKY_KEYS.length-2 && hour > SKY_KEYS[i+1][0]) i++;
+  const [h0,c0,o0] = SKY_KEYS[i], [h1,c1,o1] = SKY_KEYS[i+1];
+  const span = h1-h0, t = span > 0 ? (hour-h0)/span : 0;
+  const color = mix(c0,c1,t);
+  const opa = Math.round(Math.max(0, Math.min(255, o0 + (o1-o0)*t)));
+
+  const st = STYLE[icon] || STYLE.sun;
+  const keep = 1 - opa/255*0.55;
+  const wxOpa = st.tint ? Math.round(st.opa*keep) : 0;
+  const windSpeed = WIND_SPEED[icon] ?? 2.0;
+
+  return {hour, dl, sunrise, sunset, sun, moon, sky:{color,opa},
+          st, tint:{color:st.tint, opa:wxOpa},
+          wind: windGrade(windSpeed, icon), windSpeed};
+}
+
+/* ── 资源 ───────────────────────────────────────────────── */
+const bgImg = new Image(), moonImg = new Image();
+let assetsReady = 0;
+const onAsset = ()=>{ if (++assetsReady === 2) draw(); };
+bgImg.onload = onAsset; moonImg.onload = onAsset;
+bgImg.src = "data:image/png;base64," + BG_B64;
+moonImg.src = "data:image/png;base64," + MOON_B64;
+
+/* 星点用固定种子，重建时不会跳来跳去；固件是 esp_random，实机每次重画会变 */
+function mulberry32(a){ return function(){ a|=0; a=a+0x6D2B79F5|0;
+  let t=Math.imul(a^a>>>15,1|a); t=t+Math.imul(t^t>>>7,61|t)^t;
+  return ((t^t>>>14)>>>0)/4294967296; }; }
+
+/* ── 绘制 ───────────────────────────────────────────────── */
+const FONT_UI = '"Microsoft YaHei","PingFang SC",system-ui,sans-serif';
+const C_TEXT = '#FFFFFF', C_DIM = '#EAF4FF', C_SHADOW = 'rgba(14,42,70,.55)';
+
+function textShadowed(ctx, s, x, y, main, sh){
+  ctx.fillStyle = sh || C_SHADOW;
+  ctx.fillText(s, x+1, y+1);
+  ctx.fillStyle = main || C_TEXT;
+  ctx.fillText(s, x, y);
+}
+
+/* 浅底配色：与固件 C_TEXT_LT / C_TEXT_LT2 同值 */
+const C_TEXT_LT = '#16212D', C_TEXT_LT2 = '#33424F';
+
+function lumOf(c){
+  const r = (c>>16)&255, g = (c>>8)&255, b = c&255;
+  return (r*299 + g*587 + b*114) / 1000;
+}
+
+/* 与固件 bg_is_light() 同一套估法：底图 130 -> 天光 -> 天气遮罩，阈值 145。
+   雾 166、雪 162 越过线；阴 135、晴 130 不到线，仍走白字。 */
+/* 天光渐变底端的浓度：夜里抬起来把地面也压暗（与固件 sky_bottom_opa 一致） */
+function skyBottomOpa(sky){
+  if (sky.opa < 2) return 0;
+  let night = (sky.opa - 90) / 60;
+  night = Math.max(0, Math.min(1, night));
+  return sky.opa * (0.12 + 0.72 * night);
+}
+
+function bgIsLight(sk){
+  /* 雾、雪的遮罩本身就是亮灰，再加上雾带/雪花又压一层白，昼夜都发白。
+     这种天气直接判浅底，不必再走亮度估算。 */
+  if (sk.st.fog || sk.st.snow) return true;
+  let bg = 130;
+  /* 天光现在是渐变：顶部满浓度、底部(晨昏)透明，按上下均值算 */
+  const skyAvg = (sk.sky.opa + skyBottomOpa(sk.sky)) / 2;
+  const as = skyAvg / 255;
+  bg = bg*(1-as) + lumOf(sk.sky.color)*as;
+  const at = sk.tint.opa / 255;
+  bg = bg*(1-at) + lumOf(sk.tint.color)*at;
+  return bg >= 145;
+}
+
+/* ── 粒子层：雨 / 雪 / 风纹 / 落叶 / 雾带 ─────────────────
+   与固件 fx_rain/fx_snow/fx_wind/fx_fog 一一对应。
+   固件每 45ms 推进一 tick，这里用「已过 tick 数」还原同一套轨迹，
+   所以预览台看到的雨速、雪摆、雾摆幅度和实机是同一个量级。
+   注意：粒子是随机的，这里的种子固定（每次刷新长得一样），实机是 esp_random。 */
+const TICK_MS = 45;
+
+/* [远景/近景][风档][起点, 终点]，下端偏右（西风自西向东吹） */
+/* 向左倒：上端在右 (dx,0)，下端在左 (0,len) */
+const RAIN_SEG = [
+  [[[0,0],[0,6]],  [[1,0],[0,6]],  [[2,0],[0,6]],  [[3,0],[0,6]]],
+  [[[0,0],[0,10]], [[2,0],[0,10]], [[3,0],[0,10]], [[5,0],[0,10]]]
+];
+
+/* [x, y, w, h, 峰值浓度, 摆幅, 相位] —— 六团大雾，错开位置和节奏 */
+const FOG_BLOBS = [
+  [-70, -40, 340, 130,  96, 22,  0],
+  [ 30, -20, 250, 120, 118, 16, 61],
+  [-50,  30, 300, 130, 104, 26, 113],
+  [ 10,  80, 260, 120, 126, 18, 37],
+  [-80, 130, 340, 120, 132, 30, 88],
+  [-60, 176, 360, 110, 140, 24, 149]
+];
+
+function fogBand(ctx, x, y, w, h, peak){
+  const g = ctx.createLinearGradient(0, y, 0, y + h);
+  const a = peak/255;
+  g.addColorStop(0,   'rgba(255,255,255,0)');
+  g.addColorStop(0.5, `rgba(255,255,255,${a})`);
+  g.addColorStop(1,   'rgba(255,255,255,0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(x, y, w, h);
+}
+
+function drawParticles(ctx, sk, secT){
+  const wind = sk.wind;
+  const ticks = secT * 1000 / TICK_MS;
+  const wrap = (v, m) => ((v % m) + m) % m;
+
+  /* 雨：远景细暗慢 + 近景粗亮快。先画远景，近景自然压在上面 */
+  if (sk.st.rain){
+    for (let layer = 0; layer < 2; layer++){
+      const n   = layer ? 12 + wind*3 : 32 + wind*4;
+      const seg = RAIN_SEG[layer][wind];
+      const vy  = layer ? 13 + wind : 8 + wind;
+      const rnd = mulberry32(layer ? 0x1B2 : 0x1A1);
+      ctx.lineWidth = layer ? 2 : 1;
+      ctx.lineCap = 'round';
+      for (let i = 0; i < n; i++){
+        const x0 = seg[0][0] + rnd()*(240 - seg[0][0]);
+        const y0 = rnd()*264 - 20;              /* 固件从 -20..+240 起跑 */
+        ctx.strokeStyle = hex2css(layer ? 0xFAFDFF : 0xCCE0F2, (168 + rnd()*66)/255);
+        const y  = wrap(y0 + ticks*vy, 264) - 20;
+        ctx.beginPath();
+        ctx.moveTo(x0 + seg[0][0], y + seg[0][1]);   /* 上端偏右 */
+        ctx.lineTo(x0 + seg[1][0], y + seg[1][1]);   /* 下端偏左 → 向左倒 */
+        ctx.stroke();
+      }
+    }
+  }
+
+  /* 雪：各自相位左右摆，同相位会整片一起晃 */
+  if (sk.st.snow){
+    const n   = 44 + wind*2;
+    const vy  = 1 + Math.floor(wind/2);
+    const rnd = mulberry32(0x5E0);
+    for (let i = 0; i < n; i++){
+      const x0  = rnd()*240;
+      const y0  = rnd()*270 - 30;
+      const amp = 3 + Math.floor(rnd()*9);
+      const ph0 = Math.floor(rnd()*256);
+      const d   = 5 + Math.floor(rnd()*3)*2;
+      const y   = wrap(y0 + ticks*vy, 270) - 30;
+      const x   = x0 + Math.sin((ph0 + ticks)*0.11) * amp;
+      ctx.shadowColor = 'rgba(140,163,182,.62)';   /* 灰边：纯白压在浅灰天上会糊 */
+      ctx.shadowBlur = 3;
+      ctx.fillStyle = hex2css(0xFFFFFF, (205 + Math.floor(rnd()*50))/255);
+      ctx.beginPath(); ctx.arc(x + d/2, y + d/2, d/2, 0, 7); ctx.fill();
+      ctx.shadowBlur = 0;
+    }
+  }
+
+  /* 风纹 + 落叶：只在没有降水时出现（雨天里风已写进雨丝倾角） */
+  if (!sk.st.rain && !sk.st.snow && wind >= 1){
+    const rnd = mulberry32(0x3F1);
+    const nw = 2 + wind*2;
+    for (let i = 0; i < nw; i++){
+      const w  = 36 + Math.floor(rnd()*46);
+      const y  = 14 + rnd()*130;
+      const x  = wrap(rnd()*(240 + w) - ticks*(4 + wind*3), 240 + w) - w;
+      ctx.fillStyle = hex2css(0xFFFFFF, (26 + Math.floor(rnd()*26))/255);
+      ctx.beginPath();
+      ctx.roundRect(x, y, w, 1 + Math.floor(rnd()*2), 1);
+      ctx.fill();
+    }
+    const nl = 4 + wind*2;
+    for (let i = 0; i < nl; i++){
+      const d   = 3 + Math.floor(rnd()*2);
+      const px0 = rnd()*280 - 40;
+      const py0 = 6 + rnd()*200;
+      const ph0 = Math.floor(rnd()*256);
+      const vx  = 3 + wind*2;
+      const x   = wrap(px0 - ticks*vx + 40, 300) - 40;
+      const y   = wrap(py0 + ticks*3, 240) - 6 + Math.sin((ph0 + ticks)*0.09)*3;
+      ctx.fillStyle = hex2css((i & 1) ? 0xD9A441 : 0xC4843A,
+                              (150 + Math.floor(rnd()*60))/255);
+      ctx.beginPath(); ctx.roundRect(x, y, d, d, 1); ctx.fill();
+    }
+  }
+
+  /* 雾：六条从 y=24 铺到 y=134，只来回摆不横穿（横穿两端会露空天） */
+  if (sk.st.fog){
+    /* 6 团大雾 + 2 片近地雾墙，各自不同的摆幅和相位。
+       白纱用竖向渐变做软边 —— 硬边叠加会变成一根根横杠（上一版的毛病）。 */
+    for (let i = 0; i < FOG_BLOBS.length; i++){
+      const [bx, by, bw, bh, bp, bamp, bph] = FOG_BLOBS[i];
+      const x = bx + Math.sin((bph + ticks)*0.012)*bamp;
+      fogBand(ctx, x, by, bw, bh, bp);
+    }
+  }
+
+}
+
+function drawScene(ctx, k, hour, icon, opt){
+  opt = opt || {};
+  const withText = opt.text !== false;
+  ctx.save();
+  ctx.setTransform(k,0,0,k,0,0);
+  ctx.clearRect(0,0,240,240);
+
+  const sk = skyCalc(hour, doyOf(dateInput.value), icon);
+
+  // 1) 底图
+  if (bgImg.complete) ctx.drawImage(bgImg, 0, 0, 240, 240);
+  else { ctx.fillStyle = '#8fc4e8'; ctx.fillRect(0,0,240,240); }
+
+  // 2) 天光层：竖向渐变。晨昏只染天空、地平线附近淡到 0；
+  //    入夜后底端浓度抬起来，把地面一起压暗（与固件 sky_paint 一致）
+  if (sk.sky.opa > 0){
+    const bot = skyBottomOpa(sk.sky);
+    let night = (sk.sky.opa - 90) / 60;
+    night = Math.max(0, Math.min(1, night));
+    const yEnd = (150 + 105 * night) / 255 * 240;
+    const colTop = hex2css(sk.sky.color, sk.sky.opa/255);
+    const colBot = hex2css(sk.sky.color, bot/255);
+    const g2 = ctx.createLinearGradient(0, 0, 0, yEnd);
+    g2.addColorStop(0, colTop);
+    g2.addColorStop(1, colBot);
+    ctx.fillStyle = g2;
+    ctx.fillRect(0, 0, 240, yEnd);
+    ctx.fillStyle = colBot;
+    ctx.fillRect(0, yEnd, 240, 240 - yEnd);
+  }
+
+  // 3) 天气遮罩（已按夜色打折）
+  if (sk.tint.opa > 0){
+    ctx.fillStyle = hex2css(sk.tint.color, sk.tint.opa/255);
+    ctx.fillRect(0,0,240,240);
+  }
+
+  const clearSky = sk.st.sun || sk.st.moon;
+
+  // 4) 太阳（柔光晕 + 日面 + LVGL shadow 近似）
+  if (clearSky && sk.sun.up){
+    ctx.fillStyle = hex2css(sk.sun.halo, 26/255);
+    ctx.beginPath(); ctx.arc(sk.sun.x, sk.sun.y, 40, 0, 7); ctx.fill();
+
+    ctx.save();
+    ctx.shadowColor = hex2css(sk.sun.halo, 130/255);
+    ctx.shadowBlur = 20; ctx.shadowOffsetX = 0; ctx.shadowOffsetY = 0;
+    ctx.fillStyle = hex2css(sk.sun.color, 248/255);
+    ctx.beginPath(); ctx.arc(sk.sun.x, sk.sun.y, 14, 0, 7); ctx.fill();
+    ctx.restore();
+  }
+
+  // 5) 月亮（光晕 + 32x32 贴图）与星点
+  if (clearSky && !sk.sun.up){
+    ctx.fillStyle = hex2css(0xCFE0FF, 22/255);
+    ctx.beginPath(); ctx.arc(sk.moon.x, sk.moon.y, 26, 0, 7); ctx.fill();
+    if (moonImg.complete) ctx.drawImage(moonImg, sk.moon.x-16, sk.moon.y-16, 32, 32);
+
+    const n = Math.min(26, sk.st.stars), rnd = mulberry32(0x5EED);
+    for (let i=0;i<n;i++){
+      const big = rnd() < 0.2;
+      const x = 10 + rnd()*200, y = 6 + rnd()*118;
+      const s = big ? 4 : 2;
+      ctx.fillStyle = hex2css(0xFFF6D8, (150 + rnd()*80)/255);
+      ctx.beginPath(); ctx.arc(x + s/2, y + s/2, s/2, 0, 7); ctx.fill();
+    }
+  }
+
+  // 6) 粒子层：雨 / 雪 / 风纹 / 落叶 / 雾带（裁到 240 内，和固件的父对象裁剪一致）
+  ctx.save();
+  ctx.beginPath(); ctx.rect(0, 0, 240, 240); ctx.clip();
+  drawParticles(ctx, sk, opt.t || 0);
+  ctx.restore();
+
+  // 7) 界面文字（近似版式：大温度 72px、三列、三张卡片）
+  if (withText){
+    ctx.textBaseline = 'top';
+    ctx.textAlign = 'left';
+
+    /* 奶白背景（雾/雪）上白字糊成一片，整页翻成深字 + 白描边 */
+    const lightBg = bgIsLight(sk);
+    const cMain = lightBg ? C_TEXT_LT  : C_TEXT;
+    const cDim  = lightBg ? C_TEXT_LT2 : C_DIM;
+    const cSh   = lightBg ? 'rgba(255,255,255,.43)' : C_SHADOW;
+
+    ctx.font = `16px ${FONT_UI}`;
+    textShadowed(ctx, '西安', 14, 10, cMain, cSh);
+    ctx.textAlign = 'right';
+    textShadowed(ctx, fmtClock(hour), 226, 10, cMain, cSh);
+    ctx.textAlign = 'left';
+
+    const t = Math.round(15 + 7*Math.cos(2*Math.PI*(hour-14.5)/24));
+    ctx.font = `bold 72px ${FONT_UI}`;
+    textShadowed(ctx, t + '°', 12, 22, cMain, cSh);
+    ctx.font = `16px ${FONT_UI}`;
+    ctx.fillStyle = cDim;
+    ctx.fillText('体感 ' + (t-2) + '°', 15, 93);
+
+    const cols = [14, 90, 166];
+    const titles = ['湿度','风速','气压'];
+    const vals = [Math.round(62 - 22*Math.cos(2*Math.PI*(hour-14.5)/24)) + '%',
+                  (WIND_SPEED[icon] ?? 2).toFixed(1) + 'm/s', '1012hPa'];
+    ctx.textAlign = 'center';
+    ctx.font = `16px ${FONT_UI}`;
+    for (let i=0;i<3;i++){
+      ctx.fillStyle = lightBg ? 'rgba(22,33,45,.38)' : 'rgba(255,255,255,.45)';
+      ctx.fillRect(cols[i]-8, 118, 1, 32);
+      ctx.fillStyle = cDim;
+      ctx.fillText(titles[i], cols[i]+30, 116);
+      textShadowed(ctx, vals[i], cols[i]+30, 136, cMain, cSh);
+    }
+
+    const cardX = [12, 86, 160], labels = ['午后','傍晚','夜间'], ch = [14,18,22];
+    /* 卡片一律奶白底 + 深字：白卡片配白字在雾天等于什么都没写。
+       浅底时把不透明度提上去，否则奶白叠奶白连卡边都看不出来。 */
+    for (let i=0;i<3;i++){
+      ctx.beginPath(); ctx.roundRect(cardX[i], 182, 68, 52, 12);
+      ctx.fillStyle = hex2css(0xFFFDF4, (lightBg ? 150 : 96)/255);
+      ctx.fill();
+      ctx.strokeStyle = lightBg ? 'rgba(22,33,45,.16)' : 'rgba(255,255,255,.28)';
+      ctx.lineWidth = 1; ctx.stroke();
+      ctx.fillStyle = C_TEXT_LT2;
+      ctx.fillText(labels[i], cardX[i]+34, 189);
+      const ct = Math.round(15 + 7*Math.cos(2*Math.PI*(ch[i]-14.5)/24));
+      ctx.fillStyle = C_TEXT_LT;
+      ctx.fillText(ct + '° 晴', cardX[i]+34, 209);
+    }
+  }
+
+  ctx.restore();
+  return sk;
+}
+
+function fmtClock(h){
+  h = ((h%24)+24)%24;
+  const hh = Math.floor(h), mm = Math.round((h-hh)*60) % 60;
+  return String(hh).padStart(2,'0') + ':' + String(mm).padStart(2,'0');
+}
+
+/* ── 控件 ───────────────────────────────────────────────── */
+const screenCv = document.getElementById('screen');
+const ctx = screenCv.getContext('2d');
+const slider = document.getElementById('slider');
+const dateInput = document.getElementById('date');
+const iconSel = document.getElementById('icon');
+const clockEl = document.getElementById('clock');
+const phaseEl = document.getElementById('phase');
+const readout = document.getElementById('readout');
+const logline = document.getElementById('logline');
+const stripCv = document.getElementById('strip');
+const filmEl = document.getElementById('film');
+
+let playing = false, t0 = 0, hour0 = 0, animT = 0;
+
+function today(){
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+}
+dateInput.value = today();
+
+/* 支持 URL 参数，方便直接把某个时刻发给自己/别人：
+   index.html?hour=18.5&icon=moon&date=2026-06-21 */
+(function initFromQuery(){
+  const q = new URLSearchParams(location.search);
+  if (q.has('date')) dateInput.value = q.get('date');
+  if (q.has('icon') && STYLE[q.get('icon')]) iconSel.value = q.get('icon');
+  if (q.has('hour')){
+    const h = parseFloat(q.get('hour'));
+    if (!isNaN(h)) slider.value = ((h % 24) + 24) % 24;
+  } else {
+    const d = new Date();
+    slider.value = d.getHours() + d.getMinutes()/60;   // 默认落到"现在"
+  }
+})();
+
+const JUMPS = [
+  ['拂晓 5:00', 5.0], ['日出 07:04', 7.07], ['正午 12:00', 12],
+  ['日落 16:55', 16.92], ['晚霞 18:30', 18.5], ['深夜 22:00', 22]
+];
+const jumpsEl = document.getElementById('jumps');
+JUMPS.forEach(([label, h])=>{
+  const b = document.createElement('button');
+  b.textContent = label;
+  b.onclick = ()=>{ stop(); slider.value = h; draw(); };
+  jumpsEl.appendChild(b);
+});
+
+function phaseName(hour, sk){
+  if (sk.sun.up){
+    if (sk.sun.p < 0.09) return '日出前后';
+    if (sk.sun.p > 0.91) return '日落前';
+    if (hour < 11) return '上午';
+    if (hour < 13) return '正午';
+    return '下午';
+  }
+  if (hour < sk.sunrise) {
+    if (hour > sk.sunrise - 1.2) return '拂晓';
+    return '后半夜';
+  }
+  if (hour > sk.sunset) {
+    if (hour < sk.sunset + 1.2) return '黄昏';
+    return '入夜 / 夜间';
+  }
+  return '夜间';
+}
+
+/* 只重画 240 画布（粒子动画走这条，~30fps）。
+   面板/24 小时条/胶片不参与，否则每帧 1200 次 skyCalc，直接卡死。 */
+function drawMain(){
+  animT = performance.now()/1000;
+  drawScene(ctx, 3, parseFloat(slider.value), iconSel.value, {t: animT});
+}
+
+function draw(){
+  const hour = parseFloat(slider.value);
+  const icon = iconSel.value;
+
+  animT = performance.now()/1000;
+  const sk = drawScene(ctx, 3, hour, icon, {t: animT});
+
+  clockEl.textContent = fmtClock(hour);
+  const ph = phaseName(hour, sk);
+  phaseEl.innerHTML = `${ph}　<span class="badge">user 长按 A 的演示格：${nearestDemo(hour)}</span>`;
+
+  const sunUp = sk.sun.up, moonUp = sk.moon.up;
+  const rows = [
+    ['昼长 / 季节', `${sk.dl.toFixed(2)} 小时（doy ${doyOf(dateInput.value)}）`],
+    ['日出 / 日落', `${fmtClock(sk.sunrise)} ／ ${fmtClock(sk.sunset)}`],
+    ['太阳', sunUp
+      ? `<span class="k">在</span> p=${sk.sun.p.toFixed(3)} 高度=${sk.sun.ele.toFixed(2)} 坐标=(${sk.sun.x},${sk.sun.y}) 日色=<span class="sw" style="background:${hex6(sk.sun.color)}"></span>${hex6(sk.sun.color)}`
+      : `<span class="m">未升起</span>`],
+    ['月亮', moonUp
+      ? `<span class="k">在</span> p=${sk.moon.p.toFixed(3)} 高度=${sk.moon.ele.toFixed(2)} 坐标=(${sk.moon.x},${sk.moon.y})`
+      : `<span class="m">未升起</span>`],
+    ['天光层', `<span class="sw" style="background:${hex6(sk.sky.color)}"></span>${hex6(sk.sky.color)} / 浓度 ${sk.sky.opa}` + (sk.sky.opa===0 ? '　<span class="m">（白天不染色，底图原样）</span>' : '')],
+    ['天气遮罩', sk.tint.opa ? `<span class="sw" style="background:${hex6(sk.tint.color)}"></span>${hex6(sk.tint.color)} / ${sk.tint.opa}（已按夜色打折）` : '<span class="m">无</span>'],
+    ['风力', `${sk.windSpeed.toFixed(1)} m/s → 风档 <b>${sk.wind}</b>` + (sk.wind === 0 ? '　<span class="m">（无风纹/落叶）</span>' : '')],
+    ['绘制内容', `太阳${sk.st.sun&&sunUp?'画':'不画'}　月亮${sk.st.moon&&!sunUp?'画':'不画'}　星${sk.st.stars}　`
+      + (sk.st.rain ? `雨${14+sk.wind*3+5+sk.wind*2}条(远+近)` : '')
+      + (sk.st.snow ? `雪${22+sk.wind*2}片` : '')
+      + (sk.st.fog ? '　雾带6' : '')
+      + (!sk.st.rain && !sk.st.snow && sk.wind >= 1 ? `　风纹${2+sk.wind*2}　落叶${4+sk.wind*2}` : '')]
+  ];
+  readout.innerHTML = rows.map(([k,v])=>`<tr><td>${k}</td><td>${v}</td></tr>`).join('');
+
+  logline.textContent =
+    `天气外观: ${icon} 天光=${sk.sky.color.toString(16).padStart(6,'0')}/${sk.sky.opa} ` +
+    `遮罩=${(sk.tint.color).toString(16).padStart(6,'0')}/${sk.tint.opa} ` +
+    `太阳=${sunUp?1:0}(${sk.sun.x},${sk.sun.y}) 月亮=${moonUp?1:0}(${sk.moon.x},${sk.moon.y}) ` +
+    `雨=${sk.st.rain} 雪=${sk.st.snow} 星=${sk.st.stars}`;
+
+  drawStrip();
+  drawFilm();
+  if (playing) requestAnimationFrame(tick);
+}
+
+function nearestDemo(hour){
+  const demos = [5.5,6.5,8,12,16.5,17.5,18.5,20,23,2];
+  let best = demos[0], bd = 99;
+  demos.forEach(d=>{ const diff = Math.min(Math.abs(hour-d), 24-Math.abs(hour-d)); if (diff<bd){bd=diff;best=d;} });
+  return fmtClock(best);
+}
+
+function tick(){
+  if (!playing) return;
+  const dt = (performance.now() - t0)/1000;
+  let h = hour0 + dt * 2;          // 2 小时/秒 → 12 秒走完一天
+  if (h >= 24) { h = 0; hour0 = 0; t0 = performance.now(); }
+  slider.value = h;
+  draw();
+}
+
+function play(){ if (playing) return; playing = true;
+  hour0 = parseFloat(slider.value); t0 = performance.now();
+  document.getElementById('play').classList.add('on');
+  document.getElementById('play').textContent = '⏸ 暂停';
+  requestAnimationFrame(tick);
+}
+function stop(){ if (!playing) return; playing = false;
+  document.getElementById('play').classList.remove('on');
+  document.getElementById('play').textContent = '▶ 走一整天';
+}
+document.getElementById('play').onclick = ()=> playing ? stop() : play();
+
+/* 24 小时条：底色=天光色（叠在一层"白天蓝"上，浓度 0 的时刻也能看出是白天），
+   上面两条弧线分别是太阳（暖色）和月亮（冷白），白竖线是当前时刻 */
+function drawStrip(){
+  const c = stripCv.getContext('2d');
+  const W = stripCv.width, H = stripCv.height;
+  const doy = doyOf(dateInput.value), icon = iconSel.value;
+  const TOP = 8, BOT = H - 16;            // 绘制区（下方留刻度）
+  c.clearRect(0,0,W,H);
+
+  const ymap = (y)=> TOP + (y - 20)/(110) * (BOT - TOP);
+
+  for (let x=0;x<W;x++){
+    const h = x/W*24;
+    const sk = skyCalc(h, doy, icon);
+    // 先铺"白天蓝"，再叠天光色 —— 浓度 0 的时段也不会变成透明
+    c.fillStyle = '#7FB6DC';
+    c.fillRect(x, 0, 1, H);
+    c.fillStyle = hex2css(sk.sky.color, sk.sky.opa/255);
+    c.fillRect(x, 0, 1, H);
+  }
+
+  // 参考线：正午最高处 / 地平线
+  c.strokeStyle = 'rgba(255,255,255,.28)'; c.lineWidth = 1;
+  [SKY_Y_TOP, SKY_Y_HOR].forEach(y=>{
+    c.beginPath(); c.moveTo(0, ymap(y)); c.lineTo(W, ymap(y)); c.stroke();
+  });
+
+  // 两条轨迹
+  for (let x=0;x<W;x++){
+    const h = x/W*24, sk = skyCalc(h, doy, icon);
+    if (sk.sun.up){
+      c.fillStyle = hex6(sk.sun.color);
+      c.fillRect(x, ymap(sk.sun.y)-1.5, 2.5, 3);
+    }
+    if (sk.moon.up){
+      c.fillStyle = 'rgba(232,242,255,.95)';
+      c.fillRect(x, ymap(sk.moon.y)-1.5, 2.5, 3);
+    }
+  }
+
+  // 刻度（白字加暗描边，昼夜底都能看清）
+  c.font = '11px "Microsoft YaHei",sans-serif';
+  c.textBaseline = 'top';
+  for (let h=0;h<=24;h+=3){
+    const x = h/24*W;
+    c.fillStyle = 'rgba(255,255,255,.35)';
+    c.fillRect(x, BOT, 1, 6);
+    const label = String(h);
+    const tx = Math.min(Math.max(x-6, 2), W-18);
+    c.fillStyle = 'rgba(0,0,0,.5)';
+    c.fillText(label, tx+1, BOT+5);
+    c.fillStyle = '#fff';
+    c.fillText(label, tx, BOT+4);
+  }
+
+  // 当前时刻
+  const cur = parseFloat(slider.value)/24*W;
+  c.fillStyle = '#fff'; c.fillRect(cur-1, 0, 2, H);
+  c.fillStyle = 'rgba(255,255,255,.85)';
+  c.beginPath(); c.arc(cur, 5, 3, 0, 7); c.fill();
+
+  const sk0 = skyCalc(0, doy, icon);
+  document.getElementById('stripnote').innerHTML =
+    `底色是天光色（叠在一层"白天蓝"上，所以浓度 0 的正午也能看出是白天）；` +
+    `<span style="color:#FFC98C">暖色点串</span>是太阳轨迹，` +
+    `<span style="color:#CFE0FF">冷白点串</span>是月亮轨迹，白竖线是当前时刻。` +
+    `这一天昼长 ${sk0.dl.toFixed(2)} 小时，日出 ${fmtClock(sk0.sunrise)}、日落 ${fmtClock(sk0.sunset)}。`;
+}
+
+/* 胶片 */
+let filmBuilt = false;
+function drawFilm(){
+  if (filmBuilt) return;
+  filmBuilt = true;
+  for (let h=0; h<24; h+=2){
+    const fig = document.createElement('figure');
+    const cv = document.createElement('canvas');
+    cv.width = 240; cv.height = 240;
+    cv.style.imageRendering = 'auto';
+    const cap = document.createElement('figcaption');
+    cap.textContent = fmtClock(h);
+    fig.appendChild(cv); fig.appendChild(cap);
+    fig.onclick = ()=>{ stop(); slider.value = h; draw(); };
+    filmEl.appendChild(fig);
+    const c2 = cv.getContext('2d');
+    setTimeout(()=>drawScene(c2, 1, h, iconSel.value, {text:false, t:0}), 0);
+  }
+}
+
+slider.oninput = ()=>{ stop(); draw(); };
+iconSel.onchange = ()=>{ filmEl.innerHTML = ''; filmBuilt = false; draw(); };
+dateInput.onchange = ()=>{ filmEl.innerHTML = ''; filmBuilt = false; draw(); };
+
+/* 粒子动效：静帧下也让雨/雪/风/雾一直活着（只重画画布，不碰面板） */
+let lastAnim = 0;
+function loop(){
+  const now = performance.now();
+  if (!playing && now - lastAnim > 33){ lastAnim = now; drawMain(); }
+  requestAnimationFrame(loop);
+}
+draw();
+loop();
+</script>
+</body>
+</html>

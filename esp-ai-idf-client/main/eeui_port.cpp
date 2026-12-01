@@ -28,6 +28,8 @@
 #include "core/lv_refr.h"
 #include "nvs_flash.h"
 #include "nvs.h"
+#include "ui_theme.h"
+#include "ui_wallpaper.h"
 #include <math.h>
 #include <time.h>  /* time_t / localtime_r（屏保时钟） */
 #include "cJSON.h" /* show_card 卡片 JSON 解析 */
@@ -44,6 +46,8 @@ extern const lv_img_dsc_t launcher_games_icon;
 extern const lv_img_dsc_t launcher_ebook_icon;
 extern const lv_img_dsc_t launcher_friend_icon;
 extern const lv_img_dsc_t launcher_settings_icon;
+extern const lv_img_dsc_t launcher_store_icon;
+extern const lv_img_dsc_t launcher_weather_icon;
 
 // 暂停所有后台 UI 刷新（开机功能选择 / 游戏模式期间，防止后台任务盖住主界面）
 static bool s_ui_suspended = false;
@@ -93,6 +97,11 @@ static void apply_ui_suspended_locked(bool suspended)
         ESP_LOGI("eeui_port", "[UI-SUSPEND] 恢复完成：恢复 %d 个，失效 %d 个", restored, stale);
         s_hidden_cnt = 0;
     }
+}
+
+extern "C" bool eeui_port_ui_suspended(void)
+{
+    return s_ui_suspended;
 }
 
 extern "C" void eeui_port_set_ui_suspended(bool suspended)
@@ -274,7 +283,7 @@ static void lvgl_task(void *arg)
     vTaskDelay(pdMS_TO_TICKS(200));
     s_lvgl_ready = true;
     while (1) {
-        if (xSemaphoreTake(s_lvgl_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+        if (xSemaphoreTakeRecursive(s_lvgl_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
             /* 补执行之前因取锁失败被搁置的挂起/恢复请求（已持锁） */
             int8_t pending = s_pending_suspend;
             if (pending >= 0) {
@@ -286,7 +295,7 @@ static void lvgl_task(void *arg)
             }
             ui_pending_poll_locked();
             lv_timer_handler();
-            xSemaphoreGive(s_lvgl_mutex);
+            xSemaphoreGiveRecursive(s_lvgl_mutex);
         }
         /* 2ms 间隔：动画期间帧距更稳（菜单切换滑动更顺滑），空闲时 handler 无开销 */
         vTaskDelay(pdMS_TO_TICKS(2));
@@ -296,24 +305,24 @@ static void lvgl_task(void *arg)
 // ==================== 锁包装 ====================
 static bool lvgl_lock(uint32_t timeout_ms)
 {
-    return xSemaphoreTake(s_lvgl_mutex, pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
+    return xSemaphoreTakeRecursive(s_lvgl_mutex, pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
 }
 
 static void lvgl_unlock(void)
 {
-    xSemaphoreGive(s_lvgl_mutex);
+    xSemaphoreGiveRecursive(s_lvgl_mutex);
 }
 
 // ==================== 公共锁接口（供 Lua 等外部模块使用）====================
 bool eeui_port_lvgl_lock(uint32_t timeout_ms)
 {
     if (!s_lvgl_mutex) return false;
-    return xSemaphoreTake(s_lvgl_mutex, pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
+    return xSemaphoreTakeRecursive(s_lvgl_mutex, pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
 }
 
 void eeui_port_lvgl_unlock(void)
 {
-    if (s_lvgl_mutex) xSemaphoreGive(s_lvgl_mutex);
+    if (s_lvgl_mutex) xSemaphoreGiveRecursive(s_lvgl_mutex);
 }
 
 void *eeui_port_get_display(void)
@@ -397,9 +406,14 @@ esp_err_t eeui_port_init(void)
     esp_lcd_panel_io_spi_config_t io_config = {};
     io_config.dc_gpio_num = (gpio_num_t)board_get_config()->display_spi_dc;
     io_config.cs_gpio_num = (gpio_num_t)board_get_config()->display_spi_cs;
-    /* 80MHz：ST7789 240x240 在 S3 上稳定可用；全帧 SPI 传输 23ms→12ms，
-       菜单滑动/表情动画明显更顺滑。若个别屏花屏可回退 40MHz */
-    io_config.pclk_hz = 80 * 1000 * 1000;
+    /* 80MHz：ST7789 240x240 焊接在板上时稳定可用；全帧 SPI 传输 23ms→12ms，
+       菜单滑动/表情动画明显更顺滑。
+       面包板飞线 + 2.8 寸大屏（240x320，整帧 153KB）用 40MHz 更稳：
+       时长由板型的 display_spi_mhz 决定（0 = 80MHz）。 */
+    int spi_mhz = board_get_config()->display_spi_mhz;
+    if (spi_mhz <= 0) spi_mhz = 80;
+    io_config.pclk_hz = spi_mhz * 1000 * 1000;
+    ESP_LOGI(TAG, "LCD SPI 时钟: %d MHz", spi_mhz);
     io_config.lcd_cmd_bits = 8;
     io_config.lcd_param_bits = 8;
     io_config.spi_mode = 0;
@@ -414,7 +428,10 @@ esp_err_t eeui_port_init(void)
     ESP_ERROR_CHECK(esp_lcd_new_panel_st7789(panel_io, &panel_config, &panel));
     ESP_ERROR_CHECK(esp_lcd_panel_reset(panel));
     ESP_ERROR_CHECK(esp_lcd_panel_init(panel));
-    esp_lcd_panel_invert_color(panel, true);
+    /* 颜色反相由板型决定：2.8 寸 IPS（240x320）这类面板出厂就是反相的，
+       不发 INVON 会整屏显示成负片（白底变黑底）；1.54 寸屏一直需要反相。 */
+    esp_lcd_panel_invert_color(panel, board_get_config()->display_invert);
+    ESP_LOGI(TAG, "颜色反相: %s", board_get_config()->display_invert ? "开" : "关");
     ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel, true));
 
     s_panel_io = panel_io;
@@ -449,25 +466,60 @@ esp_err_t eeui_port_init(void)
         ESP_LOGI(TAG, "无背光引脚，跳过");
     }
 
-    s_lvgl_mutex = xSemaphoreCreateMutex();
+    // 递归锁：界面回调里（已持锁）可能再调一层会取锁的函数（如壁纸/主题），
+    // 普通互斥量会在同任务内自锁死，递归锁对单任务重入直接计数放行。
+    s_lvgl_mutex = xSemaphoreCreateRecursiveMutex();
     if (!s_lvgl_mutex) return ESP_ERR_NO_MEM;
 
-    xSemaphoreTake(s_lvgl_mutex, portMAX_DELAY);
+    xSemaphoreTakeRecursive(s_lvgl_mutex, portMAX_DELAY);
     lv_init();
 
     // 根据实际屏幕尺寸动态分配显示缓冲区（DMA-capable 内部 RAM）
-    // memfix16：只分配单缓冲。ai-vox3 常驻 AFE+WS 后内部 RAM 仅 ~9KB、
-    // 最大连续块 3.9KB，双缓冲白白多占 4.8KB，导致表情下载/OTA 全部因
-    // 内存不足被跳过。单缓冲在 240x240 小屏上撕裂几乎不可见。
-    size_t buf_size = (size_t)s_screen_width * 10 * 2;
-    s_buf1 = (uint8_t *)heap_caps_malloc(buf_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    /* 行数自适应：条带越少，SPI 命令开销越小、LVGL 渲染分块越少。
+       240x320 整帧 150KB，40MHz 下全帧传输 30ms 已是硬底线；但若按老的
+       固定 10 行（4800B）切，一屏要 32 个条带，每带一次 CASET/RASET/RAMWR
+       + CS 翻转，开销翻倍，2.8 寸实测明显卡顿、滑动掉帧。
+       这里从大到小试：20 行 → 10 行，取第一个能分配到的。
+       为什么上限是 20 行而不是 40/80：
+       - 条带数的命令开销其实很小（每带 ~20us，16 带才 0.3ms，而全帧传输
+         40MHz 下就是 30ms），所以大 buffer 省不了多少；
+       - 真正的收益来自**双缓冲**：渲染下一块的同时 DMA 在发上一块，把原来
+         「渲染 20ms + 传输 30ms」的串行 50ms 压到 ~30ms；
+       - 而显示缓冲是常驻内部 RAM，40 行双缓冲（38KB）实测把最大连续块从
+         40KB 打到 11.5KB，触发内存自检告警，表情下载/OTA 会零星失败。
+       20 行双缓冲只多占 14KB，最大连续块仍在安全区。
+
+       【只对 320 高屏生效】240x240 的板型（VOX3 / 1.54 寸面包板）本来就流畅，
+       而且 VOX3 常驻 AFE+WS 后内部 RAM 极紧，绝不能多占这 14KB。
+       所以 240 高仍用原来的 10 行单缓冲，行为与旧固件完全一致，零回归风险。 */
+    bool tall_panel = (s_screen_height >= 320);
+    static const int s_rows_tall[]   = {20, 10};
+    static const int s_rows_normal[] = {10};
+    const int *rows_cand  = tall_panel ? s_rows_tall : s_rows_normal;
+    const size_t rows_cnt = tall_panel ? 2 : 1;
+    size_t buf_size = 0;
+    int buf_rows = 0;
+    for (size_t i = 0; i < rows_cnt; i++) {
+        int rows = rows_cand[i];
+        if (rows > s_screen_height) continue;
+        size_t bs = (size_t)s_screen_width * (size_t)rows * 2;
+        s_buf1 = (uint8_t *)heap_caps_malloc(bs, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+        if (s_buf1) { buf_size = bs; buf_rows = rows; break; }
+    }
     s_buf2 = NULL;
     if (!s_buf1) {
         ESP_LOGE(TAG, "显示缓冲区分配失败");
-        xSemaphoreGive(s_lvgl_mutex);
+        xSemaphoreGiveRecursive(s_lvgl_mutex);
         vSemaphoreDelete(s_lvgl_mutex); s_lvgl_mutex = NULL;
         return ESP_FAIL;
     }
+    /* 第二块做双缓冲：LVGL 渲染下一块的同时 DMA 在发上一块，省掉串行等待。
+       只给 320 高屏尝试（240 高板型内存紧且本来够快）；分配失败就退回单缓冲。 */
+    if (tall_panel) {
+        s_buf2 = (uint8_t *)heap_caps_malloc(buf_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    }
+    ESP_LOGI(TAG, "显示缓冲: %d 行 x %d px = %u B, %s", buf_rows, s_screen_width,
+             (unsigned)buf_size, s_buf2 ? "双缓冲" : "单缓冲");
 
     s_display = lv_display_create(s_screen_width, s_screen_height);
     lv_display_set_color_format(s_display, LV_COLOR_FORMAT_RGB565);
@@ -489,11 +541,10 @@ esp_err_t eeui_port_init(void)
     lv_obj_set_style_pad_all(s_container, 0, 0);
     lv_obj_set_style_radius(s_container, 0, 0);
     lv_obj_set_style_bg_color(s_container, lv_color_white(), 0);
-    /* 屏幕本体底色改深色：AI 界面容器始终覆盖全屏，屏幕底色只在
+    /* 屏幕本体底色走壁纸：AI 界面容器始终覆盖全屏，屏幕底色只在
        游戏/菜单/对讲等切换间隙可见——避免这些间隙闪一帧白屏 */
-    lv_obj_set_style_bg_color(lv_scr_act(), lv_color_hex(0x0E1620), 0);
-    lv_obj_set_style_bg_opa(lv_scr_act(), LV_OPA_COVER, 0);
-    xSemaphoreGive(s_lvgl_mutex);
+    ui_wallpaper_apply(lv_scr_act());
+    xSemaphoreGiveRecursive(s_lvgl_mutex);
 
     esp_timer_create_args_t tick_args = {};
     tick_args.callback = lv_tick_cb;
@@ -701,8 +752,10 @@ void eeui_port_render_ota_percent(int percent)
                  进度环    y=74 直径 122 → 74..196（上下各留 ≥10px）
                  百分比    环内居中（约 121..149）
                  状态行    y=206 高 22 → 206..228（距环 10px，距底 12px） */
+            /* 屏高比 240 多出来的部分，均分到进度环上下，240x240 时 dy=0 保持原布局 */
+            const int dy = (s_screen_height - 240) / 2;
             lv_obj_t *ota_title = lv_label_create(s_ota_overlay);
-            lv_obj_set_width(ota_title, 240);
+            lv_obj_set_width(ota_title, s_screen_width);
             lv_obj_set_style_text_align(ota_title, LV_TEXT_ALIGN_CENTER, 0);
             lv_obj_set_style_text_font(ota_title, &font_puhui_16_4, 0);
             lv_obj_set_style_text_color(ota_title, lv_color_hex(0x8FA6B2), 0);
@@ -711,7 +764,7 @@ void eeui_port_render_ota_percent(int percent)
 
             // 版本/文件名提示行（下载开始后由 eeui_port_ota_set_info 更新）
             s_ota_info_label = lv_label_create(s_ota_overlay);
-            lv_obj_set_width(s_ota_info_label, 216);
+            lv_obj_set_width(s_ota_info_label, s_screen_width - 24);
             lv_obj_set_style_text_align(s_ota_info_label, LV_TEXT_ALIGN_CENTER, 0);
             lv_obj_set_style_text_font(s_ota_info_label, &font_puhui_16_4, 0);
             lv_obj_set_style_text_color(s_ota_info_label, lv_color_hex(0x4ECDC4), 0);
@@ -725,7 +778,7 @@ void eeui_port_render_ota_percent(int percent)
             lv_arc_set_bg_angles(s_ota_arc, 0, 360);
             lv_arc_set_range(s_ota_arc, 0, 100);
             lv_obj_set_size(s_ota_arc, 122, 122);
-            lv_obj_align(s_ota_arc, LV_ALIGN_TOP_MID, 0, 74);
+            lv_obj_align(s_ota_arc, LV_ALIGN_TOP_MID, 0, 74 + dy);
 
             // 百分比文字（居中于进度环内）
             s_ota_label = lv_label_create(s_ota_overlay);
@@ -741,7 +794,7 @@ void eeui_port_render_ota_percent(int percent)
             lv_obj_set_style_text_align(s_ota_status_label, LV_TEXT_ALIGN_CENTER, 0);
             lv_obj_set_style_text_color(s_ota_status_label, lv_color_hex(0x8FA6B2), 0);
             lv_label_set_text(s_ota_status_label, "请勿断电");
-            lv_obj_align(s_ota_status_label, LV_ALIGN_TOP_MID, 0, 206);
+            lv_obj_align(s_ota_status_label, LV_ALIGN_TOP_MID, 0, 206 + dy);
 
             // 移除 knob，不可点击
             lv_obj_remove_style(s_ota_arc, NULL, LV_PART_KNOB);
@@ -853,7 +906,7 @@ extern "C" void eeui_port_ota_prompt_show(const char *version, const char *size_
          操作说明  y=180 高 22（16px）→ 180..202（卡片内底 208） */
     lv_obj_t *card = lv_obj_create(s_ota_prompt);
     lv_obj_remove_style_all(card);
-    lv_obj_set_pos(card, 12, 16);
+    lv_obj_set_pos(card, 12, (s_screen_height - 208) / 2);
     lv_obj_set_size(card, 216, 208);
     lv_obj_set_style_radius(card, 14, 0);
     lv_obj_set_style_bg_color(card, lv_color_hex(0x1B242C), 0);
@@ -916,15 +969,6 @@ extern "C" void eeui_port_ota_prompt_show(const char *version, const char *size_
         s_ota_prompt_btn[i] = b;
     }
 
-    /* 操作说明行：位于选项行下方，独立一行 */
-    lv_obj_t *hint = lv_label_create(card);
-    lv_obj_set_width(hint, 192);
-    lv_obj_set_pos(hint, 12, 180);
-    lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_text_font(hint, &font_puhui_16_4, 0);
-    lv_obj_set_style_text_color(hint, lv_color_hex(0x7C919C), 0);
-    lv_label_set_long_mode(hint, LV_LABEL_LONG_DOT);
-    lv_label_set_text(hint, "短按切换 · 长按确认");
     s_ota_prompt_sel = 0;
     ota_prompt_apply_choice();
     lv_obj_move_foreground(s_ota_prompt);
@@ -954,6 +998,140 @@ extern "C" void eeui_port_ota_prompt_hide(void)
     }
     s_ota_prompt = NULL;
     s_ota_prompt_btn[0] = s_ota_prompt_btn[1] = NULL;
+    eeui_port_lvgl_unlock();
+}
+
+// ==================== 绑定码提示弹窗（确认 / 取消） ====================
+// 与升级询问弹窗同一交互模型：BOOT 短按切换选项、长按确认（交互在 launcher.c）。
+// 颜色取当前主题；服务端重连下发新码时经 update_code 实时刷新。
+static lv_obj_t *s_bind_prompt = NULL;
+static lv_obj_t *s_bind_code_label = NULL;
+static lv_obj_t *s_bind_btn[2] = {NULL, NULL};
+static int s_bind_sel = 0;
+
+static void bind_prompt_apply_choice(void)
+{
+    const ui_palette_t *pal = ui_theme_palette();
+    for (int i = 0; i < 2; i++) {
+        lv_obj_t *b = s_bind_btn[i];
+        if (b == NULL || !lv_obj_is_valid(b)) continue;
+        bool sel = (i == s_bind_sel);
+        lv_obj_set_style_bg_color(b, lv_color_hex(sel ? pal->accent : pal->card), 0);
+        lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(b, sel ? 0 : 1, 0);
+        lv_obj_set_style_border_color(b, lv_color_hex(pal->border), 0);
+        lv_obj_t *txt = lv_obj_get_child(b, 0);
+        if (txt && lv_obj_is_valid(txt)) {
+            lv_obj_set_style_text_color(
+                txt, lv_color_hex(sel ? pal->on_accent : pal->text), 0);
+        }
+    }
+}
+
+extern "C" void eeui_port_bind_prompt_show(const char *code)
+{
+    if (!s_lvgl_ready) return;
+    if (!lvgl_lock(300)) return;
+    if (s_bind_prompt && lv_obj_is_valid(s_bind_prompt)) {
+        lv_obj_delete(s_bind_prompt);
+        s_bind_prompt = NULL;
+        s_bind_btn[0] = s_bind_btn[1] = NULL;
+        s_bind_code_label = NULL;
+    }
+    const ui_palette_t *pal = ui_theme_palette();
+
+    s_bind_prompt = lv_obj_create(lv_scr_act());
+    lv_obj_remove_style_all(s_bind_prompt);
+    lv_obj_set_size(s_bind_prompt, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_pos(s_bind_prompt, 0, 0);
+    lv_obj_set_style_bg_color(s_bind_prompt, lv_color_hex(pal->overlay), 0);
+    lv_obj_set_style_bg_opa(s_bind_prompt, LV_OPA_70, 0);
+    lv_obj_clear_flag(s_bind_prompt, LV_OBJ_FLAG_SCROLLABLE);
+
+    /* 卡片 216×160 @(12,40)：标题 y=10、绑定码 y=48、选项行 y=104 */
+    lv_obj_t *card = lv_obj_create(s_bind_prompt);
+    lv_obj_remove_style_all(card);
+    lv_obj_set_pos(card, 12, (s_screen_height - 160) / 2);
+    lv_obj_set_size(card, 216, 160);
+    lv_obj_set_style_radius(card, 14, 0);
+    lv_obj_set_style_bg_color(card, lv_color_hex(pal->card), 0);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(card, 1, 0);
+    lv_obj_set_style_border_color(card, lv_color_hex(pal->border), 0);
+    lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *title = lv_label_create(card);
+    lv_obj_set_width(title, 192);
+    lv_obj_set_pos(title, 12, 10);
+    lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(title, &font_puhui_22_4, 0);
+    lv_obj_set_style_text_color(title, lv_color_hex(pal->text_strong), 0);
+    lv_label_set_text(title, "绑定设备");
+
+    s_bind_code_label = lv_label_create(card);
+    lv_obj_set_width(s_bind_code_label, 192);
+    lv_obj_set_pos(s_bind_code_label, 12, 48);
+    lv_obj_set_style_text_align(s_bind_code_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(s_bind_code_label, &font_puhui_22_4, 0);
+    lv_obj_set_style_text_color(s_bind_code_label, lv_color_hex(pal->accent), 0);
+    lv_label_set_text(s_bind_code_label, (code && code[0]) ? code : "--");
+
+    static const char *labels[2] = {"确认", "取消"};
+    for (int i = 0; i < 2; i++) {
+        lv_obj_t *b = lv_obj_create(card);
+        lv_obj_remove_style_all(b);
+        lv_obj_set_pos(b, 16 + i * 100, 104);
+        lv_obj_set_size(b, 84, 34);
+        lv_obj_set_style_radius(b, 17, 0);
+        lv_obj_clear_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_t *t = lv_label_create(b);
+        lv_obj_align(t, LV_ALIGN_CENTER, 0, 0);
+        lv_obj_set_style_text_font(t, &font_puhui_16_4, 0);
+        lv_label_set_text(t, labels[i]);
+        s_bind_btn[i] = b;
+    }
+
+    s_bind_sel = 0;
+    bind_prompt_apply_choice();
+    lv_obj_move_foreground(s_bind_prompt);
+    eeui_port_lvgl_unlock();
+}
+
+extern "C" void eeui_port_bind_prompt_update_code(const char *code)
+{
+    if (!s_bind_prompt || !code || !code[0]) return;
+    if (!lvgl_lock(200)) return;
+    if (s_bind_code_label && lv_obj_is_valid(s_bind_code_label)) {
+        lv_label_set_text(s_bind_code_label, code);
+    }
+    if (s_bind_prompt && lv_obj_is_valid(s_bind_prompt)) {
+        lv_obj_move_foreground(s_bind_prompt);
+    }
+    eeui_port_lvgl_unlock();
+}
+
+extern "C" void eeui_port_bind_prompt_choice(int idx)
+{
+    if (!s_bind_prompt) return;
+    s_bind_sel = (idx == 1) ? 1 : 0;
+    if (!lvgl_lock(120)) return;
+    bind_prompt_apply_choice();
+    if (s_bind_prompt && lv_obj_is_valid(s_bind_prompt)) {
+        lv_obj_move_foreground(s_bind_prompt);
+    }
+    eeui_port_lvgl_unlock();
+}
+
+extern "C" void eeui_port_bind_prompt_hide(void)
+{
+    if (s_bind_prompt == NULL) return;
+    if (!lvgl_lock(300)) return;
+    if (s_bind_prompt && lv_obj_is_valid(s_bind_prompt)) {
+        lv_obj_delete(s_bind_prompt);
+    }
+    s_bind_prompt = NULL;
+    s_bind_code_label = NULL;
+    s_bind_btn[0] = s_bind_btn[1] = NULL;
     eeui_port_lvgl_unlock();
 }
 
@@ -1933,7 +2111,7 @@ void eeui_port_render_signal(int strength)
                 {14, 3, 220, 320},  // 外圈（strength >= 3）
             };
             for (int i = 0; i < 3; i++) {
-                lv_color_t color = strength > arcs[i].limit ? active : grey;
+                lv_color_t color = strength >= arcs[i].limit ? active : grey;
                 for (int a = arcs[i].start; a <= arcs[i].end; a++) {
                     float rad = a * 3.14159f / 180.0f;
                     int x = cx + (int)(arcs[i].radius * cosf(rad));
@@ -2382,15 +2560,25 @@ bool eeui_port_is_robot_mode(void)
     return s_robot_mode;
 }
 
-// ==================== 开机选择菜单（launcher） ====================
-// 五个卡片：AI 聊天 / 游戏 / 电子书 / 好友 / 设置。图标统一用位图资源，
-// 选中卡片用薄荷色描边高亮。
+// ==================== 开机选择菜单（launcher，手机桌面式图标网格） ====================
+// 正方形图标 + 下方文字，3 列 × 2 行为一页，条目铺满一屏后自动分页；
+// A/B 键移动焦点（跨页时轨道整体横移翻页），底部页码圆点指示当前页。
+// 全部颜色取自 ui_theme_palette()，三套主题各自成立。
 static lv_obj_t *s_launcher = NULL;
-static lv_obj_t *s_launcher_row = NULL;   // 卡片横向轨道（随选中项整体滑动）
-static lv_obj_t *s_launcher_cards[5] = {NULL, NULL, NULL, NULL, NULL};
-static lv_obj_t *s_launcher_dot = NULL;   // 选中指示条（左右滑动）
+static lv_obj_t *s_launcher_track = NULL;  // 图标网格轨道（翻页时整条横移）
+/* 尺寸须 >= LAUNCHER_COUNT（宏定义在下方，这里只能写死数字）。
+   加天气后是 7 项，数组留 8 个位置，以后加第 8 个不用再动这里。 */
+static lv_obj_t *s_launcher_cells[8] = {NULL};
+static lv_obj_t *s_launcher_cell_lbl[8] = {NULL};
+static lv_obj_t *s_launcher_dots[8] = {NULL};  // 页码圆点
+static int s_launcher_dots_n = 0;
 static int s_launcher_sel = -1;           // 上次绘制时的选中项
-static lv_obj_t *s_launcher_wifi_canvas = NULL;  // WiFi 信号图标（弧线）
+static int s_launcher_page = -1;          // 上次绘制的页码
+/* WiFi 信号图标：3 条 lv_line 弧 + 1 个圆点（矢量，背景天然透明）。
+   原先用 RGB565 canvas 逐像素画，canvas 没有 alpha，要清掉上一帧只能整块填
+   主题底色——纯色背景下看不出来，换成图片壁纸后就是一块突兀的深色方片。 */
+static lv_obj_t *s_launcher_wifi_arcs[3] = {NULL, NULL, NULL};
+static lv_obj_t *s_launcher_wifi_dot = NULL;
 static int s_launcher_wifi_strength = -1;        // 上次绘制的强度（0~3）
 static lv_obj_t *s_launcher_bat_fill = NULL;   // 电量填充
 static lv_obj_t *s_launcher_bat_label = NULL;  // 电量百分比
@@ -2415,35 +2603,49 @@ static lv_obj_t *launcher_rect(lv_obj_t *parent, int x, int y, int w, int h,
     return o;
 }
 
-#define LAUNCHER_CARD_W 104
-#define LAUNCHER_CARD_H 118
-#define LAUNCHER_CARD_GAP 12
-#define LAUNCHER_CARD_STEP (LAUNCHER_CARD_W + LAUNCHER_CARD_GAP)
-#define LAUNCHER_ROW_W (LAUNCHER_CARD_W * 5 + LAUNCHER_CARD_GAP * 4)
+#define LAUNCHER_COUNT   7
+#define LAUNCHER_COLS    3
+#define LAUNCHER_ROWS    2
+#define LAUNCHER_CELLS   (LAUNCHER_COLS * LAUNCHER_ROWS)   // 每页 6 格
+#define LAUNCHER_PAGES   ((LAUNCHER_COUNT + LAUNCHER_CELLS - 1) / LAUNCHER_CELLS)
+#define LAUNCHER_CELL_W  74
+#define LAUNCHER_CELL_H  82
+#define LAUNCHER_GRID_X  9
+#define LAUNCHER_GRID_Y_MIN  52   // 最靠上的位置（240x240 屏即用此值）
+#define LAUNCHER_GRID_H  (LAUNCHER_ROWS * LAUNCHER_CELL_H)   // 164
+#define LAUNCHER_DOT_SIZE  6
+#define LAUNCHER_DOT_STEP  16
+#define LAUNCHER_DOTS_GAP  10     // 网格底到页码圆点的间距
 
-/* 卡片轨道只覆盖卡片上下浮动的范围（屏幕 y 46~186）。轨道一旦平移，LVGL 会把
-   它的整个包围盒判为失效：以前轨道高度写成 240，切换动画每一帧都在重绘整屏
-   （含顶部 WiFi/电量/服务灯和底部提示），单缓冲 10 行小块要 24 次「渲染+等 DMA」
-   才能刷完一帧，30fps 下就是肉眼可见的卡顿。收窄到卡片带后只重绘 240x140。 */
-#define LAUNCHER_STRIP_Y   46
-#define LAUNCHER_STRIP_H   140
-#define LAUNCHER_CARD_Y    10   /* 带内基准 y，屏幕上仍是 56 */
+/* 屏幕高度自适应：240x240 时等于原来的 52/210；240x320 时整块（网格+圆点）
+   在竖向居中，不会把多出来的 80px 全堆在底部。 */
+static int launcher_grid_y(void)
+{
+    int block = LAUNCHER_GRID_H + LAUNCHER_DOTS_GAP + LAUNCHER_DOT_SIZE;
+    int y = (s_screen_height - block) / 2;
+    return y < LAUNCHER_GRID_Y_MIN ? LAUNCHER_GRID_Y_MIN : y;
+}
+static int launcher_dots_y(void)
+{
+    return launcher_grid_y() + LAUNCHER_GRID_H + LAUNCHER_DOTS_GAP;
+}
+
 /* 菜单期间的刷新周期：33ms（30fps）只有 5~6 帧，滑动像跳格。菜单是静态界面、
    不叠加 TTS/表情动画，提到 16ms（60fps）不影响音频链路；退出菜单恢复默认值。 */
 #define LAUNCHER_REFR_FAST_MS 16
 
-/* 选中态的颜色渐变只建一次：每次切换都重新 set_style_transition 会让 5 张卡
+/* 选中态的颜色渐变只建一次：每次切换都重新 set_style_transition 会让多张卡
    重新解析样式并各失效一次，白白多刷几块区域。 */
 static lv_style_transition_dsc_t *launcher_transition(void)
 {
     static lv_style_transition_dsc_t s_trans;
     static bool s_ready = false;
     static const lv_style_prop_t props[] = {
-        LV_STYLE_BG_COLOR, LV_STYLE_BORDER_COLOR, LV_STYLE_BORDER_WIDTH,
-        LV_STYLE_BORDER_OPA, 0,
+        LV_STYLE_BG_COLOR, LV_STYLE_BG_OPA, LV_STYLE_BORDER_COLOR,
+        LV_STYLE_BORDER_WIDTH, 0,
     };
     if (!s_ready) {
-        lv_style_transition_dsc_init(&s_trans, props, lv_anim_path_ease_out, 180, 0, NULL);
+        lv_style_transition_dsc_init(&s_trans, props, lv_anim_path_ease_out, 150, 0, NULL);
         s_ready = true;
     }
     return &s_trans;
@@ -2455,46 +2657,52 @@ static void launcher_set_refr_period(uint32_t ms)
     if (t) lv_timer_set_period(t, ms);
 }
 
-static void launcher_build_card(int idx, const char *title)
+static void launcher_build_cell(int idx, const char *title)
 {
-    lv_obj_t *card = lv_obj_create(s_launcher_row);
-    lv_obj_remove_style_all(card);
-    lv_obj_set_pos(card, idx * LAUNCHER_CARD_STEP, LAUNCHER_CARD_Y);
-    lv_obj_set_size(card, LAUNCHER_CARD_W, LAUNCHER_CARD_H);
-    lv_obj_set_style_transition(card, launcher_transition(), 0);
-    lv_obj_set_style_radius(card, 14, 0);
-    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
-    lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
-    s_launcher_cards[idx] = card;
+    int page = idx / LAUNCHER_CELLS;
+    int inpage = idx % LAUNCHER_CELLS;
+    int col = inpage % LAUNCHER_COLS;
+    int row = inpage / LAUNCHER_COLS;
+    lv_obj_t *cell = lv_obj_create(s_launcher_track);
+    lv_obj_remove_style_all(cell);
+    lv_obj_set_pos(cell, page * s_screen_width + LAUNCHER_GRID_X + col * LAUNCHER_CELL_W,
+                   row * LAUNCHER_CELL_H);
+    lv_obj_set_size(cell, LAUNCHER_CELL_W, LAUNCHER_CELL_H);
+    lv_obj_set_style_transition(cell, launcher_transition(), 0);
+    lv_obj_set_style_radius(cell, 16, 0);
+    lv_obj_set_style_bg_opa(cell, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(cell, 0, 0);
+    lv_obj_clear_flag(cell, LV_OBJ_FLAG_SCROLLABLE);
+    s_launcher_cells[idx] = cell;
 
-    // 图标统一用位图（阿里图标库 → LVGL RGB565A8，56x56 画布、内容高度 38px 居中）
-    static const lv_img_dsc_t *const s_card_icons[5] = {
+    // 图标统一用位图（阿里图标库 → LVGL RGB565A8，56x56）
+    static const lv_img_dsc_t *const s_cell_icons[LAUNCHER_COUNT] = {
         &launcher_ai_icon,       // AI 聊天
         &launcher_games_icon,    // 游戏
+        &launcher_store_icon,    // 应用商店
         &launcher_ebook_icon,    // 电子书
         &launcher_friend_icon,   // 好友
         &launcher_settings_icon, // 设置
+        &launcher_weather_icon,  // 天气
     };
-    lv_obj_t *icon = lv_image_create(card);
-    lv_image_set_src(icon, s_card_icons[idx < 5 ? idx : 0]);
-    lv_obj_set_pos(icon, (LAUNCHER_CARD_W - 56) / 2, 12);
+    lv_obj_t *icon = lv_image_create(cell);
+    lv_image_set_src(icon, s_cell_icons[idx < LAUNCHER_COUNT ? idx : 0]);
+    /* 位图内容在 56px 画布内垂直居中（上下各留 ~9px），画布顶到格顶才能让
+       「图标 + 文字」整块在 76 高的格子里视觉居中，否则整体沉底 */
+    lv_obj_set_pos(icon, (LAUNCHER_CELL_W - 56) / 2, 0);
 
-    lv_obj_t *lbl = lv_label_create(card);
-    lv_obj_set_width(lbl, LAUNCHER_CARD_W);
-    lv_obj_set_pos(lbl, 0, 82);
+    lv_obj_t *lbl = lv_label_create(cell);
+    lv_obj_set_width(lbl, LAUNCHER_CELL_W);
+    /* 文字基线放在 58：图标画布 56 高，原先 52 会让文字压住图标底边，
+       看着"图标和名字挤在一起" */
+    lv_obj_set_pos(lbl, 0, 58);
     lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(lbl, &font_puhui_16_4, 0);
-    lv_obj_set_style_text_color(lbl, lv_color_hex(0xEAF6F3), 0);
     lv_label_set_text(lbl, title);
+    s_launcher_cell_lbl[idx] = lbl;
 }
 
-// 卡片纵向位置动画（选中抬起、未选中下沉）
-static void launcher_anim_y_cb(void *obj, int32_t v)
-{
-    lv_obj_set_y((lv_obj_t *)obj, (lv_coord_t)v);
-}
-
-// 卡片轨道横向滑动
+// 轨道横向滑动（翻页）
 static void launcher_anim_x_cb(void *obj, int32_t v)
 {
     lv_obj_set_x((lv_obj_t *)obj, (lv_coord_t)v);
@@ -2515,67 +2723,105 @@ static void launcher_anim_start(lv_obj_t *obj, lv_anim_exec_xcb_t cb,
     lv_anim_start(&a);
 }
 
-/* 应用选中态：颜色渐变 + 卡片轻微上下浮动 + 轨道平移。
-   prev < 0 表示首次绘制，五张卡都要落样式；否则只动进/出的两张，
-   另外三张状态没变，不设样式也就不产生失效区域。 */
-static void launcher_apply_selection(int selected, int prev, bool animate)
+/* 应用选中态：手机桌面式高亮——选中格垫 card_sel 底色 + accent 描边，
+   文字提亮；未选中格透明底、普通文字色。样式变化由 transition 自动渐变。
+   prev < 0 表示首次绘制，全部格子落样式；否则只动进/出的两格。 */
+static void launcher_apply_selection(int selected, int prev)
 {
-    for (int i = 0; i < 5; i++) {
+    const ui_palette_t *pal = ui_theme_palette();
+    for (int i = 0; i < LAUNCHER_COUNT; i++) {
         if (prev >= 0 && i != selected && i != prev) continue;
-        lv_obj_t *card = s_launcher_cards[i];
-        if (card == NULL || !lv_obj_is_valid(card)) continue;
+        lv_obj_t *cell = s_launcher_cells[i];
+        if (cell == NULL || !lv_obj_is_valid(cell)) continue;
         bool on = (i == selected);
-        lv_obj_set_style_bg_color(card, lv_color_hex(on ? 0x14343B : 0x1B242C), 0);
-        lv_obj_set_style_border_width(card, on ? 3 : 2, 0);
-        lv_obj_set_style_border_color(card, lv_color_hex(on ? 0x4ECDC4 : 0x2C3A44), 0);
-        lv_obj_set_style_border_opa(card, LV_OPA_COVER, 0);
-
-        lv_coord_t ty = LAUNCHER_CARD_Y + (on ? -6 : 4);
-        if (animate) {
-            launcher_anim_start(card, launcher_anim_y_cb, lv_obj_get_y(card), ty, 180);
-        } else {
-            lv_obj_set_y(card, ty);
-        }
-    }
-
-    /* 整条卡片轨道平移，让选中卡片居中 */
-    if (s_launcher_row && lv_obj_is_valid(s_launcher_row)) {
-        lv_coord_t row_x = 120 - (selected * LAUNCHER_CARD_STEP + LAUNCHER_CARD_W / 2);
-        if (animate) {
-            launcher_anim_start(s_launcher_row, launcher_anim_x_cb,
-                                lv_obj_get_x(s_launcher_row), row_x, 180);
-        } else {
-            lv_obj_set_x(s_launcher_row, row_x);
+        lv_obj_set_style_bg_color(cell, lv_color_hex(pal->card_sel), 0);
+        lv_obj_set_style_bg_opa(cell, on ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(cell, on ? 2 : 0, 0);
+        lv_obj_set_style_border_color(cell, lv_color_hex(pal->accent), 0);
+        lv_obj_t *lbl = s_launcher_cell_lbl[i];
+        if (lbl && lv_obj_is_valid(lbl)) {
+            lv_obj_set_style_text_color(
+                lbl, lv_color_hex(on ? pal->text_strong : pal->text), 0);
         }
     }
 }
 
-/* 画 WiFi 图标：底部圆点 + 三圈弧线（强度 0~3） */
+/* 翻页：轨道横移到目标页 + 页码圆点着色。animate=false 直接落位（首次绘制）。 */
+static void launcher_show_page(int page, bool animate)
+{
+    if (page == s_launcher_page) return;
+    s_launcher_page = page;
+    if (s_launcher_track && lv_obj_is_valid(s_launcher_track)) {
+        int target = -page * s_screen_width;
+        if (animate) {
+            launcher_anim_start(s_launcher_track, launcher_anim_x_cb,
+                                lv_obj_get_x(s_launcher_track), target, 220);
+        } else {
+            lv_obj_set_x(s_launcher_track, target);
+        }
+    }
+    const ui_palette_t *pal = ui_theme_palette();
+    for (int i = 0; i < s_launcher_dots_n; i++) {
+        lv_obj_t *d = s_launcher_dots[i];
+        if (d && lv_obj_is_valid(d)) {
+            lv_obj_set_style_bg_color(
+                d, lv_color_hex(i == page ? pal->accent : pal->track), 0);
+        }
+    }
+}
+
+/* 画 WiFi 图标：底部圆点 + 三圈弧线（强度 0~3），颜色随主题。
+   弧线用 lv_line 折线画，无画布底色，可直接叠在壁纸/任意底色上。 */
+#define WIFI_CX   14
+#define WIFI_CY   17
+#define WIFI_ARC_POINTS  64   /* 单条弧最多 51 点（100°/2° + 1），留余量 */
+
+static lv_point_precise_t s_wifi_pts[3][WIFI_ARC_POINTS];
+
+static void launcher_build_wifi(lv_obj_t *parent, int ox, int oy)
+{
+    /* 半径 / 半张角（与原 canvas 版一致：60° / 90° / 100°） */
+    static const struct { int radius; int half; } arcs[3] = {
+        {6, 30}, {10, 45}, {14, 50},
+    };
+    const ui_palette_t *pal = ui_theme_palette();
+    for (int i = 0; i < 3; i++) {
+        int n = 0;
+        for (int a = 270 - arcs[i].half; a <= 270 + arcs[i].half; a += 2) {
+            float rad = a * 3.14159f / 180.0f;
+            s_wifi_pts[i][n].x = ox + WIFI_CX + arcs[i].radius * cosf(rad);
+            s_wifi_pts[i][n].y = oy + WIFI_CY + arcs[i].radius * sinf(rad);
+            n++;
+        }
+        lv_obj_t *ln = lv_line_create(parent);
+        lv_obj_remove_style_all(ln);
+        lv_line_set_points(ln, s_wifi_pts[i], n);
+        lv_obj_set_pos(ln, 0, 0);
+        lv_obj_set_style_line_width(ln, 2, 0);
+        lv_obj_set_style_line_rounded(ln, true, 0);
+        lv_obj_set_style_line_color(ln, lv_color_hex(pal->dim), 0);
+        lv_obj_remove_flag(ln, LV_OBJ_FLAG_CLICKABLE);
+        s_launcher_wifi_arcs[i] = ln;
+    }
+    s_launcher_wifi_dot = launcher_rect(parent, ox + WIFI_CX - 2, oy + WIFI_CY - 2,
+                                        4, 4, pal->dim, 2);
+}
+
 static void launcher_draw_wifi(int strength)
 {
-    lv_obj_t *cv = s_launcher_wifi_canvas;
-    if (cv == NULL || !lv_obj_is_valid(cv)) return;
-    lv_canvas_fill_bg(cv, lv_color_hex(0x0E1620), LV_OPA_COVER);
-    lv_color_t active = lv_color_make(78, 205, 196);
-    lv_color_t grey = lv_color_make(62, 78, 88);
-    const int cx = 14, cy = 17;
-    canvas_fill_rect(cv, cx - 2, cy - 2, 4, 4,
-                     strength > 0 ? active : grey, LV_OPA_COVER);
-    struct { int radius; int limit; int start; int end; } arcs[] = {
-        {6, 1, 240, 300},
-        {10, 2, 225, 315},
-        {14, 3, 220, 320},
-    };
+    const ui_palette_t *pal = ui_theme_palette();
+    lv_color_t active = lv_color_hex(pal->accent);
+    lv_color_t grey = lv_color_hex(pal->dim);
+
+    if (s_launcher_wifi_dot && lv_obj_is_valid(s_launcher_wifi_dot)) {
+        lv_obj_set_style_bg_color(s_launcher_wifi_dot,
+                                  strength > 0 ? active : grey, 0);
+    }
     for (int i = 0; i < 3; i++) {
-        lv_color_t color = strength > arcs[i].limit ? active : grey;
-        for (int a = arcs[i].start; a <= arcs[i].end; a++) {
-            float rad = a * 3.14159f / 180.0f;
-            int x = cx + (int)(arcs[i].radius * cosf(rad));
-            int y = cy + (int)(arcs[i].radius * sinf(rad));
-            if (x >= 0 && x < SIG_CANVAS_W && y >= 0 && y < SIG_CANVAS_H) {
-                canvas_draw_px(cv, x, y, color, LV_OPA_COVER);
-            }
-        }
+        lv_obj_t *ln = s_launcher_wifi_arcs[i];
+        if (ln == NULL || !lv_obj_is_valid(ln)) continue;
+        /* 强度 1/2/3 点亮内/中/外圈。这里用 >=：原来写 > 导致满格时最外圈永远灰 */
+        lv_obj_set_style_line_color(ln, strength >= i + 1 ? active : grey, 0);
     }
 }
 
@@ -2610,12 +2856,11 @@ static void launcher_update_status(void)
     /* 服务连接状态灯：绿 = 后端已连接，红 = 未连接 */
     bool srv_on = websocket_is_connected();
     int srv_state = srv_on ? 1 : 0;
+    const ui_palette_t *pal = ui_theme_palette();
     if (srv_state != s_launcher_srv_state &&
         s_launcher_srv_dot && lv_obj_is_valid(s_launcher_srv_dot)) {
         lv_obj_set_style_bg_color(s_launcher_srv_dot,
-                                  lv_color_hex(srv_on ? 0x3DDC84 : 0xE5484D), 0);
-        lv_obj_set_style_border_color(s_launcher_srv_dot,
-                                      lv_color_hex(srv_on ? 0x1E7A4A : 0x8C2A2E), 0);
+                                  lv_color_hex(srv_on ? pal->success : pal->danger), 0);
         s_launcher_srv_state = srv_state;
     }
 
@@ -2631,18 +2876,19 @@ static void launcher_update_status(void)
         int w = 18 * pct / 100;
         if (w < 1 && pct > 0) w = 1;
         lv_obj_set_width(s_launcher_bat_fill, w);
-        // 充电中统一黄色（与 AI 界面一致），放电按电量红/青
+        // 充电中统一黄色（与 AI 界面一致），放电按电量红/主题强调色
         lv_obj_set_style_bg_color(s_launcher_bat_fill,
-                                  lv_color_hex(chg ? 0xFFC800
-                                                   : (pct <= 20 ? 0xFF6B6B : 0x4ECDC4)), 0);
+                                  lv_color_hex(chg ? pal->warn
+                                                   : (pct <= 20 ? pal->danger
+                                                                : pal->accent)), 0);
     }
     if (s_launcher_bat_body && lv_obj_is_valid(s_launcher_bat_body)) {
         lv_obj_set_style_border_color(s_launcher_bat_body,
-                                      lv_color_hex(chg ? 0xFFC800 : 0x8FA6B2), 0);
+                                      lv_color_hex(chg ? pal->warn : pal->dim), 0);
     }
     if (s_launcher_bat_label && lv_obj_is_valid(s_launcher_bat_label)) {
         lv_obj_set_style_text_color(s_launcher_bat_label,
-                                    lv_color_hex(chg ? 0xFFD54A : 0x9FE8DC), 0);
+                                    lv_color_hex(chg ? pal->warn : pal->text), 0);
         if (pct < 0) {
             lv_label_set_text(s_launcher_bat_label, "--");
         } else {
@@ -2659,54 +2905,58 @@ static void missed_panel_raise_unlocked(void);
 extern "C" void eeui_port_show_launcher(int selected)
 {
     if (!eeui_port_lvgl_lock(300)) return;
+    const ui_palette_t *pal = ui_theme_palette();
 
     if (s_launcher == NULL || !lv_obj_is_valid(s_launcher)) {
         s_launcher = lv_obj_create(lv_scr_act());
         lv_obj_remove_style_all(s_launcher);
         lv_obj_set_pos(s_launcher, 0, 0);
         lv_obj_set_size(s_launcher, LV_PCT(100), LV_PCT(100));
-        lv_obj_set_style_bg_color(s_launcher, lv_color_hex(0x0E1620), 0);
-        lv_obj_set_style_bg_opa(s_launcher, LV_OPA_COVER, 0);
+        /* 菜单背景 = 当前壁纸（"跟随主题"时等于主题 bg） */
+        ui_wallpaper_apply(s_launcher);
         lv_obj_set_style_radius(s_launcher, 0, 0);
         lv_obj_clear_flag(s_launcher, LV_OBJ_FLAG_SCROLLABLE);
 
-        /* 卡片横向轨道：五张卡片等宽排开，选中时整条轨道平移使其居中。
-           高度只包住卡片带（见 LAUNCHER_STRIP_H），滑动时不连带整屏重绘。 */
-        s_launcher_row = lv_obj_create(s_launcher);
-        lv_obj_remove_style_all(s_launcher_row);
-        lv_obj_set_pos(s_launcher_row, 0, LAUNCHER_STRIP_Y);
-        lv_obj_set_size(s_launcher_row, LAUNCHER_ROW_W, LAUNCHER_STRIP_H);
-        lv_obj_set_style_bg_opa(s_launcher_row, LV_OPA_TRANSP, 0);
-        lv_obj_clear_flag(s_launcher_row, LV_OBJ_FLAG_SCROLLABLE);
+        /* 图标网格轨道：每页 240 宽整页排开，翻页时整条轨道横移。
+           高度只包住网格带（LAUNCHER_GRID_H），滑动时不连带状态区重绘。 */
+        s_launcher_track = lv_obj_create(s_launcher);
+        lv_obj_remove_style_all(s_launcher_track);
+        lv_obj_set_pos(s_launcher_track, 0, launcher_grid_y());
+        lv_obj_set_size(s_launcher_track, s_screen_width * LAUNCHER_PAGES, LAUNCHER_GRID_H);
+        lv_obj_set_style_bg_opa(s_launcher_track, LV_OPA_TRANSP, 0);
+        lv_obj_clear_flag(s_launcher_track, LV_OBJ_FLAG_SCROLLABLE);
 
-        launcher_build_card(0, "AI 聊天");
-        launcher_build_card(1, "游戏");
-        launcher_build_card(2, "电子书");
-        launcher_build_card(3, "好友");
-        launcher_build_card(4, "设置");
+        /* 条目必须与 LAUNCHER_COUNT / launcher.c 的 LAUNCHER_CHOICE_* 顺序一一对应，
+           少一条就少一格（图标数组按下标取，漏加会出现空图标格） */
+        launcher_build_cell(0, "AI 聊天");
+        launcher_build_cell(1, "游戏");
+        launcher_build_cell(2, "商店");
+        launcher_build_cell(3, "电子书");
+        launcher_build_cell(4, "好友");
+        launcher_build_cell(5, "设置");
+        launcher_build_cell(6, "天气");
 
-        lv_obj_t *hint = lv_label_create(s_launcher);
-        lv_obj_set_width(hint, 240);
-        lv_obj_set_pos(hint, 0, 196);
-        lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_set_style_text_font(hint, &font_puhui_16_4, 0);
-        lv_obj_set_style_text_color(hint, lv_color_hex(0x8FA6B2), 0);
-        lv_label_set_text(hint, "A/B 切换    BOOT 确认");
-
-        /* 选中指示条：挂在屏幕上、坐标固定。轨道平移量（120 - 选中卡中心）与
-           卡片在轨道内的偏移正好抵消，屏幕位置始终是 x=93，不需要再单独做动画 */
-        s_launcher_dot = launcher_rect(s_launcher, 120 - 27, 178,
-                                       54, 4, 0x4ECDC4, 2);
+        /* 页码圆点：居中挂在屏幕上（不随轨道横移）。
+           只有一页时不画圆点（画一个点反而像装饰） */
+        if (LAUNCHER_PAGES > 1) {
+            int total_w = (LAUNCHER_PAGES - 1) * LAUNCHER_DOT_STEP + LAUNCHER_DOT_SIZE;
+            int dot_x0 = s_screen_width / 2 - total_w / 2;
+            for (int i = 0; i < LAUNCHER_PAGES && i < 8; i++) {
+                s_launcher_dots[i] = launcher_rect(s_launcher,
+                                                   dot_x0 + i * LAUNCHER_DOT_STEP,
+                                                   launcher_dots_y(),
+                                                   LAUNCHER_DOT_SIZE, LAUNCHER_DOT_SIZE,
+                                                   pal->track, LAUNCHER_DOT_SIZE / 2);
+            }
+            s_launcher_dots_n = LAUNCHER_PAGES < 8 ? LAUNCHER_PAGES : 8;
+        } else {
+            s_launcher_dots_n = 0;
+        }
         s_launcher_sel = -1;
+        s_launcher_page = -1;
 
-        /* 顶部状态：WiFi 信号图标 + 电池图标 + 百分比 */
-        static uint8_t s_wifi_cbuf[SIG_CANVAS_W * SIG_CANVAS_H * 2];
-        s_launcher_wifi_canvas = lv_canvas_create(s_launcher);
-        lv_obj_set_pos(s_launcher_wifi_canvas, 142, 3);
-        lv_obj_set_size(s_launcher_wifi_canvas, SIG_CANVAS_W, SIG_CANVAS_H);
-        lv_obj_set_style_bg_opa(s_launcher_wifi_canvas, LV_OPA_TRANSP, 0);
-        lv_canvas_set_buffer(s_launcher_wifi_canvas, s_wifi_cbuf,
-                             SIG_CANVAS_W, SIG_CANVAS_H, LV_COLOR_FORMAT_RGB565);
+        /* 顶部状态：WiFi 信号图标（矢量弧线，透明底）+ 电池图标 + 百分比 */
+        launcher_build_wifi(s_launcher, 142, 3);
         s_launcher_wifi_strength = -1;
         lv_obj_t *bat_body = lv_obj_create(s_launcher);
         lv_obj_remove_style_all(bat_body);
@@ -2714,16 +2964,16 @@ extern "C" void eeui_port_show_launcher(int selected)
         lv_obj_set_size(bat_body, 22, 12);
         lv_obj_set_style_bg_opa(bat_body, LV_OPA_TRANSP, 0);
         lv_obj_set_style_border_width(bat_body, 1, 0);
-        lv_obj_set_style_border_color(bat_body, lv_color_hex(0x8FA6B2), 0);
+        lv_obj_set_style_border_color(bat_body, lv_color_hex(pal->dim), 0);
         lv_obj_set_style_radius(bat_body, 3, 0);
         lv_obj_clear_flag(bat_body, LV_OBJ_FLAG_SCROLLABLE);
         s_launcher_bat_body = bat_body;
-        launcher_rect(s_launcher, 200, 12, 2, 6, 0x8FA6B2, 1);  // 电池正极
-        s_launcher_bat_fill = launcher_rect(bat_body, 2, 2, 18, 8, 0x4ECDC4, 1);
+        launcher_rect(s_launcher, 200, 12, 2, 6, pal->dim, 1);  // 电池正极
+        s_launcher_bat_fill = launcher_rect(bat_body, 2, 2, 18, 8, pal->accent, 1);
         s_launcher_bat_label = lv_label_create(s_launcher);
         lv_obj_set_pos(s_launcher_bat_label, 204, 5);
         lv_obj_set_style_text_font(s_launcher_bat_label, &font_puhui_16_4, 0);
-        lv_obj_set_style_text_color(s_launcher_bat_label, lv_color_hex(0x9FE8DC), 0);
+        lv_obj_set_style_text_color(s_launcher_bat_label, lv_color_hex(pal->text), 0);
         lv_label_set_text(s_launcher_bat_label, "--");
 
         /* 服务连接状态灯：绿 = 后端已连接，红 = 未连接（WiFi 图标左侧） */
@@ -2733,9 +2983,7 @@ extern "C" void eeui_port_show_launcher(int selected)
         lv_obj_set_size(s_launcher_srv_dot, 8, 8);
         lv_obj_set_style_radius(s_launcher_srv_dot, 4, 0);
         lv_obj_set_style_bg_opa(s_launcher_srv_dot, LV_OPA_COVER, 0);
-        lv_obj_set_style_bg_color(s_launcher_srv_dot, lv_color_hex(0xE5484D), 0);
-        lv_obj_set_style_border_width(s_launcher_srv_dot, 1, 0);
-        lv_obj_set_style_border_color(s_launcher_srv_dot, lv_color_hex(0x8C2A2E), 0);
+        lv_obj_set_style_bg_color(s_launcher_srv_dot, lv_color_hex(pal->danger), 0);
         lv_obj_clear_flag(s_launcher_srv_dot, LV_OBJ_FLAG_SCROLLABLE);
         s_launcher_srv_state = -1;
         s_launcher_chg_state = -1;
@@ -2744,7 +2992,7 @@ extern "C" void eeui_port_show_launcher(int selected)
         s_launcher_offline = lv_label_create(s_launcher);
         lv_obj_set_pos(s_launcher_offline, 6, 5);
         lv_obj_set_style_text_font(s_launcher_offline, &font_puhui_16_4, 0);
-        lv_obj_set_style_text_color(s_launcher_offline, lv_color_hex(0xE5484D), 0);
+        lv_obj_set_style_text_color(s_launcher_offline, lv_color_hex(pal->danger), 0);
         lv_label_set_text(s_launcher_offline, "离线");
         lv_obj_add_flag(s_launcher_offline, LV_OBJ_FLAG_HIDDEN);
         s_launcher_offline_shown = false;
@@ -2752,7 +3000,8 @@ extern "C" void eeui_port_show_launcher(int selected)
 
     launcher_set_refr_period(LAUNCHER_REFR_FAST_MS);
     if (selected != s_launcher_sel) {
-        launcher_apply_selection(selected, s_launcher_sel, s_launcher_sel >= 0);
+        launcher_show_page(selected / LAUNCHER_CELLS, s_launcher_page >= 0);
+        launcher_apply_selection(selected, s_launcher_sel);
         s_launcher_sel = selected;
     }
     launcher_update_status();   /* 每 500ms 刷新 WiFi / 电量（内部已做变化检测） */
@@ -2782,15 +3031,17 @@ extern "C" void eeui_port_hide_launcher(void)
         lv_obj_del(s_launcher);
     }
     s_launcher = NULL;
-    s_launcher_row = NULL;
-    s_launcher_cards[0] = NULL;
-    s_launcher_cards[1] = NULL;
-    s_launcher_cards[2] = NULL;
-    s_launcher_cards[3] = NULL;
-    s_launcher_cards[4] = NULL;
-    s_launcher_dot = NULL;
+    s_launcher_track = NULL;
+    for (int i = 0; i < LAUNCHER_COUNT; i++) {
+        s_launcher_cells[i] = NULL;
+        s_launcher_cell_lbl[i] = NULL;
+    }
+    for (int i = 0; i < 8; i++) s_launcher_dots[i] = NULL;
+    s_launcher_dots_n = 0;
     s_launcher_sel = -1;
-    s_launcher_wifi_canvas = NULL;
+    s_launcher_page = -1;
+    for (int i = 0; i < 3; i++) s_launcher_wifi_arcs[i] = NULL;
+    s_launcher_wifi_dot = NULL;
     s_launcher_wifi_strength = -1;
     s_launcher_bat_fill = NULL;
     s_launcher_bat_label = NULL;
@@ -2807,7 +3058,6 @@ extern "C" void eeui_port_hide_launcher(void)
 static lv_obj_t *s_ic_root = NULL;
 static lv_obj_t *s_ic_title = NULL;
 static lv_obj_t *s_ic_sub = NULL;
-static lv_obj_t *s_ic_hint = NULL;
 static lv_obj_t *s_ic_rows[8] = {NULL};
 /* 列表行内元素：圆形首字头像 + 名字 + 在线状态（与 s_ic_rows[i] 一一对应） */
 static lv_obj_t *s_ic_row_av[8] = {NULL};
@@ -2826,6 +3076,9 @@ static lv_obj_t *s_ic_msg_text = NULL;   // 文字消息编辑页的口述文本
 // 微信风格聊天页对象（挂在对讲根容器 s_ic_root 下）
 static lv_obj_t *s_chat_root = NULL;
 static lv_obj_t *s_chat_list = NULL;
+static lv_obj_t *s_chat_bar = NULL;        // 顶部标题栏
+static lv_obj_t *s_chat_bar_title = NULL;  // 标题文字
+static lv_obj_t *s_chat_input_box = NULL;  // 底部输入条（圆角胶囊）
 static lv_obj_t *s_chat_input_label = NULL;
 
 /* 对讲页取锁重试：锁失败静默丢帧会让"AI 层已隐藏 + 对讲页未创建"
@@ -2858,12 +3111,13 @@ extern "C" bool eeui_port_intercom_visible(void)
 static void ic_ensure_locked(void)
 {
     if (s_ic_root != NULL && lv_obj_is_valid(s_ic_root)) return;
+    const ui_palette_t *pal = ui_theme_palette();
 
     s_ic_root = lv_obj_create(lv_scr_act());
     lv_obj_remove_style_all(s_ic_root);
     lv_obj_set_pos(s_ic_root, 0, 0);
     lv_obj_set_size(s_ic_root, LV_PCT(100), LV_PCT(100));
-    lv_obj_set_style_bg_color(s_ic_root, lv_color_hex(0x0E1620), 0);
+    lv_obj_set_style_bg_color(s_ic_root, lv_color_hex(pal->bg), 0);
     lv_obj_set_style_bg_opa(s_ic_root, LV_OPA_COVER, 0);
     lv_obj_clear_flag(s_ic_root, LV_OBJ_FLAG_SCROLLABLE);
 
@@ -2872,39 +3126,39 @@ static void ic_ensure_locked(void)
     lv_obj_set_pos(s_ic_title, 2, IC_TITLE_Y);
     lv_obj_set_style_text_align(s_ic_title, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s_ic_title, &font_puhui_16_4, 0);
-    lv_obj_set_style_text_color(s_ic_title, lv_color_hex(0x4ECDC4), 0);
+    lv_obj_set_style_text_color(s_ic_title, lv_color_hex(pal->accent), 0);
 
     s_ic_sub = lv_label_create(s_ic_root);
     lv_obj_set_width(s_ic_sub, 236);
     lv_obj_set_pos(s_ic_sub, 2, IC_SUB_Y);
     lv_obj_set_style_text_align(s_ic_sub, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s_ic_sub, &font_puhui_16_4, 0);
-    lv_obj_set_style_text_color(s_ic_sub, lv_color_hex(0xC9D8DE), 0);
+    lv_obj_set_style_text_color(s_ic_sub, lv_color_hex(pal->text), 0);
     lv_obj_add_flag(s_ic_sub, LV_OBJ_FLAG_HIDDEN);
 
     for (int i = 0; i < IC_ROW_MAX; i++) {
-        /* 行容器：承载头像 + 名字 + 在线状态，选中时描薄荷色焦点环 */
+        /* 行容器：承载头像 + 名字 + 在线状态，选中时描强调色焦点环 */
         lv_obj_t *row = lv_obj_create(s_ic_root);
         lv_obj_remove_style_all(row);
         lv_obj_set_pos(row, 10, IC_ROW_Y0 + i * IC_ROW_STEP);
         lv_obj_set_size(row, 220, IC_ROW_H);
         lv_obj_set_style_radius(row, 8, 0);
-        lv_obj_set_style_bg_color(row, lv_color_hex(0x14343B), 0);
+        lv_obj_set_style_bg_color(row, lv_color_hex(pal->card_sel), 0);
         lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
         lv_obj_set_style_border_width(row, 0, 0);
-        lv_obj_set_style_border_color(row, lv_color_hex(0x4ECDC4), 0);
+        lv_obj_set_style_border_color(row, lv_color_hex(pal->accent), 0);
         lv_obj_set_style_pad_all(row, 0, 0);
         lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_add_flag(row, LV_OBJ_FLAG_HIDDEN);
         s_ic_rows[i] = row;
 
-        /* 圆形首字头像：底色沿用通话页头像的深青，字用白色 */
+        /* 圆形首字头像：未选中用次要色底，字用白色 */
         lv_obj_t *av = lv_obj_create(row);
         lv_obj_remove_style_all(av);
         lv_obj_set_pos(av, 5, (IC_ROW_H - IC_AV_SIZE) / 2);
         lv_obj_set_size(av, IC_AV_SIZE, IC_AV_SIZE);
         lv_obj_set_style_radius(av, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_bg_color(av, lv_color_hex(0x2C6E7F), 0);
+        lv_obj_set_style_bg_color(av, lv_color_hex(pal->dim), 0);
         lv_obj_set_style_bg_opa(av, LV_OPA_COVER, 0);
         lv_obj_clear_flag(av, LV_OBJ_FLAG_SCROLLABLE);
         s_ic_row_av[i] = av;
@@ -2920,7 +3174,7 @@ static void ic_ensure_locked(void)
         lv_obj_set_pos(nm, 33, (IC_ROW_H - 18) / 2);
         lv_obj_set_width(nm, 112);
         lv_obj_set_style_text_font(nm, &font_puhui_16_4, 0);
-        lv_obj_set_style_text_color(nm, lv_color_hex(0xEAF6F3), 0);
+        lv_obj_set_style_text_color(nm, lv_color_hex(pal->text), 0);
         lv_label_set_long_mode(nm, LV_LABEL_LONG_DOT);
         lv_label_set_text(nm, "");
         s_ic_row_name[i] = nm;
@@ -2930,7 +3184,7 @@ static void ic_ensure_locked(void)
         lv_obj_set_width(st, 63);
         lv_obj_set_style_text_align(st, LV_TEXT_ALIGN_RIGHT, 0);
         lv_obj_set_style_text_font(st, &font_puhui_16_4, 0);
-        lv_obj_set_style_text_color(st, lv_color_hex(0x7A8A93), 0);
+        lv_obj_set_style_text_color(st, lv_color_hex(pal->dim), 0);
         lv_label_set_text(st, "");
         s_ic_row_state[i] = st;
     }
@@ -2939,15 +3193,8 @@ static void ic_ensure_locked(void)
     lv_obj_set_width(s_ic_empty, 224);
     lv_obj_set_pos(s_ic_empty, 8, IC_ROW_Y0 + 4);
     lv_obj_set_style_text_font(s_ic_empty, &font_puhui_16_4, 0);
-    lv_obj_set_style_text_color(s_ic_empty, lv_color_hex(0x8FA6B2), 0);
+    lv_obj_set_style_text_color(s_ic_empty, lv_color_hex(pal->dim), 0);
     lv_obj_add_flag(s_ic_empty, LV_OBJ_FLAG_HIDDEN);
-
-    s_ic_hint = lv_label_create(s_ic_root);
-    lv_obj_set_width(s_ic_hint, 236);
-    lv_obj_set_pos(s_ic_hint, 2, 214);
-    lv_obj_set_style_text_align(s_ic_hint, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_text_font(s_ic_hint, &font_puhui_16_4, 0);
-    lv_obj_set_style_text_color(s_ic_hint, lv_color_hex(0x8FA6B2), 0);
 
     /* ---- 电话风格页对象（通话/来电/呼叫时显示，列表页隐藏）---- */
     s_ic_avatar = lv_obj_create(s_ic_root);
@@ -2955,10 +3202,10 @@ static void ic_ensure_locked(void)
     lv_obj_set_size(s_ic_avatar, 88, 88);
     lv_obj_align(s_ic_avatar, LV_ALIGN_TOP_MID, 0, 42);
     lv_obj_set_style_radius(s_ic_avatar, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(s_ic_avatar, lv_color_hex(0x2C6E7F), 0);
+    lv_obj_set_style_bg_color(s_ic_avatar, lv_color_hex(pal->dim), 0);
     lv_obj_set_style_bg_opa(s_ic_avatar, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(s_ic_avatar, 3, 0);
-    lv_obj_set_style_border_color(s_ic_avatar, lv_color_hex(0x4ECDC4), 0);
+    lv_obj_set_style_border_color(s_ic_avatar, lv_color_hex(pal->accent), 0);
     lv_obj_clear_flag(s_ic_avatar, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(s_ic_avatar, LV_OBJ_FLAG_HIDDEN);
 
@@ -2973,7 +3220,7 @@ static void ic_ensure_locked(void)
     lv_obj_align(s_ic_name, LV_ALIGN_TOP_MID, 0, 142);
     lv_obj_set_style_text_align(s_ic_name, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s_ic_name, &font_puhui_22_4, 0);
-    lv_obj_set_style_text_color(s_ic_name, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_color(s_ic_name, lv_color_hex(pal->text_strong), 0);
     lv_obj_add_flag(s_ic_name, LV_OBJ_FLAG_HIDDEN);
 
     s_ic_status = lv_label_create(s_ic_root);
@@ -2981,7 +3228,7 @@ static void ic_ensure_locked(void)
     lv_obj_align(s_ic_status, LV_ALIGN_TOP_MID, 0, 178);
     lv_obj_set_style_text_align(s_ic_status, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s_ic_status, &font_puhui_16_4, 0);
-    lv_obj_set_style_text_color(s_ic_status, lv_color_hex(0x4ECDC4), 0);
+    lv_obj_set_style_text_color(s_ic_status, lv_color_hex(pal->accent), 0);
     lv_obj_add_flag(s_ic_status, LV_OBJ_FLAG_HIDDEN);
 
     /* ---- 文字消息编辑页文本区（列表/通话页隐藏）---- */
@@ -2989,7 +3236,7 @@ static void ic_ensure_locked(void)
     lv_obj_set_pos(s_ic_msg_text, 12, 62);
     lv_obj_set_size(s_ic_msg_text, 216, 124);
     lv_obj_set_style_text_font(s_ic_msg_text, &font_puhui_16_4, 0);
-    lv_obj_set_style_text_color(s_ic_msg_text, lv_color_hex(0xC9D8DE), 0);
+    lv_obj_set_style_text_color(s_ic_msg_text, lv_color_hex(pal->text), 0);
     lv_label_set_long_mode(s_ic_msg_text, LV_LABEL_LONG_DOT);
     lv_obj_add_flag(s_ic_msg_text, LV_OBJ_FLAG_HIDDEN);
 }
@@ -3065,7 +3312,6 @@ extern "C" void eeui_port_show_intercom_list(const char *title, const char *cons
 
     lv_label_set_text(s_ic_title, title ? title : "好友");
     lv_obj_add_flag(s_ic_sub, LV_OBJ_FLAG_HIDDEN);
-    lv_label_set_text(s_ic_hint, "A/B 选择   BOOT 拨号   长按 BOOT 退出");
     ic_hide_call_style();
 
     if (count > IC_ROW_MAX) count = IC_ROW_MAX;
@@ -3096,25 +3342,27 @@ extern "C" void eeui_port_show_intercom_list(const char *title, const char *cons
             /* 首字头像：拿不到名字时用 "?"，MAC 兜底由上层保证 */
             char first[5];
             ic_avatar_first_char(names && names[i] ? names[i] : "", first, sizeof(first));
+            const ui_palette_t *pal = ui_theme_palette();
             if (s_ic_row_av_txt[i] && lv_obj_is_valid(s_ic_row_av_txt[i]))
                 lv_label_set_text(s_ic_row_av_txt[i], first);
 
             if (s_ic_row_av[i] && lv_obj_is_valid(s_ic_row_av[i])) {
                 lv_obj_set_style_bg_color(s_ic_row_av[i],
-                                          lv_color_hex(sel ? 0x4ECDC4 : 0x2C6E7F), 0);
+                                          lv_color_hex(sel ? pal->accent : pal->dim), 0);
             }
             if (s_ic_row_name[i] && lv_obj_is_valid(s_ic_row_name[i])) {
                 lv_label_set_text(s_ic_row_name[i],
                                   names && names[i] ? names[i] : "设备");
                 lv_obj_set_style_text_color(
                     s_ic_row_name[i],
-                    lv_color_hex(sel ? 0xFFFFFF : (on ? 0xEAF6F3 : 0x7A8A93)), 0);
+                    lv_color_hex(sel ? pal->text_strong
+                                     : (on ? pal->text : pal->dim)), 0);
             }
             if (s_ic_row_state[i] && lv_obj_is_valid(s_ic_row_state[i])) {
                 lv_label_set_text(s_ic_row_state[i], on ? "在线" : "离线");
                 lv_obj_set_style_text_color(
                     s_ic_row_state[i],
-                    lv_color_hex(on ? (sel ? 0x9FF0E6 : 0x4ECDC4) : 0x6F7C85), 0);
+                    lv_color_hex(on ? pal->success : pal->dim), 0);
             }
 
             /* 焦点环与行底色跟随选中行，行高变化后依然对齐 */
@@ -3149,7 +3397,6 @@ extern "C" void eeui_port_show_intercom_status(const char *title, const char *su
     ic_hide_call_style();
     if (s_ic_msg_text && lv_obj_is_valid(s_ic_msg_text))
         lv_obj_add_flag(s_ic_msg_text, LV_OBJ_FLAG_HIDDEN);
-    lv_label_set_text(s_ic_hint, "短按 BOOT 操作   长按 BOOT 退出");
     lv_obj_move_foreground(s_ic_root);
     eeui_port_lvgl_unlock();
 }
@@ -3165,7 +3412,6 @@ extern "C" void eeui_port_show_intercom_menu(const char *const *items, int count
 
     lv_label_set_text(s_ic_title, "选择操作");
     lv_obj_add_flag(s_ic_sub, LV_OBJ_FLAG_HIDDEN);
-    lv_label_set_text(s_ic_hint, "A/B 选择   BOOT 确认   长按退出");
     ic_hide_call_style();
     if (s_ic_msg_text && lv_obj_is_valid(s_ic_msg_text))
         lv_obj_add_flag(s_ic_msg_text, LV_OBJ_FLAG_HIDDEN);
@@ -3183,16 +3429,18 @@ extern "C" void eeui_port_show_intercom_menu(const char *const *items, int count
         bool sel = (i == selected);
         char first[5];
         ic_avatar_first_char(items && items[i] ? items[i] : "", first, sizeof(first));
+        const ui_palette_t *pal = ui_theme_palette();
         if (s_ic_row_av_txt[i] && lv_obj_is_valid(s_ic_row_av_txt[i]))
             lv_label_set_text(s_ic_row_av_txt[i], first);
         if (s_ic_row_av[i] && lv_obj_is_valid(s_ic_row_av[i])) {
             lv_obj_set_style_bg_color(s_ic_row_av[i],
-                                      lv_color_hex(sel ? 0x4ECDC4 : 0x2C6E7F), 0);
+                                      lv_color_hex(sel ? pal->accent : pal->dim), 0);
         }
         if (s_ic_row_name[i] && lv_obj_is_valid(s_ic_row_name[i])) {
             lv_label_set_text(s_ic_row_name[i], items && items[i] ? items[i] : "");
             lv_obj_set_style_text_color(s_ic_row_name[i],
-                                        lv_color_hex(sel ? 0xFFFFFF : 0xEAF6F3), 0);
+                                        lv_color_hex(sel ? pal->text_strong
+                                                          : pal->text), 0);
         }
         /* 菜单项不显示在线状态列 */
         if (s_ic_row_state[i] && lv_obj_is_valid(s_ic_row_state[i]))
@@ -3229,7 +3477,6 @@ extern "C" void eeui_port_show_intercom_msg(const char *title, const char *text,
                           (text && text[0]) ? text : "（还没说话）");
         lv_obj_clear_flag(s_ic_msg_text, LV_OBJ_FLAG_HIDDEN);
     }
-    lv_label_set_text(s_ic_hint, hint ? hint : "");
     lv_obj_move_foreground(s_ic_root);
     eeui_port_lvgl_unlock();
 }
@@ -3265,13 +3512,13 @@ extern "C" void eeui_port_show_intercom_call(const char *status, const char *nam
     lv_label_set_text(s_ic_name, (name && name[0]) ? name : "好友");
     lv_obj_clear_flag(s_ic_name, LV_OBJ_FLAG_HIDDEN);
 
-    /* 状态行（来电=绿色，其余青色） */
+    /* 状态行（来电=成功色，其余强调色） */
     lv_label_set_text(s_ic_status, status ? status : "");
     lv_obj_set_style_text_color(s_ic_status,
-                                lv_color_hex(pulse ? 0x5AD07A : 0x4ECDC4), 0);
+                                lv_color_hex(pulse ? ui_theme_palette()->success
+                                                    : ui_theme_palette()->accent), 0);
     lv_obj_clear_flag(s_ic_status, LV_OBJ_FLAG_HIDDEN);
 
-    lv_label_set_text(s_ic_hint, hint ? hint : "");
     lv_obj_move_foreground(s_ic_root);
     eeui_port_lvgl_unlock();
 }
@@ -3301,7 +3548,6 @@ extern "C" void eeui_port_hide_intercom(void){
     s_ic_root = NULL;
     s_ic_title = NULL;
     s_ic_sub = NULL;
-    s_ic_hint = NULL;
     for (int i = 0; i < IC_ROW_MAX; i++) s_ic_rows[i] = NULL;
     for (int i = 0; i < IC_ROW_MAX; i++) {
         s_ic_row_av[i] = NULL;
@@ -3318,6 +3564,9 @@ extern "C" void eeui_port_hide_intercom(void){
     /* 聊天页是 s_ic_root 的子对象，随父对象一起删掉了，指针必须同步清空 */
     s_chat_root = NULL;
     s_chat_list = NULL;
+    s_chat_bar = NULL;
+    s_chat_bar_title = NULL;
+    s_chat_input_box = NULL;
     s_chat_input_label = NULL;
     eeui_port_lvgl_unlock();
 }
@@ -3412,14 +3661,6 @@ extern "C" void eeui_port_show_missed_call(const char *name, int count)
         lv_obj_set_style_text_align(s_missed_name, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_style_text_font(s_missed_name, &font_puhui_22_4, 0);
         lv_obj_set_style_text_color(s_missed_name, lv_color_hex(0xFFFFFF), 0);
-
-        lv_obj_t *hint = lv_label_create(card);
-        lv_obj_set_width(hint, 180);
-        lv_obj_set_pos(hint, 12, 126);
-        lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_set_style_text_font(hint, &font_puhui_16_4, 0);
-        lv_obj_set_style_text_color(hint, lv_color_hex(0x8FA6B2), 0);
-        lv_label_set_text(hint, "按任意键关闭");
 
         char t[32];
         if (count > 1) snprintf(t, sizeof(t), "未接电话 ×%d", count);
@@ -3565,14 +3806,6 @@ extern "C" void eeui_port_show_msg_popup(const char *name, const char *text)
         lv_obj_set_style_text_font(s_msgpopup_text, &font_puhui_16_4, 0);
         lv_obj_set_style_text_color(s_msgpopup_text, lv_color_hex(0xC9D8DE), 0);
         lv_label_set_long_mode(s_msgpopup_text, LV_LABEL_LONG_DOT);
-
-        lv_obj_t *hint = lv_label_create(card);
-        lv_obj_set_width(hint, 180);
-        lv_obj_set_pos(hint, 12, 132);
-        lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_set_style_text_font(hint, &font_puhui_16_4, 0);
-        lv_obj_set_style_text_color(hint, lv_color_hex(0x8FA6B2), 0);
-        lv_label_set_text(hint, "按任意键关闭");
     }
     /* 文本统一在这里写入：首次创建时两个 label 若未赋值会显示 LVGL 默认的 "Text" */
     if (s_msgpopup_name && lv_obj_is_valid(s_msgpopup_name))
@@ -3625,14 +3858,16 @@ static void ui_pending_poll_locked(void)
 // 与微信观感一致；气泡区是 LVGL flex 纵向滚动容器，自动定位到最新一条。
 // 对象指针提前声明：聊天页挂在 s_ic_root 下，eeui_port_hide_intercom() 删父对象后要同步清空。
 
-/* 头像（24px 圆）：微信布局——好友头像在气泡左，自己头像在气泡右 */
+/* 头像（24px 圆）：微信布局——好友头像在气泡左，自己头像在气泡右。
+   头像颜色随主题：自己 = 强调色，好友 = 次要色；气泡配色固定微信绿/白。 */
 static void chat_build_avatar(lv_obj_t *row, bool mine)
 {
+    const ui_palette_t *pal = ui_theme_palette();
     lv_obj_t *av = lv_obj_create(row);
     lv_obj_remove_style_all(av);
     lv_obj_set_size(av, 24, 24);
     lv_obj_set_style_radius(av, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(av, lv_color_hex(mine ? 0x8BC34A : 0x4ECDC4), 0);
+    lv_obj_set_style_bg_color(av, lv_color_hex(mine ? pal->accent : pal->dim), 0);
     lv_obj_set_style_bg_opa(av, LV_OPA_COVER, 0);
     lv_obj_clear_flag(av, LV_OBJ_FLAG_SCROLLABLE);
 }
@@ -3654,13 +3889,18 @@ static void chat_build_bubble(lv_obj_t *parent, const eeui_chat_bubble_t *item)
         chat_build_avatar(row, false);
     }
 
-    /* 气泡：宽度贴内容、最长 150px 换行；固定 content 尺寸防止被默认样式撑大 */
+    /* 气泡：宽度贴内容、最长 150px 换行；固定 content 尺寸防止被默认样式撑大。
+       气泡配色固定微信绿/白，不随主题；白气泡在白底页面上靠浅灰描边分界 */
     lv_obj_t *bubble = lv_obj_create(row);
     lv_obj_remove_style_all(bubble);
     lv_obj_set_size(bubble, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
     lv_obj_set_style_radius(bubble, 8, 0);
     lv_obj_set_style_bg_color(bubble, lv_color_hex(item->mine ? 0x95EC69 : 0xFFFFFF), 0);
     lv_obj_set_style_bg_opa(bubble, LV_OPA_COVER, 0);
+    if (!item->mine) {
+        lv_obj_set_style_border_width(bubble, 1, 0);
+        lv_obj_set_style_border_color(bubble, lv_color_hex(0xD9D9D9), 0);
+    }
     lv_obj_set_style_pad_all(bubble, 6, 0);
     lv_obj_clear_flag(bubble, LV_OBJ_FLAG_SCROLLABLE);
 
@@ -3688,12 +3928,11 @@ static void chat_build_bubble(lv_obj_t *parent, const eeui_chat_bubble_t *item)
 extern "C" void eeui_port_show_intercom_chat(const char *title,
                                              const eeui_chat_bubble_t *items,
                                              int count, const char *input_text,
-                                             const char *hint)
+                                             const char *hint, int state)
 {
     if (!ic_lock_retry(300, "聊天页渲染")) {
         return;
     }
-
     if (s_chat_root == NULL || !lv_obj_is_valid(s_chat_root)) {
         /* 关键：聊天页必须挂在对讲根容器内部。
            对讲任务每 500ms 会把 s_ic_root 提到屏幕最前（防表情/状态文字覆盖），
@@ -3707,31 +3946,44 @@ extern "C" void eeui_port_show_intercom_chat(const char *title,
         lv_obj_remove_style_all(s_chat_root);
         lv_obj_set_pos(s_chat_root, 0, 0);
         lv_obj_set_size(s_chat_root, LV_PCT(100), LV_PCT(100));
-        lv_obj_set_style_bg_color(s_chat_root, lv_color_hex(0xD9D9D9), 0);
+        /* 页面底色用微信浅灰（#EDEDED）：白顶栏、白气泡、白输入条都靠它拉开层次，
+           纯白底会让顶栏和输入条糊在背景里（原来就是这样，几乎看不出边界） */
+        lv_obj_set_style_bg_color(s_chat_root, lv_color_hex(0xEDEDED), 0);
         lv_obj_set_style_bg_opa(s_chat_root, LV_OPA_COVER, 0);
         lv_obj_clear_flag(s_chat_root, LV_OBJ_FLAG_SCROLLABLE);
 
-        /* 顶部标题栏（微信白底黑字） */
+        /* 顶部标题栏：白底 + 加粗深色文字 + 底部投影，压在浅灰页上形成明确的分层 */
         lv_obj_t *bar = lv_obj_create(s_chat_root);
         lv_obj_remove_style_all(bar);
         lv_obj_set_pos(bar, 0, 0);
-        lv_obj_set_size(bar, 240, 26);
-        lv_obj_set_style_bg_color(bar, lv_color_hex(0xF7F7F7), 0);
+        lv_obj_set_size(bar, s_screen_width, 30);
+        lv_obj_set_style_bg_color(bar, lv_color_hex(0xFFFFFF), 0);
         lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(bar, 1, 0);
+        lv_obj_set_style_border_color(bar, lv_color_hex(0xE2E2E6), 0);
+        lv_obj_set_style_border_side(bar, LV_BORDER_SIDE_BOTTOM, 0);
+        /* 淡淡一层投影，让顶栏"浮"在页面上，扫一眼就能看到当前在和谁聊 */
+        lv_obj_set_style_shadow_width(bar, 8, 0);
+        lv_obj_set_style_shadow_opa(bar, LV_OPA_20, 0);
+        lv_obj_set_style_shadow_color(bar, lv_color_hex(0x000000), 0);
+        lv_obj_set_style_shadow_ofs_y(bar, 2, 0);
         lv_obj_clear_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
+        s_chat_bar = bar;
         lv_obj_t *t = lv_label_create(bar);
-        lv_obj_set_width(t, 240);
+        lv_obj_set_width(t, s_screen_width);
         lv_obj_set_style_text_align(t, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_style_text_font(t, &font_puhui_16_4, 0);
-        lv_obj_set_style_text_color(t, lv_color_hex(0x1A1A1A), 0);
+        lv_obj_set_style_text_color(t, lv_color_hex(0x111111), 0);
         lv_label_set_text(t, title ? title : "聊天");
-        lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 5);
+        lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 7);
+        s_chat_bar_title = t;
 
         /* 气泡滚动区 */
         s_chat_list = lv_obj_create(s_chat_root);
         lv_obj_remove_style_all(s_chat_list);
-        lv_obj_set_pos(s_chat_list, 0, 28);
-        lv_obj_set_size(s_chat_list, 240, 166);
+        lv_obj_set_pos(s_chat_list, 0, 32);
+        /* 气泡区吃掉顶栏与输入条之间的全部高度：240x240 时 = 158，240x320 时 = 238 */
+        lv_obj_set_size(s_chat_list, s_screen_width, s_screen_height - 32 - 46);
         lv_obj_set_flex_flow(s_chat_list, LV_FLEX_FLOW_COLUMN);
         lv_obj_set_flex_align(s_chat_list, LV_FLEX_ALIGN_START,
                               LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
@@ -3741,23 +3993,29 @@ extern "C" void eeui_port_show_intercom_chat(const char *title,
         lv_obj_set_scroll_dir(s_chat_list, LV_DIR_VER);
         lv_obj_set_scrollbar_mode(s_chat_list, LV_SCROLLBAR_MODE_OFF);
 
-        /* 底部输入条（微信白底圆角）：提示行已移除，输入条下移独立占位 */
+        /* 底部输入条：独立白色胶囊 + 细描边 + 投影，和浅灰页底明确分开。
+           状态色（聆听绿 / 发送中灰 / 失败红）在 render 尾部按 state 刷新 */
         lv_obj_t *input = lv_obj_create(s_chat_root);
         lv_obj_remove_style_all(input);
-        lv_obj_set_pos(input, 6, 198);
-        lv_obj_set_size(input, 228, 32);
-        lv_obj_set_style_radius(input, 10, 0);
+        lv_obj_set_pos(input, 8, s_screen_height - 46);
+        lv_obj_set_size(input, s_screen_width - 16, 36);
+        lv_obj_set_style_radius(input, 18, 0);
         lv_obj_set_style_bg_color(input, lv_color_hex(0xFFFFFF), 0);
         lv_obj_set_style_bg_opa(input, LV_OPA_COVER, 0);
         lv_obj_set_style_border_width(input, 1, 0);
-        lv_obj_set_style_border_color(input, lv_color_hex(0xCFCFCF), 0);
+        lv_obj_set_style_border_color(input, lv_color_hex(0xC9CBD2), 0);
+        lv_obj_set_style_shadow_width(input, 10, 0);
+        lv_obj_set_style_shadow_opa(input, LV_OPA_20, 0);
+        lv_obj_set_style_shadow_color(input, lv_color_hex(0x000000), 0);
+        lv_obj_set_style_shadow_ofs_y(input, 2, 0);
         lv_obj_clear_flag(input, LV_OBJ_FLAG_SCROLLABLE);
+        s_chat_input_box = input;
         s_chat_input_label = lv_label_create(input);
-        lv_obj_set_width(s_chat_input_label, 214);
+        lv_obj_set_width(s_chat_input_label, 196);
         lv_label_set_long_mode(s_chat_input_label, LV_LABEL_LONG_DOT);
         lv_obj_set_style_text_font(s_chat_input_label, &font_puhui_16_4, 0);
-        lv_obj_set_style_text_color(s_chat_input_label, lv_color_hex(0x333333), 0);
-        lv_obj_align(s_chat_input_label, LV_ALIGN_LEFT_MID, 6, 0);
+        lv_obj_set_style_text_color(s_chat_input_label, lv_color_hex(0x9AA0A6), 0);
+        lv_obj_align(s_chat_input_label, LV_ALIGN_LEFT_MID, 14, 0);
     }
 
     /* 重建气泡列表 */
@@ -3766,7 +4024,8 @@ extern "C" void eeui_port_show_intercom_chat(const char *title,
         lv_obj_t *empty = lv_label_create(s_chat_list);
         lv_label_set_text(empty, "暂无聊天记录");
         lv_obj_set_style_text_font(empty, &font_puhui_16_4, 0);
-        lv_obj_set_style_text_color(empty, lv_color_hex(0xAAAAAA), 0);
+        lv_obj_set_style_text_color(
+            empty, lv_color_hex(ui_theme_palette()->dim), 0);
     } else {
         int n = count;
         for (int i = 0; i < n; i++) {
@@ -3777,12 +4036,53 @@ extern "C" void eeui_port_show_intercom_chat(const char *title,
     lv_obj_update_layout(s_chat_list);
     lv_obj_scroll_to_y(s_chat_list, LV_COORD_MAX, LV_ANIM_OFF);
 
-    if (s_chat_input_label && lv_obj_is_valid(s_chat_input_label)) {
-        lv_label_set_text(s_chat_input_label,
-                          (input_text && input_text[0]) ? input_text : "按 BOOT 说话");
+    /* 标题随在线状态变化（服务端推好友名单后会重渲染），每次刷新 */
+    if (s_chat_bar_title && lv_obj_is_valid(s_chat_bar_title)) {
+        lv_label_set_text(s_chat_bar_title, title ? title : "聊天");
     }
-    /* hint 参数保留仅为接口兼容：操作说明不再常驻显示（交互靠界面自解释） */
-    (void)hint;
+
+    /* 输入条：文案 + 状态配色。
+       空闲且没有文本时给占位提示——这是唯一能告诉用户"按 BOOT 就能说话"的地方 */
+    if (s_chat_input_label && lv_obj_is_valid(s_chat_input_label)) {
+        const char *shown = (input_text && input_text[0]) ? input_text : NULL;
+        bool placeholder = false;
+        uint32_t bg = 0xFFFFFF, border = 0xC9CBD2, fg = 0x1A1A1A;
+
+        switch (state) {
+        case EEUI_CHAT_LISTENING:
+            bg = 0xF0FBF3; border = 0x07C160; fg = 0x07A552;
+            if (!shown) { shown = "聆听中…"; placeholder = true; }
+            break;
+        case EEUI_CHAT_READY:
+            bg = 0xFFFFFF; border = 0x07C160; fg = 0x1A1A1A;
+            if (!shown) { shown = "按 BOOT 说话…"; placeholder = true; }
+            break;
+        case EEUI_CHAT_SENDING:
+            bg = 0xF4F5F7; border = 0xE2E3E8; fg = 0x9AA0A6;
+            if (!shown) { shown = "发送中…"; placeholder = true; }
+            break;
+        case EEUI_CHAT_FAILED:
+            bg = 0xFFF6F5; border = 0xE74C3C; fg = 0xC0392B;
+            if (!shown) { shown = "发送失败，按BOOT重试"; placeholder = true; }
+            break;
+        default: /* EEUI_CHAT_IDLE */
+            if (!shown) { shown = "按 BOOT 说话…"; placeholder = true; }
+            break;
+        }
+        /* 占位提示统一用弱化灰，避免被误认为已输入的内容 */
+        if (placeholder) fg = (state == EEUI_CHAT_FAILED) ? 0xC0392B
+                                 : (state == EEUI_CHAT_LISTENING) ? 0x07A552
+                                                                  : 0x9AA0A6;
+        lv_label_set_text(s_chat_input_label, shown);
+        lv_obj_set_style_text_color(s_chat_input_label, lv_color_hex(fg), 0);
+
+        if (s_chat_input_box && lv_obj_is_valid(s_chat_input_box)) {
+            lv_obj_set_style_bg_color(s_chat_input_box, lv_color_hex(bg), 0);
+            lv_obj_set_style_border_color(s_chat_input_box, lv_color_hex(border), 0);
+            lv_obj_set_style_border_width(s_chat_input_box, 1, 0);
+        }
+    }
+    (void)hint;   /* 操作说明不再常驻显示：占位提示已承担引导作用 */
     lv_obj_move_foreground(s_chat_root);
     eeui_port_lvgl_unlock();
 }
@@ -3795,6 +4095,9 @@ extern "C" void eeui_port_hide_intercom_chat(void)
     }
     s_chat_root = NULL;
     s_chat_list = NULL;
+    s_chat_bar = NULL;
+    s_chat_bar_title = NULL;
+    s_chat_input_box = NULL;
     s_chat_input_label = NULL;
     eeui_port_lvgl_unlock();
 }

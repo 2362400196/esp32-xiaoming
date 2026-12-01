@@ -274,6 +274,13 @@ void eeui_port_hide_launcher(void);
  */
 void eeui_port_set_ui_suspended(bool suspended);
 
+/**
+ * 查询后台 UI 是否处于挂起状态
+ * true 表示当前正被某个全屏应用占用（开机菜单 / 游戏 / 设置 / 对讲 / 天气），
+ * 此时自动 OTA 会下载完重启，把用户从当前应用踢回 AI 聊天界面，应跳过。
+ */
+bool eeui_port_ui_suspended(void);
+
 // ==================== 对讲 UI（好友列表 / 来电 / 通话） ====================
 /**
  * 显示好友列表
@@ -308,16 +315,35 @@ typedef struct {
 } eeui_chat_bubble_t;
 
 /**
- * 显示微信风格聊天页：浅灰底 (#D9D9D9) + 绿色右气泡 (#95EC69) + 白色左气泡，
- * 底部输入条显示口述文本与按键提示。气泡区自动滚动到最新一条。
+ * 聊天页输入条状态（决定输入条的配色与文案语义）
+ *  IDLE      待机：显示占位提示「按 BOOT 说话…」
+ *  LISTENING 正在收音：绿色高亮 + 「聆听中…」
+ *  READY     已识别出文本：绿色描边，等待短按发送
+ *  SENDING   发送中：置灰
+ *  FAILED    发送失败：红色提示
+ */
+typedef enum {
+    EEUI_CHAT_IDLE = 0,
+    EEUI_CHAT_LISTENING,
+    EEUI_CHAT_READY,
+    EEUI_CHAT_SENDING,
+    EEUI_CHAT_FAILED,
+} eeui_chat_state_t;
+
+/**
+ * 显示微信风格聊天页：浅灰底 (#EDEDED) + 白色顶栏 + 绿色右气泡 (#95EC69)
+ * + 白色左气泡，底部为独立的白色圆角输入条（带描边与投影，状态色随 state 变化）。
+ * 气泡区自动滚动到最新一条。
  * @param title      标题（好友备注名 + 在线状态）
  * @param items      气泡数组（时间正序）
  * @param count      气泡数（0 显示"暂无消息"）
- * @param input_text 输入条文本（空则显示占位"按 BOOT 说话"）
- * @param hint       最底部按键提示行
+ * @param input_text 输入条文本（空且在 IDLE 时显示「按 BOOT 说话…」占位）
+ * @param hint       底部按键提示（保留，当前不常驻显示）
+ * @param state      输入条状态，见 eeui_chat_state_t
  */
 void eeui_port_show_intercom_chat(const char *title, const eeui_chat_bubble_t *items,
-                                  int count, const char *input_text, const char *hint);
+                                  int count, const char *input_text, const char *hint,
+                                  int state);
 
 /** 关闭聊天页（离开聊天状态时必须调用，否则浅灰页会盖住其它界面） */
 void eeui_port_hide_intercom_chat(void);

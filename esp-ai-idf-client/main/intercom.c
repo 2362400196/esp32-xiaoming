@@ -474,15 +474,23 @@ static void ic_missed_popup_task(void *arg)
     int gpio_b = cfg ? cfg->volume_down_gpio : -1;
     int gpio_boot = cfg ? cfg->wake_button_gpio : -1;
 
-    bool a_prev = gpio_a >= 0 && gpio_get_level(gpio_a) == 0;
-    bool b_prev = gpio_b >= 0 && gpio_get_level(gpio_b) == 0;
-    bool boot_prev = gpio_boot >= 0 && gpio_get_level(gpio_boot) == 0;
+    /* 消抖：任意键"关闭弹窗"不能因为一次抖动就触发两次 */
+    keys_edge_t ea, eb, ebt;
+    keys_edge_init(&ea, gpio_a);
+    keys_edge_init(&eb, gpio_b);
+    keys_edge_init(&ebt, gpio_boot);
+    bool a_prev = keys_edge_down(&ea);
+    bool b_prev = keys_edge_down(&eb);
+    bool boot_prev = keys_edge_down(&ebt);
     int64_t last_raise = 0;
 
     while (s_missed_popup_on && gen == s_missed_gen) {
-        bool a = gpio_a >= 0 && gpio_get_level(gpio_a) == 0;
-        bool b = gpio_b >= 0 && gpio_get_level(gpio_b) == 0;
-        bool boot = gpio_boot >= 0 && gpio_get_level(gpio_boot) == 0;
+        keys_edge_poll(&ea);
+        keys_edge_poll(&eb);
+        keys_edge_poll(&ebt);
+        bool a = keys_edge_down(&ea);
+        bool b = keys_edge_down(&eb);
+        bool boot = keys_edge_down(&ebt);
 
         /* 任意键按下沿即关闭；不等松手，避免按住 BOOT 时被底层界面当成确认 */
         if ((a && !a_prev) || (b && !b_prev) || (boot && !boot_prev)) {
@@ -584,15 +592,22 @@ static void ic_msgpopup_task(void *arg)
     int gpio_b = cfg ? cfg->volume_down_gpio : -1;
     int gpio_boot = cfg ? cfg->wake_button_gpio : -1;
 
-    bool a_prev = gpio_a >= 0 && gpio_get_level(gpio_a) == 0;
-    bool b_prev = gpio_b >= 0 && gpio_get_level(gpio_b) == 0;
-    bool boot_prev = gpio_boot >= 0 && gpio_get_level(gpio_boot) == 0;
+    keys_edge_t ea, eb, ebt;
+    keys_edge_init(&ea, gpio_a);
+    keys_edge_init(&eb, gpio_b);
+    keys_edge_init(&ebt, gpio_boot);
+    bool a_prev = keys_edge_down(&ea);
+    bool b_prev = keys_edge_down(&eb);
+    bool boot_prev = keys_edge_down(&ebt);
     int64_t last_raise = 0;
 
     while (s_msgpopup_on && gen == s_msgpopup_gen) {
-        bool a = gpio_a >= 0 && gpio_get_level(gpio_a) == 0;
-        bool b = gpio_b >= 0 && gpio_get_level(gpio_b) == 0;
-        bool boot = gpio_boot >= 0 && gpio_get_level(gpio_boot) == 0;
+        keys_edge_poll(&ea);
+        keys_edge_poll(&eb);
+        keys_edge_poll(&ebt);
+        bool a = keys_edge_down(&ea);
+        bool b = keys_edge_down(&eb);
+        bool boot = keys_edge_down(&ebt);
 
         if ((a && !a_prev) || (b && !b_prev) || (boot && !boot_prev)) {
             ESP_LOGI(TAG, "消息弹窗：按键关闭");
@@ -778,15 +793,22 @@ static void ic_render_msg(void)
 {
     const char *hint;
     const char *input = "";
+    int state = EEUI_CHAT_IDLE;
     switch (s_msg_phase) {
-    case 1:  input = "聆听中…";   hint = "请说话，说完自动识别"; break;
-    case 2:  input = s_msg_text;  hint = "短按 BOOT 发送 · 长按重说"; break;
-    case 3:  input = s_msg_text;  hint = "发送中…"; break;
+    case 1:  input = "聆听中…";   hint = "请说话，说完自动识别"; state = EEUI_CHAT_LISTENING; break;
+    case 2:  input = s_msg_text;  hint = "短按 BOOT 发送 · 长按重说"; state = EEUI_CHAT_READY; break;
+    case 3:  input = s_msg_text;  hint = "发送中…"; state = EEUI_CHAT_SENDING; break;
     default:
         input = "";
-        hint = (s_msg_fail_until_ms > esp_timer_get_time() / 1000)
-                   ? "发送失败，请重试"
-                   : "短按说话 · A/B 翻记录 · 长按返回";
+        if (s_msg_fail_until_ms > esp_timer_get_time() / 1000) {
+            /* 发送失败：输入条转红色，文案由渲染层给出，提示用户再按一次重说 */
+            hint = "发送失败，请重试";
+            state = EEUI_CHAT_FAILED;
+        } else {
+            /* 空闲态输入条显示占位提示「按 BOOT 说话…」（渲染层内置） */
+            hint = "按 BOOT 说话 · A/B 翻记录 · 长按返回";
+            state = EEUI_CHAT_IDLE;
+        }
         break;
     }
     s_render_requested = true;
@@ -805,12 +827,12 @@ static void ic_render_msg(void)
         bubbles[i].failed = s_chat_failed[i];
         bubbles[i].text = s_chat_text[i];
     }
-    eeui_port_show_intercom_chat(title, bubbles, s_chat_count,
-                                 s_chat_loading ? "" : input,
-                                 s_chat_loading ? "加载聊天记录…" : hint);
     if (s_chat_loading) {
-        /* 输入条在加载期间显示加载状态 */
+        /* 加载中：输入条给出加载文案，置灰不可误认为可输入 */
+        state = EEUI_CHAT_SENDING;
+        input = "加载聊天记录…";
     }
+    eeui_port_show_intercom_chat(title, bubbles, s_chat_count, input, hint, state);
 }
 
 // ==================== 音频 ====================
@@ -1158,7 +1180,14 @@ static void intercom_task(void *arg)
     const int gpio_b = cfg->volume_down_gpio;
     const int gpio_boot = cfg->wake_button_gpio;
 
-    bool a_prev = false, b_prev = false, boot_prev = false;
+    /* A/B/BOOT 统一消抖：对讲里按一下翻两格、接听变挂断都是抖动放大的结果 */
+    keys_edge_t ea, eb, ebt;
+    keys_edge_init(&ea, gpio_a);
+    keys_edge_init(&eb, gpio_b);
+    keys_edge_init(&ebt, gpio_boot);
+    bool a_prev = keys_edge_down(&ea);
+    bool b_prev = keys_edge_down(&eb);
+    bool boot_prev = keys_edge_down(&ebt);
     int64_t boot_down_us = 0;
     bool boot_long_done = false;
     int64_t last_ring_ms = 0;
@@ -1236,9 +1265,12 @@ static void intercom_task(void *arg)
             }
         }
 
-        bool a = gpio_get_level(gpio_a) == 0;
-        bool b = gpio_get_level(gpio_b) == 0;
-        bool boot = gpio_get_level(gpio_boot) == 0;
+        keys_edge_poll(&ea);
+        keys_edge_poll(&eb);
+        keys_edge_poll(&ebt);
+        bool a = keys_edge_down(&ea);
+        bool b = keys_edge_down(&eb);
+        bool boot = keys_edge_down(&ebt);
         /* 弹窗显示期间按键只用于关弹窗，不能同时操作好友列表 */
         bool popup = eeui_port_missed_call_visible() || eeui_port_msg_popup_visible();
 

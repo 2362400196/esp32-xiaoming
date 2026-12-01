@@ -22,6 +22,7 @@
           <EmotionView v-else-if="tab === 'emotion'" :key="'emotion'" :current-device="currentDevice"
             :devices="devices"
             @toast="toast" @select-device="selectDevice" />
+          <WallpaperView v-else-if="tab === 'wallpaper'" :key="'wallpaper'" @toast="toast" />
           <FriendsView v-else-if="tab === 'friends'" :key="'friends'" :current-device="currentDevice"
             :devices="devices"
             @toast="toast" @select-device="selectDevice" />
@@ -51,6 +52,7 @@ import StoreView from './views/StoreView.vue'
 import DeveloperView from './views/DeveloperView.vue'
 import ControlView from './views/ControlView.vue'
 import EmotionView from './views/EmotionView.vue'
+import WallpaperView from './views/WallpaperView.vue'
 import FriendsView from './views/FriendsView.vue'
 import ToolView from './views/ToolView.vue'
 import ProfileView from './views/ProfileView.vue'
@@ -96,6 +98,7 @@ const navItems = ref([
   { id: 'developer', label: '开发者' },
   { id: 'control', label: '控制' },
   { id: 'emotion', label: '表情' },
+  { id: 'wallpaper', label: '壁纸' },
   { id: 'friends', label: '好友' },
   { id: 'tool', label: '工具' },
 ])

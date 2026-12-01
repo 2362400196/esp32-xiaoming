@@ -1,8 +1,10 @@
 -- 转弯贪吃蛇：蛇自动前进，按 A 右转 90°，吃苹果变长
+-- 画面：草地纹理场地 + 蛇身从头到尾由亮到暗 + 苹果带高光
 local lvgl = require("lvgl")
 local keys = require("keys")
 local sound = require("sound")
 local delay = require("delay")
+local kit = require("gamekit")
 
 local W = lvgl.disp_hor_res()
 local H = lvgl.disp_ver_res()
@@ -15,18 +17,26 @@ local OY = 42
 local root = lvgl.obj(lvgl.scr_act())
 lvgl.obj_set_pos(root, 0, 0)
 lvgl.obj_set_size(root, W, H)
-lvgl.set_style_bg_color(root, lvgl.color_hex(0x101A14))
+lvgl.set_style_bg_color(root, lvgl.color_hex(0x0C1710))
 lvgl.set_style_bg_opa(root, 255)
 lvgl.set_style_radius(root, 0)
+lvgl.set_style_pad_all(root, 0)
 
 local function rect(parent, x, y, w, h, color, radius)
-    local o = lvgl.obj(parent)
-    lvgl.obj_set_pos(o, x, y)
-    lvgl.obj_set_size(o, w, h)
-    lvgl.set_style_bg_color(o, lvgl.color_hex(color))
-    lvgl.set_style_bg_opa(o, 255)
-    lvgl.set_style_radius(o, radius or 0)
-    return o
+    return kit.box(parent, x, y, w, h, color, radius or 0)
+end
+
+-- 页面底色：深林绿渐变
+kit.grad(root, 0, 0, W, H, 0x0A1410, 0x1B2E22, 12)
+
+-- 场地底：比页面亮一档的草皮，上面撒一层很淡的网格
+rect(root, OX - 6, OY - 6, N * CS + 12, N * CS + 12, 0x17281C, 4)
+do
+    for i = 1, N - 1 do
+        local t = (i % 2 == 0) and 0x1E3225 or 0x1B2D21
+        rect(root, OX, OY + i * CS, N * CS, 1, t)
+        rect(root, OX + i * CS, OY, 1, N * CS, t)
+    end
 end
 
 -- 围栏（带一点草边）
@@ -54,18 +64,26 @@ lvgl.set_style_text_color(tip, lvgl.color_hex(0x8899A6))
 lvgl.label_set_text(tip, "A=右转  B=左转  短按BOOT返回")
 
 -- 蛇身（预建 30 节，用完隐藏）
+-- 尺寸取 CS-1（只留 1px 缝）并让颜色从头到尾由亮到暗，
+-- 这样一串圆角块看起来是一条蛇，而不是一排骨牌。
 local SNAKE_MAX = 30
+local SNAKE_HEAD_C = 0x93EE6E
+local SNAKE_TAIL_C = 0x2C7A33
 local segs = {}
 for i = 1, SNAKE_MAX do
-    segs[i] = rect(root, -50, -50, CS - 2, CS - 2, 0x4CAF50, 4)
+    local t = (i - 1) / (SNAKE_MAX - 1)
+    segs[i] = rect(root, -50, -50, CS - 1, CS - 1, kit.mix(SNAKE_HEAD_C, SNAKE_TAIL_C, t), 5)
 end
--- 蛇头 + 眼睛
-local head = rect(root, -50, -50, CS - 2, CS - 2, 0x7ED957, 5)
-local eye1 = rect(root, -50, -50, 3, 3, 0xFFFFFF, 1)
-local eye2 = rect(root, -50, -50, 3, 3, 0xFFFFFF, 1)
+-- 蛇头：更亮、圆角更大，加一对眼白 + 瞳孔
+local head = rect(root, -50, -50, CS - 1, CS - 1, SNAKE_HEAD_C, 6)
+local eye1 = rect(root, -50, -50, 4, 4, 0xFFFFFF, 2)
+local eye2 = rect(root, -50, -50, 4, 4, 0xFFFFFF, 2)
+local pup1 = kit.box(root, -50, -50, 2, 2, 0x1B2B1F, 1, 255)
+local pup2 = kit.box(root, -50, -50, 2, 2, 0x1B2B1F, 1, 255)
 
--- 苹果
-local apple = rect(root, -50, -50, CS - 4, CS - 4, 0xE74C3C, 6)
+-- 苹果：果身 + 左上高光 + 叶 + 梗
+local apple = rect(root, -50, -50, CS - 3, CS - 3, 0xD9342B, 7)
+local apple_hi = kit.box(root, -50, -50, 5, 4, 0xFF8B7E, 2, 175)
 local leaf = rect(root, -50, -50, 6, 3, 0x2ECC71, 1)
 local stem = rect(root, -50, -50, 2, 4, 0x8B5A2B)
 
@@ -93,6 +111,9 @@ while keys.game() do
     delay.delay_ms(40)
 end
 lvgl.obj_del(intro)
+
+-- 等开始那一按松开：snake 里 A 是"右转"，多读一次就白转 90°
+kit.ready(900)
 
 local function cell_pos(cx, cy)
     return OX + cx * CS + 1, OY + cy * CS + 1
@@ -156,6 +177,7 @@ local function run()
             if not hit then break end
         end
         lvgl.obj_set_pos(apple, OX + fx * CS + 3, OY + fy * CS + 3)
+        lvgl.obj_set_pos(apple_hi, OX + fx * CS + 5, OY + fy * CS + 5)
         lvgl.obj_set_pos(leaf, OX + fx * CS + 9, OY + fy * CS)
         lvgl.obj_set_pos(stem, OX + fx * CS + 5, OY + fy * CS + 1)
     end
@@ -175,25 +197,26 @@ local function run()
         end
         local hx, hy = cell_pos(body[1][1], body[1][2])
         lvgl.obj_set_pos(head, hx, hy)
+        local ex1, ey1, ex2, ey2
         if dx == 1 then
-            lvgl.obj_set_pos(eye1, hx + 8, hy + 3)
-            lvgl.obj_set_pos(eye2, hx + 8, hy + 8)
+            ex1, ey1, ex2, ey2 = hx + 8, hy + 3, hx + 8, hy + 7
         elseif dx == -1 then
-            lvgl.obj_set_pos(eye1, hx + 2, hy + 3)
-            lvgl.obj_set_pos(eye2, hx + 2, hy + 8)
+            ex1, ey1, ex2, ey2 = hx + 2, hy + 3, hx + 2, hy + 7
         elseif dy == 1 then
-            lvgl.obj_set_pos(eye1, hx + 3, hy + 8)
-            lvgl.obj_set_pos(eye2, hx + 8, hy + 8)
+            ex1, ey1, ex2, ey2 = hx + 3, hy + 8, hx + 7, hy + 8
         else
-            lvgl.obj_set_pos(eye1, hx + 3, hy + 2)
-            lvgl.obj_set_pos(eye2, hx + 8, hy + 2)
+            ex1, ey1, ex2, ey2 = hx + 3, hy + 2, hx + 7, hy + 2
         end
+        lvgl.obj_set_pos(eye1, ex1, ey1)
+        lvgl.obj_set_pos(eye2, ex2, ey2)
+        lvgl.obj_set_pos(pup1, ex1 + 1, ey1 + 1)
+        lvgl.obj_set_pos(pup2, ex2 + 1, ey2 + 1)
     end
 
     draw()
 
     while keys.game() do
-        local k = keys.poll()
+        local k = kit.poll(45)
         if k == "L" then return false end
 
         if dead then
@@ -255,7 +278,7 @@ end
 
 while keys.game() do
     if not run() then break end
-    lvgl.label_set_text(tip, "A=右转  B=左转  短按BOOT返回")
+    kit.ready(900)
 end
 
 lvgl.obj_del(root)

@@ -17,7 +17,8 @@ main/boards/
 ├── defs/                  # ★ 板型定义（你只需在这里加文件）
 │   ├── board_templates.h  # 板型配置模板宏（BASE/AUDIO/DISPLAY/SERVICE/EXTRAS）
 │   ├── esp32s3_breadboard.h            # 面包板无屏幕
-│   ├── esp32s3_breadboard_1.54_lcd.h   # 面包板 1.54寸 LCD
+│   ├── esp32s3_breadboard_1.54_lcd.h   # 面包板 1.54寸 LCD（240x240）
+│   ├── esp32s3_breadboard_2.8_lcd.h    # 面包板 2.8寸 LCD（240x320，颜色反相）
 │   ├── ai_vox3.h               # AI-VOX3 成品板（ES8311 + 240x240 LCD）
 │   └── your_board.h            # ← 你的板型定义（新建）
 ├── extras/                # ★ 板级扩展组件（LED/传感器等，见「板级扩展组件（Extras）」）

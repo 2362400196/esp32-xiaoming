@@ -15,9 +15,11 @@ extern "C" {
 /** 选择结果 */
 #define LAUNCHER_CHOICE_AI       0
 #define LAUNCHER_CHOICE_GAMES    1
-#define LAUNCHER_CHOICE_EBOOK    2
-#define LAUNCHER_CHOICE_INTERCOM 3
-#define LAUNCHER_CHOICE_SETTINGS 4
+#define LAUNCHER_CHOICE_STORE    2   /* 应用商店：浏览/下载/卸载游戏 */
+#define LAUNCHER_CHOICE_EBOOK    3
+#define LAUNCHER_CHOICE_INTERCOM 4
+#define LAUNCHER_CHOICE_SETTINGS 5
+#define LAUNCHER_CHOICE_WEATHER  6   /* 天气应用（服务端 /sdk/weather） */
 
 /** 电子书应用入口（SD 卡） */
 #define LAUNCHER_EBOOK_PATH "/sdcard/ebook/books.lua"
