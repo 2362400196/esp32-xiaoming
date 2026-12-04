@@ -1,6 +1,0 @@
-﻿{
-    "args":  {
-                 "code":  "local gpio=require(\"gpio\")\nlocal delay=require(\"delay\")\nlocal pins={1,2,3,7,8,10,11,12,14,18,21,40,45,46,47}\nfor _,p in ipairs(pins) do gpio.mode(p,\"input_pullup\") end\ndelay.delay_ms(40)\nlocal s=\"\"\nfor _,p in ipairs(pins) do s=s..p..\"=\"..gpio.read(p)..\" \" end\nprint(s)"
-             },
-    "device_id":  "D8:3B:DA:6D:D9:3C"
-}
