@@ -36,6 +36,14 @@ extern "C" {
 
 int luaopen_http(lua_State *L);
 
+/**
+ * @brief 停止 Lua 启动的 HTTP 服务器并释放所有页面内容（C 层后台资源清理）
+ *
+ * 供 stop_lua 指令调用：脚本结束后 http 服务器仍在后台运行（端口与内存被占），
+ * 调用本函数可无条件清理。服务器未运行时为无害空操作。
+ */
+void lua_module_http_stop_server(void);
+
 #ifdef __cplusplus
 }
 #endif

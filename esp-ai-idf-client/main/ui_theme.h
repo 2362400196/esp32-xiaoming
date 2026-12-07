@@ -1,7 +1,7 @@
 /**
  * ui_theme.h - 系统配色主题（设置页可切换，NVS 持久化）
  *
- * 三套主题：深色薄荷青 / 米白浅色 / 纯黑极简。
+ * 四套主题：晨光浅色（默认）/ 深色薄荷青 / 米白浅色 / 纯黑极简。
  * 所有页面通过 ui_theme_palette() 取色，切换后重新渲染即可生效。
  *
  * 调色板按"语义"划分，页面不允许再出现写死的色值：
@@ -43,6 +43,7 @@ typedef enum {
     UI_THEME_DARK_MINT = 0, /* 深色薄荷青 */
     UI_THEME_LIGHT     = 1, /* 米白浅色 */
     UI_THEME_BLACK     = 2, /* 纯黑极简 */
+    UI_THEME_DAYLIGHT  = 3, /* 晨光浅色（UI 3.0 默认）：冷白底 + 靛蓝强调 */
     UI_THEME_COUNT
 } ui_theme_id_t;
 

@@ -13,6 +13,7 @@
 #include "cJSON.h"
 #include "provisioning.h"
 #include "esp_system.h"
+#include "settings_mode.h"
 #include <string.h>
 
 static const char *TAG = "cmd_bind";
@@ -117,6 +118,74 @@ static esp_err_t cmd_show_wx_qrcode(cJSON *json)
     return ESP_OK;
 }
 
+// show_wx_bind_qr: 设备设置页「微信绑定」的回应（配对码或失败提示）
+// data 为 JSON 字符串: {ok, code, text, msg}
+static esp_err_t cmd_show_wx_bind_qr(cJSON *json)
+{
+    cJSON *data = cJSON_GetObjectItem(json, "data");
+    if (!data) {
+        ESP_LOGW(TAG, "show_wx_bind_qr data 字段缺失");
+        return ESP_OK;
+    }
+    /* 服务端发的 data 是 JSON 字符串；兼容直接内嵌对象的情况 */
+    cJSON *obj = cJSON_IsString(data) ? cJSON_Parse(data->valuestring) : data;
+    if (!obj) {
+        ESP_LOGW(TAG, "show_wx_bind_qr data 解析失败");
+        return ESP_OK;
+    }
+
+    cJSON *j_ok = cJSON_GetObjectItem(obj, "ok");
+    cJSON *j_code = cJSON_GetObjectItem(obj, "code");
+    cJSON *j_msg = cJSON_GetObjectItem(obj, "msg");
+    cJSON *j_mode = cJSON_GetObjectItem(obj, "mode");
+    cJSON *j_text = cJSON_GetObjectItem(obj, "text");
+    cJSON *j_stage = cJSON_GetObjectItem(obj, "stage");
+    bool ok = cJSON_IsBool(j_ok) ? cJSON_IsTrue(j_ok) : false;
+    const char *code = cJSON_IsString(j_code) ? j_code->valuestring : "";
+    const char *msg = cJSON_IsString(j_msg) ? j_msg->valuestring : "";
+    const char *mode = cJSON_IsString(j_mode) ? j_mode->valuestring : "";
+    const char *text = cJSON_IsString(j_text) ? j_text->valuestring : "";
+    const char *stage = cJSON_IsString(j_stage) ? j_stage->valuestring : "";
+
+    ESP_LOGI(TAG, "微信绑定回应: ok=%d mode=%s stage=%s msg=%s", ok, mode, stage, msg);
+
+    if (ok && strcmp(mode, "qr_login") == 0) {
+        /* 设备引导扫码登录：text = ilink 确认 URL，设备本地生成二维码 */
+        if (strcmp(stage, "scanned") == 0 && text[0] == '\0') {
+            bool handled = settings_mode_wx_bind_event(WX_BIND_EV_SCANNED, "", msg);
+            if (!handled) {
+                display_show_status("已扫码，请在微信中确认");
+            }
+        } else if (text[0]) {
+            bool handled = settings_mode_wx_bind_event(WX_BIND_EV_QR_LOGIN, text, msg);
+            if (!handled) {
+                display_show_text("微信绑定\n请用微信扫描屏幕二维码\n并在手机上确认登录");
+                display_show_status("等待微信确认...");
+            }
+        }
+        if (cJSON_IsString(data)) cJSON_Delete(obj);
+        return ESP_OK;
+    }
+
+    bool handled = settings_mode_wx_bind_event(
+        ok ? WX_BIND_EV_QR : WX_BIND_EV_FAIL, code, msg);
+    if (!handled) {
+        /* 设置页没开：整屏文本兜底（与 show_bind_code 同风格） */
+        if (ok) {
+            char bind_text[128];
+            snprintf(bind_text, sizeof(bind_text),
+                     "微信绑定\n微信扫码后发送:\n绑定 %s", code);
+            display_show_text(bind_text);
+            display_show_status("等待微信确认...");
+        } else {
+            display_show_text(msg[0] ? msg : "微信绑定暂不可用");
+            display_show_status("");
+        }
+    }
+    if (cJSON_IsString(data)) cJSON_Delete(obj);
+    return ESP_OK;
+}
+
 // wechat_msg: 显示从微信转发来的消息
 static esp_err_t cmd_wechat_msg(cJSON *json)
 {
@@ -159,9 +228,12 @@ static esp_err_t cmd_wechat_bind_success(cJSON *json)
     s_bind_prompted = false;
     ESP_LOGI(TAG, "微信绑定成功！");
 
-    display_show_text("微信已绑定 ✓");
-    display_show_status("微信已连接");
-    display_show_emotion("快乐");
+    /* 设置页绑定页若开着，切成功态；否则整屏提示 */
+    if (!settings_mode_wx_bind_event(WX_BIND_EV_SUCCESS, NULL, NULL)) {
+        display_show_text("微信已绑定 ✓");
+        display_show_status("微信已连接");
+        display_show_emotion("快乐");
+    }
 
     return ESP_OK;
 }
@@ -203,6 +275,10 @@ void register_bind_commands(void)
         {
             .type = "instruct", .command_id = "show_wx_qrcode",
             .handler = cmd_show_wx_qrcode, .description = "显示微信二维码"
+        },
+        {
+            .type = "instruct", .command_id = "show_wx_bind_qr",
+            .handler = cmd_show_wx_bind_qr, .description = "微信绑定二维码数据"
         },
         {
             .type = "instruct", .command_id = "wechat_msg",

@@ -1,0 +1,732 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>小明同学 · 可编程 AI 语音硬件平台</title>
+<style>
+:root{
+  --bg:#0A0A0B;
+  --panel:#101012;
+  --panel2:#0E0E10;
+  --line:rgba(255,255,255,.08);
+  --line-strong:rgba(255,255,255,.14);
+  --text:#F4F4F2;
+  --muted:#9B9B95;
+  --dim:#6E6E68;
+  --accent:#FF5C1F;
+  --accent-soft:rgba(255,92,31,.1);
+  --ok:#34D399;
+  --mono:"SF Mono","Cascadia Code",ui-monospace,Menlo,Consolas,"Courier New",monospace;
+  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+}
+*{margin:0;padding:0;box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{
+  background:var(--bg);color:var(--text);
+  font-family:var(--sans);
+  overflow-x:hidden;line-height:1.65;
+  -webkit-font-smoothing:antialiased;
+}
+::selection{background:var(--accent);color:#fff}
+a{color:inherit}
+
+/* 噪点纹理 + 顶部微光 */
+.grain{
+  position:fixed;inset:0;z-index:1;pointer-events:none;opacity:.05;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)' opacity='0.6'/%3E%3C/svg%3E");
+}
+.top-glow{
+  position:fixed;top:-320px;left:50%;transform:translateX(-50%);
+  width:900px;height:520px;z-index:0;pointer-events:none;
+  background:radial-gradient(ellipse at center,rgba(255,255,255,.055),transparent 68%);
+}
+main{position:relative;z-index:2}
+.ic{width:1em;height:1em;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;vertical-align:-.14em;flex:none}
+.ic-fill{fill:currentColor;stroke:none}
+
+/* 进度条 */
+#progress{position:fixed;top:0;left:0;height:2px;width:0;background:var(--accent);z-index:100}
+
+/* ===== 导航 ===== */
+nav{
+  position:fixed;top:0;left:0;right:0;z-index:90;
+  display:flex;align-items:center;justify-content:space-between;
+  padding:0 5vw;height:60px;
+  background:rgba(10,10,11,.72);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);
+  border-bottom:1px solid var(--line);
+}
+.logo{display:flex;align-items:center;gap:10px;font-weight:600;font-size:15px;letter-spacing:-.01em}
+.logo .dot{width:8px;height:8px;border-radius:2px;background:var(--accent)}
+.logo .ver{font-family:var(--mono);font-size:11px;color:var(--dim);border:1px solid var(--line);border-radius:5px;padding:2px 7px;margin-left:2px}
+.nav-links{display:flex;gap:30px;font-size:13.5px;color:var(--muted)}
+.nav-links a{color:inherit;text-decoration:none;transition:color .25s}
+.nav-links a:hover{color:var(--text)}
+.nav-cta{
+  font-size:13px;font-weight:600;text-decoration:none;color:#0A0A0B;
+  background:var(--text);padding:7px 16px;border-radius:8px;transition:.25s;
+}
+.nav-cta:hover{background:#fff;transform:translateY(-1px)}
+
+/* ===== 通用 ===== */
+section{padding:120px 7vw;max-width:1240px;margin:0 auto;position:relative}
+.eyebrow{
+  font-family:var(--mono);font-size:12px;letter-spacing:.18em;color:var(--dim);
+  display:flex;align-items:center;gap:12px;margin-bottom:26px;text-transform:uppercase;
+}
+.eyebrow b{color:var(--accent);font-weight:500}
+.eyebrow::after{content:"";height:1px;width:52px;background:var(--line-strong)}
+h2{font-size:clamp(26px,3.2vw,40px);font-weight:650;letter-spacing:-.025em;line-height:1.3;margin-bottom:16px}
+.sec-desc{color:var(--muted);font-size:15.5px;max-width:600px;margin-bottom:64px}
+
+.reveal{opacity:0;transform:translateY(18px);transition:opacity .7s cubic-bezier(.16,1,.3,1),transform .7s cubic-bezier(.16,1,.3,1)}
+.reveal.on{opacity:1;transform:none}
+.reveal.d1{transition-delay:.08s}.reveal.d2{transition-delay:.16s}.reveal.d3{transition-delay:.24s}.reveal.d4{transition-delay:.32s}
+
+/* ===== HERO ===== */
+.hero{min-height:100vh;display:flex;align-items:center;padding-top:120px;padding-bottom:80px}
+.hero-flex{display:flex;align-items:center;gap:5vw;width:100%;flex-wrap:wrap}
+.hero-left{flex:1.1;min-width:320px}
+.hero-badge{
+  display:inline-flex;align-items:center;gap:9px;
+  font-family:var(--mono);font-size:11.5px;letter-spacing:.14em;color:var(--muted);
+  border:1px solid var(--line);border-radius:99px;padding:7px 16px;margin-bottom:34px;
+}
+.hero-badge .dot{width:6px;height:6px;border-radius:50%;background:var(--ok);animation:pulseDot 2s ease-in-out infinite}
+@keyframes pulseDot{0%,100%{box-shadow:0 0 0 0 rgba(52,211,153,.5)}50%{box-shadow:0 0 0 5px rgba(52,211,153,0)}}
+.hero h1{
+  font-size:clamp(42px,5.6vw,78px);font-weight:700;line-height:1.08;letter-spacing:-.035em;
+}
+.hero h1 .accent{color:var(--accent)}
+.hero-sub{margin-top:24px;font-size:16.5px;color:var(--muted);max-width:520px;min-height:56px}
+.hero-sub .typed{color:var(--text);font-weight:600}
+.hero-sub .cursor{display:inline-block;width:2px;height:1.05em;background:var(--accent);vertical-align:-.15em;margin-left:2px;animation:blink 1s step-end infinite}
+@keyframes blink{50%{opacity:0}}
+.hero-btns{display:flex;gap:14px;margin-top:38px;flex-wrap:wrap}
+.btn{
+  padding:12px 26px;border-radius:10px;font-size:14.5px;font-weight:600;text-decoration:none;
+  display:inline-flex;align-items:center;gap:9px;transition:.25s;
+}
+.btn .ic{width:16px;height:16px}
+.btn-solid{background:var(--text);color:#0A0A0B}
+.btn-solid:hover{background:#fff;transform:translateY(-2px)}
+.btn-ghost{border:1px solid var(--line-strong);color:var(--text);background:transparent}
+.btn-ghost:hover{border-color:rgba(255,255,255,.32);background:rgba(255,255,255,.04);transform:translateY(-2px)}
+/* 设备 */
+.hero-right{flex:.9;min-width:300px;display:flex;justify-content:center;position:relative}
+.device{
+  width:290px;border-radius:30px;position:relative;
+  background:linear-gradient(180deg,#151517,#0C0C0E);
+  border:1px solid var(--line-strong);
+  box-shadow:0 40px 90px rgba(0,0,0,.6),0 0 0 1px rgba(0,0,0,.4);
+}
+.device::after{ /* 底部投影 */
+  content:"";position:absolute;left:8%;right:8%;bottom:-36px;height:36px;
+  background:radial-gradient(ellipse at center,rgba(0,0,0,.55),transparent 70%);
+  z-index:-1;
+}
+.device-screen{
+  margin:16px;border-radius:20px;overflow:hidden;height:300px;
+  background:var(--panel2);border:1px solid var(--line);
+  display:flex;flex-direction:column;
+}
+.scr-status{
+  display:flex;align-items:center;gap:8px;padding:10px 14px;
+  border-bottom:1px solid var(--line);font-family:var(--mono);font-size:10.5px;color:var(--dim);letter-spacing:.1em;
+}
+.scr-status .dot{width:6px;height:6px;border-radius:50%;background:var(--ok);box-shadow:0 0 8px rgba(52,211,153,.8)}
+.scr-status .sp{flex:1}
+.scr-wave{display:flex;gap:2.5px;align-items:center;height:12px}
+.scr-wave i{width:2px;border-radius:2px;background:var(--accent);animation:waveJump 1s ease-in-out infinite}
+.scr-wave i:nth-child(1){height:35%;animation-delay:0s}
+.scr-wave i:nth-child(2){height:75%;animation-delay:.1s}
+.scr-wave i:nth-child(3){height:100%;animation-delay:.2s}
+.scr-wave i:nth-child(4){height:60%;animation-delay:.3s}
+.scr-wave i:nth-child(5){height:85%;animation-delay:.4s}
+@keyframes waveJump{0%,100%{transform:scaleY(.4)}50%{transform:scaleY(1.3)}}
+.scr-transcript{flex:1;padding:14px;display:flex;flex-direction:column;gap:10px;justify-content:flex-end;overflow:hidden}
+.scr-msg{
+  max-width:88%;padding:8px 12px;border-radius:12px;font-size:12px;line-height:1.5;
+  animation:msgIn .5s cubic-bezier(.16,1,.3,1);
+}
+@keyframes msgIn{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+.scr-msg.user{align-self:flex-end;background:#1C1C1F;border:1px solid var(--line);color:var(--text)}
+.scr-msg.ai{align-self:flex-start;background:var(--accent-soft);border:1px solid rgba(255,92,31,.28);color:var(--text)}
+.scr-msg .who{display:block;font-family:var(--mono);font-size:9px;letter-spacing:.12em;color:var(--dim);margin-bottom:3px}
+.scr-input{
+  margin:0 14px 14px;height:34px;border-radius:10px;border:1px solid var(--line);
+  display:flex;align-items:center;gap:8px;padding:0 12px;
+  font-family:var(--mono);font-size:10.5px;color:var(--dim);
+}
+.scr-input .ic{width:12px;height:12px}
+.device-chin{display:flex;align-items:center;justify-content:space-between;padding:0 22px 18px}
+.device-name{font-family:var(--mono);font-size:10px;letter-spacing:.28em;color:var(--dim)}
+.device-led{width:7px;height:7px;border-radius:50%;background:var(--accent);box-shadow:0 0 10px var(--accent);animation:blink 2.4s ease-in-out infinite}
+/* 悬浮标签 */
+.float-tag{
+  position:absolute;font-family:var(--mono);font-size:11px;color:var(--muted);
+  background:rgba(16,16,18,.85);border:1px solid var(--line-strong);border-radius:8px;padding:7px 12px;
+  backdrop-filter:blur(6px);animation:tagFloat 5s ease-in-out infinite;
+}
+.float-tag b{color:var(--accent);font-weight:500}
+.ft1{top:12%;left:-14%}
+.ft2{bottom:16%;right:-16%;animation-delay:1.4s}
+@keyframes tagFloat{0%,100%{transform:translateY(0)}50%{transform:translateY(-9px)}}
+.scroll-hint{
+  position:absolute;bottom:28px;left:50%;transform:translateX(-50%);
+  display:flex;flex-direction:column;align-items:center;gap:10px;
+  font-family:var(--mono);font-size:10px;letter-spacing:.3em;color:var(--dim);
+}
+.scroll-hint::after{content:"";width:1px;height:36px;background:linear-gradient(var(--dim),transparent);animation:hintDrop 1.8s ease-in-out infinite}
+@keyframes hintDrop{0%{transform:scaleY(0);transform-origin:top}45%{transform:scaleY(1);transform-origin:top}55%{transform:scaleY(1);transform-origin:bottom}100%{transform:scaleY(0);transform-origin:bottom}}
+
+/* ===== 数据行 ===== */
+.stats{
+  display:flex;max-width:1240px;margin:0 auto;padding:0 7vw 90px;
+}
+.stat{flex:1;padding:6px 0;border-left:1px solid var(--line);padding-left:28px}
+.stat:first-child{border-left:none;padding-left:0}
+.stat-num{font-family:var(--mono);font-size:clamp(34px,3.6vw,52px);font-weight:600;letter-spacing:-.03em;line-height:1;color:var(--text)}
+.stat-num::after{content:"";display:inline-block;width:8px;height:8px;margin-left:8px;border-radius:2px;background:var(--accent);opacity:.85;vertical-align:8px}
+.stat-label{font-size:13px;color:var(--muted);margin-top:10px}
+
+/* ===== 语音管线 ===== */
+.pipeline{position:relative;display:flex;border:1px solid var(--line);border-radius:14px;overflow:hidden}
+.pipe-node{
+  flex:1;padding:26px 18px;border-left:1px solid var(--line);position:relative;
+  transition:background .3s;
+}
+.pipe-node:first-child{border-left:none}
+.pipe-node:hover{background:rgba(255,255,255,.03)}
+.pipe-node::after{ /* 扫过的进度线 */
+  content:"";position:absolute;bottom:0;left:0;height:2px;width:100%;
+  background:var(--accent);transform:scaleX(0);transform-origin:left;transition:transform .45s;
+}
+.pipe-node:hover::after{transform:scaleX(1)}
+.pipe-step{font-family:var(--mono);font-size:11px;color:var(--accent);letter-spacing:.1em;margin-bottom:14px;display:block}
+.pipe-node h4{font-size:15px;font-weight:600;margin-bottom:6px;display:flex;align-items:center;gap:9px}
+.pipe-node h4 .ic{width:17px;height:17px;color:var(--muted)}
+.pipe-node:hover h4 .ic{color:var(--accent)}
+.pipe-node p{font-size:12.5px;color:var(--muted)}
+.loop-note{
+  margin-top:22px;font-family:var(--mono);font-size:12px;color:var(--dim);
+  display:flex;align-items:center;gap:9px;
+}
+.loop-note .ic{width:14px;height:14px;color:var(--accent);animation:spin 3.5s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+
+/* 能力清单（细线列表） */
+.cap-list{margin-top:80px;border-top:1px solid var(--line)}
+.cap{
+  display:grid;grid-template-columns:56px 220px 1fr auto;gap:24px;align-items:baseline;
+  padding:26px 4px;border-bottom:1px solid var(--line);
+  transition:background .3s,padding-left .3s;
+}
+.cap:hover{background:rgba(255,255,255,.02);padding-left:14px}
+.cap-idx{font-family:var(--mono);font-size:12px;color:var(--dim)}
+.cap h4{font-size:16px;font-weight:600}
+.cap p{font-size:14px;color:var(--muted)}
+.cap .cap-meta{font-family:var(--mono);font-size:11.5px;color:var(--dim);letter-spacing:.06em;white-space:nowrap}
+.cap:hover .cap-idx{color:var(--accent)}
+
+/* ===== 应用生态 ===== */
+.store-grid{display:grid;grid-template-columns:repeat(2,1fr);border:1px solid var(--line);border-radius:14px;overflow:hidden}
+.store-cell{
+  padding:34px 34px 30px;border-left:1px solid var(--line);border-top:1px solid var(--line);
+  transition:background .3s;position:relative;
+}
+.store-cell:nth-child(1),.store-cell:nth-child(2){border-top:none}
+.store-cell:nth-child(2n+1){border-left:none}
+.store-cell:hover{background:rgba(255,255,255,.025)}
+.store-head{display:flex;align-items:center;gap:13px;margin-bottom:10px}
+.store-head .ic{width:20px;height:20px;color:var(--muted);transition:color .3s}
+.store-cell:hover .store-head .ic{color:var(--accent)}
+.store-head h4{font-size:16.5px;font-weight:600}
+.store-cell p{font-size:13.5px;color:var(--muted);margin-bottom:16px}
+.store-tag{font-family:var(--mono);font-size:11px;color:var(--ok);letter-spacing:.06em}
+.store-tag::before{content:"●";font-size:8px;margin-right:7px;vertical-align:1px}
+
+/* ===== 插件跑马灯 ===== */
+.marquee{overflow:hidden;padding:8px 0;position:relative;
+  -webkit-mask-image:linear-gradient(90deg,transparent,#000 10%,#000 90%,transparent);
+  mask-image:linear-gradient(90deg,transparent,#000 10%,#000 90%,transparent);}
+.marquee-track{display:flex;gap:14px;width:max-content;animation:marquee 34s linear infinite}
+.marquee:hover .marquee-track{animation-play-state:paused}
+@keyframes marquee{to{transform:translateX(-50%)}}
+.chip{
+  display:inline-flex;align-items:center;gap:10px;padding:11px 20px;border-radius:10px;white-space:nowrap;
+  border:1px solid var(--line);font-family:var(--mono);font-size:12.5px;color:var(--muted);transition:.3s;
+}
+.chip .ic{width:15px;height:15px;color:var(--dim)}
+.chip:hover{border-color:rgba(255,92,31,.4);color:var(--text);background:var(--accent-soft)}
+.chip:hover .ic{color:var(--accent)}
+.plugin-meta{margin-top:34px;font-family:var(--mono);font-size:12.5px;color:var(--dim);display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.plugin-meta b{color:var(--text);font-weight:500}
+.plugin-meta .sep{color:var(--line-strong)}
+
+/* ===== Lua IDE ===== */
+.lua-wrap{display:grid;grid-template-columns:1.15fr .85fr;gap:60px;align-items:center}
+.editor{
+  border-radius:14px;overflow:hidden;background:var(--panel2);
+  border:1px solid var(--line-strong);
+  box-shadow:0 30px 70px rgba(0,0,0,.5);
+}
+.editor-bar{display:flex;align-items:center;gap:7px;padding:12px 16px;border-bottom:1px solid var(--line);background:rgba(255,255,255,.02)}
+.editor-bar i{width:10px;height:10px;border-radius:50%;background:#2A2A2E}
+.editor-bar i:first-child{background:#3A3A3E}
+.editor-bar .file{margin-left:12px;font-family:var(--mono);font-size:11.5px;color:var(--dim)}
+.editor-bar .run{
+  margin-left:auto;font-family:var(--mono);font-size:10.5px;color:var(--accent);
+  border:1px solid rgba(255,92,31,.4);border-radius:6px;padding:3px 10px;letter-spacing:.08em;
+}
+.editor-body{padding:20px 22px;font-family:var(--mono);font-size:13px;line-height:2.1;min-height:320px}
+.cl{display:flex;white-space:pre;opacity:0;transform:translateX(-10px);transition:.4s}
+.cl.on{opacity:1;transform:none}
+.cl .ln{width:30px;color:#333338;flex:none;text-align:right;margin-right:18px;user-select:none}
+.tk-k{color:#FF7A45}.tk-s{color:#9ECE8C}.tk-f{color:#E8E8E3}.tk-c{color:#56565C}.tk-n{color:#E0B568}
+.cursor-line{display:inline-block;width:8px;height:1.1em;background:var(--accent);vertical-align:-.18em;animation:blink 1s step-end infinite}
+.lua-points{display:flex;flex-direction:column}
+.lua-point{padding:22px 0;border-bottom:1px solid var(--line);display:flex;gap:18px}
+.lua-point:last-child{border-bottom:none}
+.lua-point .n{font-family:var(--mono);font-size:12px;color:var(--accent);padding-top:4px;flex:none}
+.lua-point h4{font-size:15.5px;font-weight:600;margin-bottom:5px}
+.lua-point p{font-size:13.5px;color:var(--muted)}
+
+/* ===== 自动化 ===== */
+.auto-flow{display:grid;grid-template-columns:repeat(4,1fr);border:1px solid var(--line);border-radius:14px;overflow:hidden}
+.auto-node{padding:28px 24px;border-left:1px solid var(--line);position:relative;transition:background .3s}
+.auto-node:first-child{border-left:none}
+.auto-node:hover{background:rgba(255,255,255,.025)}
+.auto-step{font-family:var(--mono);font-size:11px;color:var(--dim);letter-spacing:.12em;margin-bottom:16px;display:block}
+.auto-node .a-ic{display:block;margin-bottom:14px;color:var(--muted);transition:color .3s}
+.auto-node:hover .a-ic{color:var(--accent)}
+.auto-node .a-ic .ic{width:22px;height:22px}
+.auto-node h4{font-size:15px;font-weight:600;margin-bottom:5px}
+.auto-node p{font-size:12.5px;color:var(--muted)}
+.auto-node .pulse-ring{position:absolute;bottom:0;left:0;right:0;height:2px;background:var(--accent);transform:scaleX(0);transition:transform .5s;transform-origin:left}
+.auto-node:hover .pulse-ring{transform:scaleX(1)}
+.auto-script{
+  margin-top:34px;border-radius:14px;background:var(--panel2);border:1px solid var(--line-strong);
+  padding:24px 28px;font-family:var(--mono);font-size:13px;line-height:2.05;
+  box-shadow:0 24px 60px rgba(0,0,0,.45);
+}
+
+/* ===== 技术栈 ===== */
+.tech-grid{display:grid;grid-template-columns:repeat(2,1fr);border:1px solid var(--line);border-radius:14px;overflow:hidden}
+.tech-card{padding:32px 34px;border-left:1px solid var(--line);border-top:1px solid var(--line);transition:background .3s}
+.tech-card:nth-child(1),.tech-card:nth-child(2){border-top:none}
+.tech-card:nth-child(2n+1){border-left:none}
+.tech-card:hover{background:rgba(255,255,255,.02)}
+.tech-card h3{font-size:15px;font-weight:600;margin-bottom:6px;display:flex;align-items:center;gap:11px}
+.tech-card h3 .ic{width:18px;height:18px;color:var(--accent)}
+.tech-card .sub{font-family:var(--mono);font-size:11.5px;color:var(--dim);margin-bottom:18px}
+.tags{display:flex;flex-wrap:wrap;gap:8px}
+.tag{
+  font-family:var(--mono);font-size:12px;color:var(--muted);
+  border:1px solid var(--line);border-radius:7px;padding:5px 12px;transition:.25s;
+}
+.tag:hover{color:var(--text);border-color:var(--line-strong);background:rgba(255,255,255,.04)}
+
+/* ===== CTA ===== */
+.cta-box{
+  border-top:1px solid var(--line);padding-top:110px;text-align:center;
+}
+.cta-box h2{font-size:clamp(32px,4.4vw,58px);max-width:700px;margin:0 auto 20px}
+.cta-box p{color:var(--muted);font-size:16px;max-width:480px;margin:0 auto 40px}
+.cta-btns{display:flex;gap:16px;justify-content:center;flex-wrap:wrap}
+.open-badges{
+  margin-top:52px;display:flex;gap:26px;justify-content:center;flex-wrap:wrap;
+  font-family:var(--mono);font-size:12px;color:var(--dim);letter-spacing:.05em;
+}
+.open-badges span{display:inline-flex;align-items:center;gap:8px}
+.open-badges .ic{width:14px;height:14px;color:var(--accent)}
+
+footer{
+  max-width:1240px;margin:90px auto 0;padding:34px 7vw 44px;
+  border-top:1px solid var(--line);
+  display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:14px;
+  font-family:var(--mono);font-size:12px;color:var(--dim);
+}
+footer .heart{color:var(--accent);animation:heartBeat 1.5s ease-in-out infinite;display:inline-flex}
+footer .heart .ic{width:12px;height:12px}
+@keyframes heartBeat{0%,100%{transform:scale(1)}30%{transform:scale(1.28)}}
+footer .f-links{display:flex;gap:22px}
+footer a{color:var(--muted);text-decoration:none;transition:.25s}
+footer a:hover{color:var(--text)}
+
+@media (max-width:980px){
+  .cap-list{display:none}
+  .lua-wrap{grid-template-columns:1fr}
+  .store-grid,.tech-grid,.auto-flow{grid-template-columns:1fr}
+  .store-cell,.tech-card,.auto-node{border-left:none;border-top:1px solid var(--line)}
+  .store-cell:first-child,.tech-card:first-child,.auto-node:first-child{border-top:none}
+  .pipeline{flex-direction:column}
+  .pipe-node{border-left:none;border-top:1px solid var(--line)}
+  .pipe-node:first-child{border-top:none}
+  .stats{flex-wrap:wrap;gap:28px}
+  .stat{flex:1 1 40%;border-left:none;padding-left:0}
+  .nav-links{display:none}
+  .float-tag{display:none}
+}
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation-duration:.01ms !important;animation-iteration-count:1 !important;transition-duration:.01ms !important}
+}
+</style>
+</head>
+<body>
+
+<!-- SVG 图标库 -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0"/><line x1="12" y1="17.5" x2="12" y2="21"/><line x1="8.5" y1="21" x2="15.5" y2="21"/></symbol>
+  <symbol id="i-rocket" viewBox="0 0 24 24"><path d="M12 15c-2-4.5.5-9.5 5-12 .5 4.5-1.5 9-5 12Zm0 0-3-1.5M12 15l1.5 3M9 13.5C7 14 5 16 4.5 19.5 8 19 10 17 10.5 15M14 21l-2-2M20 4l-4 4"/><circle cx="14.5" cy="9.5" r="1.4"/></symbol>
+  <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 6c-2-1.8-5-2-8-1.5v14c3-.5 6-.3 8 1.5 2-1.8 5-2 8-1.5v-14C17 4 14 4.2 12 6Z"/><line x1="12" y1="6" x2="12" y2="20"/></symbol>
+  <symbol id="i-github" viewBox="0 0 24 24"><path d="M12 2.5A9.5 9.5 0 0 0 2.5 12c0 4.2 2.7 7.8 6.5 9 .5.1.7-.2.7-.5v-1.7c-2.7.6-3.3-1.3-3.3-1.3-.4-1.1-1.1-1.4-1.1-1.4-.9-.6.1-.6.1-.6 1 .1 1.5 1 1.5 1 .9 1.5 2.3 1.1 2.9.8.1-.6.3-1.1.6-1.3-2.1-.2-4.4-1.1-4.4-4.7 0-1 .4-1.9 1-2.6-.1-.2-.4-1.2.1-2.5 0 0 .8-.3 2.7 1a9.3 9.3 0 0 1 5 0c1.9-1.3 2.7-1 2.7-1 .5 1.3.2 2.3.1 2.5.6.7 1 1.6 1 2.6 0 3.6-2.3 4.5-4.4 4.7.3.3.6.9.6 1.8v2.7c0 .3.2.6.7.5A9.5 9.5 0 0 0 21.5 12 9.5 9.5 0 0 0 12 2.5Z"/></symbol>
+  <symbol id="i-signal" viewBox="0 0 24 24"><path d="M4 9.5a11 11 0 0 1 16 0"/><path d="M7 13a7 7 0 0 1 10 0"/><path d="M10 16.5a3.2 3.2 0 0 1 4 0"/><circle cx="12" cy="19.5" r="1" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-doc" viewBox="0 0 24 24"><rect x="5" y="3.5" width="14" height="17" rx="2.5"/><line x1="8.5" y1="8" x2="15.5" y2="8"/><line x1="8.5" y1="12" x2="15.5" y2="12"/><line x1="8.5" y1="16" x2="12.5" y2="16"/></symbol>
+  <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/><line x1="9" y1="3" x2="9" y2="6"/><line x1="15" y1="3" x2="15" y2="6"/><line x1="9" y1="18" x2="9" y2="21"/><line x1="15" y1="18" x2="15" y2="21"/><line x1="3" y1="9" x2="6" y2="9"/><line x1="3" y1="15" x2="6" y2="15"/><line x1="18" y1="9" x2="21" y2="9"/><line x1="18" y1="15" x2="21" y2="15"/></symbol>
+  <symbol id="i-speaker" viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L13 19V5L7.5 9.5H4Z"/><path d="M16.5 9a4.5 4.5 0 0 1 0 6"/><path d="M19 6.5a8 8 0 0 1 0 11"/></symbol>
+  <symbol id="i-wave" viewBox="0 0 24 24"><line x1="4" y1="10" x2="4" y2="14"/><line x1="8" y1="7" x2="8" y2="17"/><line x1="12" y1="4" x2="12" y2="20"/><line x1="16" y1="7" x2="16" y2="17"/><line x1="20" y1="10" x2="20" y2="14"/></symbol>
+  <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2.5 4.5 13.5H11l-1 8 8.5-11H12l1-8Z"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><line x1="6" y1="18" x2="18" y2="6"/></symbol>
+  <symbol id="i-smile" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="9" cy="10" r=".6" fill="currentColor" stroke="none"/><circle cx="15" cy="10" r=".6" fill="currentColor" stroke="none"/><path d="M8.5 14.5a4.5 4.5 0 0 0 7 0"/></symbol>
+  <symbol id="i-gamepad" viewBox="0 0 24 24"><rect x="3" y="7.5" width="18" height="10" rx="5"/><line x1="8" y1="10.5" x2="8" y2="14.5"/><line x1="6" y1="12.5" x2="10" y2="12.5"/><circle cx="15.5" cy="11" r=".8" fill="currentColor" stroke="none"/><circle cx="17.5" cy="13.5" r=".8" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-note" viewBox="0 0 24 24"><circle cx="7" cy="17.5" r="2.8"/><circle cx="17" cy="15.5" r="2.8"/><path d="M9.8 17.5V6.5l10-2v11"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.5"/><line x1="12" y1="2.5" x2="12" y2="5"/><line x1="12" y1="19" x2="12" y2="21.5"/><line x1="2.5" y1="12" x2="5" y2="12"/><line x1="19" y1="12" x2="21.5" y2="12"/><line x1="5.3" y1="5.3" x2="7" y2="7"/><line x1="17" y1="17" x2="18.7" y2="18.7"/><line x1="5.3" y1="18.7" x2="7" y2="17"/><line x1="17" y1="7" x2="18.7" y2="5.3"/></symbol>
+  <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M7 18a4.5 4.5 0 0 1-.6-9A6 6 0 0 1 18 10.5 3.8 3.8 0 0 1 17.5 18H7Z"/></symbol>
+  <symbol id="i-chat" viewBox="0 0 24 24"><path d="M4 6.5A2.5 2.5 0 0 1 6.5 4h11A2.5 2.5 0 0 1 20 6.5v8a2.5 2.5 0 0 1-2.5 2.5H9l-4.2 3.5c-.5.4-.8.2-.8-.4V6.5Z"/><line x1="8.5" y1="10.5" x2="15.5" y2="10.5"/><line x1="8.5" y1="13.5" x2="13" y2="13.5"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></symbol>
+  <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9" cy="8.5" r="3.2"/><path d="M3.5 19.5a5.5 5.5 0 0 1 11 0"/><circle cx="16.5" cy="9.5" r="2.6"/><path d="M15.5 15.5a5 5 0 0 1 5 4"/></symbol>
+  <symbol id="i-phone" viewBox="0 0 24 24"><path d="M6.5 3.5h3l1.5 4.5-2.2 1.6a12.5 12.5 0 0 0 5.6 5.6l1.6-2.2 4.5 1.5v3a2 2 0 0 1-2.2 2A16.5 16.5 0 0 1 4.5 5.7a2 2 0 0 1 2-2.2Z"/></symbol>
+  <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3l1.8 5.7L19.5 10.5l-5.7 1.8L12 18l-1.8-5.7L4.5 10.5l5.7-1.8L12 3Z"/></symbol>
+  <symbol id="i-script" viewBox="0 0 24 24"><path d="M8 3.5h8.5A2.5 2.5 0 0 1 19 6v14.5H8.5A2.5 2.5 0 0 1 6 18V6"/><path d="M6 18a2.5 2.5 0 0 0 2.5 2.5H19"/><path d="M10.5 9.5 9 12l1.5 2.5M13.5 9.5 15 12l-1.5 2.5"/></symbol>
+  <symbol id="i-blocks" viewBox="0 0 24 24"><rect x="4" y="4" width="7" height="7" rx="1.6"/><rect x="13" y="4" width="7" height="7" rx="1.6"/><rect x="4" y="13" width="7" height="7" rx="1.6"/><rect x="13" y="13" width="7" height="7" rx="1.6"/></symbol>
+  <symbol id="i-server" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="7" rx="2"/><rect x="4" y="13" width="16" height="7" rx="2"/><circle cx="8" cy="7.5" r=".8" fill="currentColor" stroke="none"/><circle cx="8" cy="16.5" r=".8" fill="currentColor" stroke="none"/><line x1="12" y1="7.5" x2="16.5" y2="7.5"/><line x1="12" y1="16.5" x2="16.5" y2="16.5"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><line x1="3" y1="12" x2="21" y2="12"/></symbol>
+  <symbol id="i-mobile" viewBox="0 0 24 24"><rect x="7" y="3" width="10" height="18" rx="2.5"/><line x1="10.5" y1="18" x2="13.5" y2="18"/></symbol>
+  <symbol id="i-heart" viewBox="0 0 24 24"><path d="M12 20.5S3.5 14.7 3.5 9a4.8 4.8 0 0 1 8.5-3 4.8 4.8 0 0 1 8.5 3c0 5.7-8.5 11.5-8.5 11.5Z"/></symbol>
+  <symbol id="i-loop" viewBox="0 0 24 24"><path d="M4 12a8 8 0 0 1 14-5.2M20 12a8 8 0 0 1-14 5.2"/><path d="M18 3v4h-4M6 21v-4h4"/></symbol>
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="M4 11 12 4l8 7"/><path d="M6 10v10h12V10"/><path d="M10 20v-5.5h4V20"/></symbol>
+</svg>
+
+<div class="grain"></div>
+<div class="top-glow"></div>
+<div id="progress"></div>
+
+<nav>
+  <div class="logo"><span class="dot"></span>小明同学<span class="ver">v1.0</span></div>
+  <div class="nav-links">
+    <a href="#voice">语音助手</a>
+    <a href="#store">应用生态</a>
+    <a href="#plugin">插件</a>
+    <a href="#lua">Lua 编程</a>
+    <a href="#auto">自动化</a>
+    <a href="#tech">技术栈</a>
+  </div>
+  <a class="nav-cta" href="#cta">获取源码</a>
+</nav>
+
+<main>
+
+<!-- ================= HERO ================= -->
+<header class="hero">
+  <div class="hero-flex">
+    <div class="hero-left">
+      <div class="hero-badge reveal on"><span class="dot"></span>OPEN SOURCE · MIT · ESP32-S3</div>
+      <h1 class="reveal on d1">会说话，<br>更<span class="accent">会编程</span>。</h1>
+      <div class="hero-sub reveal on d2">
+        小明同学是一台可编程的 AI 语音硬件平台——装应用、写脚本、接自动化，全栈开源，本地部署。
+        <br>它能成为<span class="typed" id="typed"></span><span class="cursor"></span>
+      </div>
+      <div class="hero-btns reveal on d3">
+        <a class="btn btn-solid" href="#cta"><svg class="ic"><use href="#i-github"/></svg>获取源码</a>
+        <a class="btn btn-ghost" href="#lua"><svg class="ic"><use href="#i-book"/></svg>阅读文档</a>
+      </div>
+    </div>
+    <div class="hero-right reveal on d2">
+      <div class="float-tag ft1">LLM 自动调用 <b>86 个工具</b></div>
+      <div class="float-tag ft2">Lua 5.4 · <b>25 个硬件模块</b></div>
+      <div class="device">
+        <div class="device-screen">
+          <div class="scr-status">
+            <span class="dot"></span>ONLINE
+            <span class="sp"></span>
+            <span class="scr-wave"><i></i><i></i><i></i><i></i><i></i></span>
+          </div>
+          <div class="scr-transcript" id="scrTranscript"></div>
+          <div class="scr-input"><svg class="ic"><use href="#i-mic"/></svg>说「小明同学」开始对话</div>
+        </div>
+        <div class="device-chin">
+          <span class="device-name">XIAOMING AI</span>
+          <span class="device-led"></span>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="scroll-hint">SCROLL</div>
+</header>
+
+<!-- ================= 数据 ================= -->
+<div class="stats reveal">
+  <div class="stat"><div class="stat-num" data-target="17">0</div><div class="stat-label">内置插件</div></div>
+  <div class="stat"><div class="stat-num" data-target="86">0</div><div class="stat-label">语音工具</div></div>
+  <div class="stat"><div class="stat-num" data-target="25">0</div><div class="stat-label">Lua 硬件模块</div></div>
+  <div class="stat"><div class="stat-num" data-target="50">0</div><div class="stat-label">固件指令</div></div>
+</div>
+
+<!-- ================= 语音助手 ================= -->
+<section id="voice">
+  <div class="eyebrow reveal"><b>01</b> Voice Assistant · 语音助手</div>
+  <h2 class="reveal d1">一喊即应的完整语音链路</h2>
+  <p class="sec-desc reveal d2">「小明同学」本地唤醒，流式识别与合成，边听边想边说。连续对话、实时打断、长期记忆，体验像真人。</p>
+
+  <div class="pipeline reveal">
+    <div class="pipe-node"><span class="pipe-step">STEP 01</span><h4><svg class="ic"><use href="#i-mic"/></svg>本地唤醒</h4><p>唤醒词本地命中，零延迟</p></div>
+    <div class="pipe-node"><span class="pipe-step">STEP 02</span><h4><svg class="ic"><use href="#i-signal"/></svg>拾音上行</h4><p>麦克风音频分片实时上传</p></div>
+    <div class="pipe-node"><span class="pipe-step">STEP 03</span><h4><svg class="ic"><use href="#i-doc"/></svg>ASR 识别</h4><p>四大引擎流式识别可切换</p></div>
+    <div class="pipe-node"><span class="pipe-step">STEP 04</span><h4><svg class="ic"><use href="#i-cpu"/></svg>LLM 思考</h4><p>大模型生成，自动调用插件工具</p></div>
+    <div class="pipe-node"><span class="pipe-step">STEP 05</span><h4><svg class="ic"><use href="#i-speaker"/></svg>TTS 合成</h4><p>逐句流式下发，边生成边播</p></div>
+    <div class="pipe-node"><span class="pipe-step">STEP 06</span><h4><svg class="ic"><use href="#i-wave"/></svg>扬声器播放</h4><p>说完自动续听，支持多轮追问</p></div>
+  </div>
+  <div class="loop-note reveal d1"><svg class="ic"><use href="#i-loop"/></svg>4-Worker 流水线 · 三级背压队列 · 任何时刻喊唤醒词即刻打断</div>
+
+  <div class="cap-list">
+    <div class="cap reveal"><span class="cap-idx">/01</span><h4>流式全链路</h4><p>ASR / LLM / TTS 全程流式，首字响应极快，边生成边播报。</p><span class="cap-meta">STREAMING</span></div>
+    <div class="cap reveal"><span class="cap-idx">/02</span><h4>记忆系统</h4><p>短期对话记忆 + 长期记忆持久化，摘要标签与关键词索引。</p><span class="cap-meta">PERSISTENT</span></div>
+    <div class="cap reveal"><span class="cap-idx">/03</span><h4>硬打断与 VAD</h4><p>说话即打断，唤醒词全链路取消，如真人对话。</p><span class="cap-meta">BARGE-IN</span></div>
+    <div class="cap reveal"><span class="cap-idx">/04</span><h4>情绪表情引擎</h4><p>13 个 GIF 槽位随对话情绪切换，屏幕上的它有喜怒哀乐。</p><span class="cap-meta">LVGL 9</span></div>
+  </div>
+</section>
+
+<!-- ================= 应用生态 ================= -->
+<section id="store">
+  <div class="eyebrow reveal"><b>02</b> App Ecosystem · 应用生态</div>
+  <h2 class="reveal d1">设备端应用商店，装上就能用</h2>
+  <p class="sec-desc reveal d2">小游戏、应用、电子书按需安装，远程推送、一键卸载。开机自动同步，语音就能召唤。</p>
+  <div class="store-grid reveal">
+    <div class="store-cell"><div class="store-head"><svg class="ic"><use href="#i-gamepad"/></svg><h4>小游戏</h4></div><p>单键 Lua 游戏，商店按需下载，出厂仅预装 4 款。</p><span class="store-tag">语音安装</span></div>
+    <div class="store-cell"><div class="store-head"><svg class="ic"><use href="#i-book"/></svg><h4>电子书</h4></div><p>Lua 阅读器，本地存储翻页阅读，Web 后台远程推送。</p><span class="store-tag">远程推送</span></div>
+    <div class="store-cell"><div class="store-head"><svg class="ic"><use href="#i-note"/></svg><h4>音乐播放</h4></div><p>点歌搜索、流式播放、逐行歌词同步、随机与续播。</p><span class="store-tag">语音点歌</span></div>
+    <div class="store-cell"><div class="store-head"><svg class="ic"><use href="#i-sun"/></svg><h4>天气卡片</h4></div><p>实时天气、温湿度、空气质量，卡片推送到设备屏幕。</p><span class="store-tag">自动播报</span></div>
+  </div>
+</section>
+
+<!-- ================= 插件生态 ================= -->
+<section id="plugin">
+  <div class="eyebrow reveal"><b>03</b> Plugin System · 插件生态</div>
+  <h2 class="reveal d1">说一句话，调用 86 个工具</h2>
+  <p class="sec-desc reveal d2">插件跑在服务端沙箱内，SDK 操作 + 权限门双重防护，manifest 声明、热重载、插件市场发布安装。</p>
+  <div class="marquee reveal"><div class="marquee-track" id="marquee1"></div></div>
+  <div class="marquee reveal d1" style="margin-top:14px"><div class="marquee-track" id="marquee2" style="animation-direction:reverse;animation-duration:40s"></div></div>
+  <div class="plugin-meta reveal d2">
+    <span><b>17</b> 内置插件</span><span class="sep">/</span>
+    <span><b>86</b> 语音工具</span><span class="sep">/</span>
+    <span><b>~50</b> SDK 操作</span><span class="sep">/</span>
+    <span>沙箱裁决 + 权限门</span><span class="sep">/</span>
+    <span>Function Calling 自动调用</span>
+  </div>
+</section>
+
+<!-- ================= LUA ================= -->
+<section id="lua">
+  <div class="eyebrow reveal"><b>04</b> Lua Online Coding · 在线编程</div>
+  <h2 class="reveal d1">浏览器写 Lua，设备上实时跑</h2>
+  <p class="sec-desc reveal d2">打开网页就是三栏 IDE：写脚本、点运行、看日志，代码直接在 ESP32 上执行。GPIO、I2C、传感器、屏幕、音乐、AI，全部一句话调用。</p>
+  <div class="lua-wrap">
+    <div class="editor reveal">
+      <div class="editor-bar"><i></i><i></i><i></i><span class="file">breath_led.lua</span><span class="run">▶ RUN</span></div>
+      <div class="editor-body" id="codeBody"></div>
+    </div>
+    <div class="lua-points">
+      <div class="lua-point reveal d1"><span class="n">01</span><div><h4>三栏在线 IDE</h4><p>脚本列表 / 编辑器 / 运行日志，选设备即可远程运行与停止。</p></div></div>
+      <div class="lua-point reveal d2"><span class="n">02</span><div><h4>25 个硬件模块</h4><p>GPIO · I2C · ADC · PWM · 传感器 · LVGL 屏幕 · 网络 · 存储 · 线程。</p></div></div>
+      <div class="lua-point reveal d3"><span class="n">03</span><div><h4>脚本里调 AI</h4><p>ai.ask() 问大模型、music.play() 放歌、http 起本地服务。</p></div></div>
+      <div class="lua-point reveal d4"><span class="n">04</span><div><h4>一键发布应用</h4><p>写完发布到应用商店，所有设备即刻可装。</p></div></div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= 自动化 ================= -->
+<section id="auto">
+  <div class="eyebrow reveal"><b>05</b> Automation · 自动化</div>
+  <h2 class="reveal d1">事件驱动一切</h2>
+  <p class="sec-desc reveal d2">微信消息、设备上线、定时任务——任何事件都能自动触发设备上的 Lua 脚本。不用喊，它自己知道该做什么。</p>
+  <div class="auto-flow reveal">
+    <div class="auto-node"><span class="pulse-ring"></span><span class="auto-step">EVENT</span><span class="a-ic"><svg class="ic"><use href="#i-chat"/></svg></span><h4>微信收到消息</h4><p>事件源：微信 / 上线 / 定时</p></div>
+    <div class="auto-node"><span class="pulse-ring" style="transition-delay:.1s"></span><span class="auto-step">MATCH</span><span class="a-ic"><svg class="ic"><use href="#i-blocks"/></svg></span><h4>规则引擎匹配</h4><p>Web 控制台可视化配置</p></div>
+    <div class="auto-node"><span class="pulse-ring" style="transition-delay:.2s"></span><span class="auto-step">EXEC</span><span class="a-ic"><svg class="ic"><use href="#i-script"/></svg></span><h4>下发 Lua 脚本</h4><p>设备端即时在线执行</p></div>
+    <div class="auto-node"><span class="pulse-ring" style="transition-delay:.3s"></span><span class="auto-step">ACT</span><span class="a-ic"><svg class="ic"><use href="#i-speaker"/></svg></span><h4>设备自动响应</h4><p>播报 / 点灯 / 播歌 / 报状态</p></div>
+  </div>
+  <div class="auto-script reveal d1"><span class="tk-c">-- 微信收到"回家"消息时，自动开灯并播报</span>
+<span class="tk-k">local</span> msg = net.<span class="tk-f">wait_wechat_message</span>()
+<span class="tk-k">if</span> msg.<span class="tk-f">find</span>(<span class="tk-s">"回家"</span>) <span class="tk-k">then</span>
+  gpio.<span class="tk-f">write</span>(<span class="tk-n">4</span>, <span class="tk-n">1</span>)          <span class="tk-c">-- 打开客厅灯</span>
+  ai.<span class="tk-f">tts</span>(<span class="tk-s">"欢迎回家！灯已经为你打开~"</span>)
+  music.<span class="tk-f">play</span>(<span class="tk-s">"轻音乐"</span>)      <span class="tk-c">-- 放点舒缓的音乐</span>
+<span class="tk-k">end</span></div>
+</section>
+
+<!-- ================= 技术栈 ================= -->
+<section id="tech">
+  <div class="eyebrow reveal"><b>06</b> Full Stack Open Source · 技术栈</div>
+  <h2 class="reveal d1">五端全栈开源，一行不藏</h2>
+  <p class="sec-desc reveal d2">Python 服务端 + C++ 固件 + Vue3 控制台 + uni-app 移动端 + VuePress 文档站，全部 MIT 协议开源，本地化部署。</p>
+  <div class="tech-grid reveal">
+    <div class="tech-card"><h3><svg class="ic"><use href="#i-server"/></svg>服务端</h3><div class="sub">esp-ai-server</div><div class="tags"><span class="tag">Python 3.10+</span><span class="tag">FastAPI</span><span class="tag">asyncio</span><span class="tag">WebSocket</span><span class="tag">SQLAlchemy</span><span class="tag">Prometheus</span></div></div>
+    <div class="tech-card"><h3><svg class="ic"><use href="#i-cpu"/></svg>设备固件</h3><div class="sub">esp-ai-idf-client</div><div class="tags"><span class="tag">ESP32-S3</span><span class="tag">ESP-IDF v6.0</span><span class="tag">LVGL 9</span><span class="tag">WakeNet9</span><span class="tag">Lua 5.4</span><span class="tag">OTA 自回滚</span></div></div>
+    <div class="tech-card"><h3><svg class="ic"><use href="#i-globe"/></svg>Web 控制台</h3><div class="sub">esp-ai-web</div><div class="tags"><span class="tag">Vue 3</span><span class="tag">Vite</span><span class="tag">Tailwind</span><span class="tag">Lua 三栏 IDE</span><span class="tag">自动化配置</span></div></div>
+    <div class="tech-card"><h3><svg class="ic"><use href="#i-mobile"/></svg>移动 App</h3><div class="sub">esp-ai-app</div><div class="tags"><span class="tag">uni-app</span><span class="tag">Vue 3</span><span class="tag">Android / iOS</span><span class="tag">BLE 配网</span><span class="tag">音色管理</span></div></div>
+  </div>
+</section>
+
+<!-- ================= CTA ================= -->
+<section id="cta" style="padding-bottom:0">
+  <div class="cta-box reveal">
+    <h2>把想法，装进硬件。</h2>
+    <p>克隆仓库、接上硬件、打开网页——三步拥有你的可编程 AI 语音硬件平台。</p>
+    <div class="cta-btns">
+      <a class="btn btn-solid" href="#top"><svg class="ic"><use href="#i-github"/></svg>GitHub 获取源码</a>
+      <a class="btn btn-ghost" href="#lua"><svg class="ic"><use href="#i-book"/></svg>阅读文档</a>
+    </div>
+    <div class="open-badges">
+      <span><svg class="ic"><use href="#i-bolt"/></svg>MIT License</span>
+      <span><svg class="ic"><use href="#i-home"/></svg>本地部署 · 数据不出门</span>
+      <span><svg class="ic"><use href="#i-blocks"/></svg>插件市场 · 社区共建</span>
+      <span><svg class="ic"><use href="#i-cpu"/></svg>四种板型开箱即用</span>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <span>小明同学 — 用 <span class="heart"><svg class="ic ic-fill"><use href="#i-heart"/></svg></span> 与开源打造</span>
+  <div class="f-links"><a href="#voice">语音</a><a href="#lua">Lua</a><a href="#plugin">插件</a><a href="#tech">技术栈</a></div>
+  <span>Python · C++ · Vue 全栈开源</span>
+</footer>
+
+</main>
+
+<script>
+/* ===== 滚动进度条 ===== */
+const prog = document.getElementById('progress');
+addEventListener('scroll', () => {
+  const h = document.documentElement;
+  prog.style.width = (h.scrollTop / (h.scrollHeight - h.clientHeight) * 100) + '%';
+}, {passive:true});
+
+/* ===== 打字机 ===== */
+const phrases = ['AI 管家。','创作玩具。','自动化中枢。','开发平台。'];
+const typedEl = document.getElementById('typed');
+let pi = 0, ci = 0, del = false;
+(function type(){
+  const s = phrases[pi];
+  typedEl.textContent = s.slice(0, ci);
+  if(!del){
+    if(ci < s.length){ ci++; setTimeout(type, 95); }
+    else { del = true; setTimeout(type, 2000); }
+  } else {
+    if(ci > 0){ ci--; setTimeout(type, 40); }
+    else { del = false; pi = (pi+1)%phrases.length; setTimeout(type, 320); }
+  }
+})();
+
+/* ===== 滚动渐入 ===== */
+const io = new IntersectionObserver(es => es.forEach(e => {
+  if(e.isIntersecting){ e.target.classList.add('on'); io.unobserve(e.target); }
+}), {threshold:.12});
+document.querySelectorAll('.reveal:not(.on)').forEach(el => io.observe(el));
+
+/* ===== 数字滚动 ===== */
+const ioNum = new IntersectionObserver(es => es.forEach(e => {
+  if(!e.isIntersecting) return;
+  const el = e.target, t = +el.dataset.target, st = performance.now();
+  (function tick(now){
+    const p = Math.min((now-st)/1400, 1);
+    el.textContent = Math.floor(t * (1 - Math.pow(1-p, 3)));
+    if(p < 1) requestAnimationFrame(tick); else el.textContent = t;
+  })(st);
+  ioNum.unobserve(el);
+}), {threshold:.6});
+document.querySelectorAll('.stat-num').forEach(el => ioNum.observe(el));
+
+/* ===== 设备屏幕对话流 ===== */
+const scrMsgs = [
+  ['user','小明同学，明天北京天气怎么样？'],
+  ['ai','明天晴，12~24°C，空气质量优。已推送天气卡片。'],
+  ['user','帮我放一首周杰伦的歌'],
+  ['ai','正在播放《晴天》，歌词已同步到屏幕。'],
+  ['user','设个明天早上七点的闹钟'],
+  ['ai','好的，已设置明早 7:00 的闹钟。']
+];
+const transcript = document.getElementById('scrTranscript');
+let sIdx = 0, sTimer = null;
+function scrStep(){
+  const [who, text] = scrMsgs[sIdx];
+  const div = document.createElement('div');
+  div.className = 'scr-msg ' + who;
+  div.innerHTML = `<span class="who">${who === 'user' ? 'USER' : 'XIAOMING'}</span>${text}`;
+  transcript.appendChild(div);
+  while(transcript.children.length > 3) transcript.removeChild(transcript.firstChild);
+  sIdx = (sIdx + 1) % scrMsgs.length;
+  sTimer = setTimeout(scrStep, 2600);
+}
+const ioScr = new IntersectionObserver(es => es.forEach(e => {
+  if(e.isIntersecting){ scrStep(); ioScr.unobserve(e.target); }
+}), {threshold:.2});
+ioScr.observe(transcript);
+
+/* ===== 插件跑马灯 ===== */
+const row1 = [['i-note','音乐播放'],['i-chat','微信接入'],['i-clock','闹钟提醒'],['i-cloud','天气查询'],['i-smile','表情包管理'],['i-users','家庭留言板'],['i-phone','设备对讲'],['i-blocks','应用工厂']];
+const row2 = ['剧本杀','脑筋急转弯','成语接龙','古诗词','百科问答','讲笑话','石头剪刀布','睡前故事','倒计时','随机数','掷骰子','记账本']
+  .map(t => ['i-spark',t]);
+function fillMarquee(id, items){
+  const el = document.getElementById(id);
+  const html = items.map(([ic,t]) => `<span class="chip"><svg class="ic"><use href="#${ic}"/></svg>${t}</span>`).join('');
+  el.innerHTML = html + html;
+}
+fillMarquee('marquee1', row1);
+fillMarquee('marquee2', row2);
+
+/* ===== Lua 代码逐行打字 ===== */
+const codeLines = [
+  '<span class="tk-c">-- 呼吸灯 + 屏幕提示 · 一段代码点亮硬件</span>',
+  '<span class="tk-k">local</span> pwm = ledc.<span class="tk-f">attach</span>(<span class="tk-n">4</span>, <span class="tk-n">1000</span>)',
+  '<span class="tk-k">local</span> lv = lvgl  <span class="tk-c">-- 拿到屏幕画布</span>',
+  '',
+  '<span class="tk-k">while</span> <span class="tk-k">true</span> <span class="tk-k">do</span>',
+  '  <span class="tk-k">for</span> i = <span class="tk-n">0</span>, <span class="tk-n">100</span> <span class="tk-k">do</span>',
+  '    pwm.<span class="tk-f">duty</span>(i)              <span class="tk-c">-- 渐亮</span>',
+  '    thread.<span class="tk-f">delay_ms</span>(<span class="tk-n">8</span>)',
+  '  <span class="tk-k">end</span>',
+  '  lv.<span class="tk-f">label</span>({text=<span class="tk-s">"Hello XiaoMing"</span>})',
+  '  thread.<span class="tk-f">delay_ms</span>(<span class="tk-n">300</span>)',
+  '<span class="tk-k">end</span> <span class="tk-c">-- 点 RUN，在设备上实时跑起来</span>'
+];
+const codeBody = document.getElementById('codeBody');
+codeBody.innerHTML = codeLines.map((l,i) =>
+  `<div class="cl" data-cl="${i}"><span class="ln">${i+1}</span><span>${l || ' '}<span class="cursor-line" data-cur></span></span></div>`
+).join('');
+let codeStarted = false;
+function playCode(){
+  if(codeStarted) return; codeStarted = true;
+  const rows = document.querySelectorAll('[data-cl]');
+  let i = 0;
+  const cursors = document.querySelectorAll('[data-cur]');
+  cursors.forEach(c => c.style.display = 'none');
+  const step = () => {
+    if(i >= rows.length){
+      cursors[cursors.length-1].style.display = 'inline-block';
+      setTimeout(() => { codeStarted = false; rows.forEach(r => r.classList.remove('on')); playCode(); }, 3400);
+      return;
+    }
+    cursors.forEach((c,k) => c.style.display = k === i ? 'inline-block' : 'none');
+    rows[i].classList.add('on'); i++;
+    setTimeout(step, 400);
+  };
+  step();
+}
+const ioCode = new IntersectionObserver(es => es.forEach(e => {
+  if(e.isIntersecting){ playCode(); ioCode.unobserve(e.target); }
+}), {threshold:.3});
+ioCode.observe(codeBody);
+</script>
+</body>
+</html>

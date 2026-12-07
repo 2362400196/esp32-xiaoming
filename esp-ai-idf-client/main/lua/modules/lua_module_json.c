@@ -146,6 +146,11 @@ static cJSON *table_to_json(lua_State *L, int index)
     return cJSON_CreateNull();
 }
 
+cJSON *lua_json_to_cjson(lua_State *L, int index)
+{
+    return table_to_json(L, index);
+}
+
 /* ==================== Lua 绑定函数 ==================== */
 
 /* json.decode(str) → table */

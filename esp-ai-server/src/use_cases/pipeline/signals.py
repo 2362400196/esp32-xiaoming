@@ -5,6 +5,10 @@ LLM 网关/插件适配器通过 token 流中的字面量传递停止/错误信�
 """
 from __future__ import annotations
 
+from src.infrastructure.logging import get_logger
+
+logger = get_logger(__name__)
+
 # 流内控制信号常量：LLM 网关（src/interfaces/llm_gateways.py）以这些字面量在 token 流中
 # 传递停止/错误信号，两侧必须保持一致，不要在流中新增裸字符串信号。
 STOP_PIPELINE_SENTINEL = "__STOP_PIPELINE__"  # LLM 发出此 token 表示工具请求停止 Pipeline
@@ -12,6 +16,16 @@ LLM_ERROR_PREFIX = "LLM error"  # LLM 产出以此前缀开头的 token 表示�
 
 # LLM 供应商 402（余额不足/欠费）的友好播报：不念报错细节，只播这句
 LLM_INSUFFICIENT_BALANCE_REPLY = "大模型欠费啦"
+
+# 连接类/服务端临时性错误：重试有意义（换一条新连接通常就能过）
+LLM_RETRYABLE_MARKERS = (
+    "connection", "connect", "timed out", "timeout", "reset by peer",
+    "temporarily unavailable", "502", "503", "504", "bad gateway",
+)
+
+# 重试用尽仍失败时的兜底播报。
+# 场景：用户刚听到"好，我这就改"，随后整轮静默 —— 必须给一句收尾，否则像死机。
+LLM_CONNECT_FAILED_REPLY = "网络好像断了，我这边没连上，你过一会儿再喊我一次。"
 
 # 402 识别标记：优先看异常对象的 status_code，其次匹配各供应商错误文本的固定格式
 _LLM_402_MARKERS = (
@@ -30,6 +44,9 @@ def llm_stream_error_token(exc_or_text) -> str:
     text = str(exc_or_text)
     status = getattr(exc_or_text, "status_code", None)
     if status == 402 or any(marker in text for marker in _LLM_402_MARKERS):
+        # 转成友好播报前把原始错误留档，否则日志里只有"大模型欠费啦"，
+        # 分不清是真欠费还是限流/网络问题被误判（2026-12-05 05:12 排障教训）。
+        logger.warning(f"[LLM] 余额不足类错误（原文）: status={status} text={text[:300]}")
         return LLM_INSUFFICIENT_BALANCE_REPLY
     return f"{LLM_ERROR_PREFIX}: {text}"
 

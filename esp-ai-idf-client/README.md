@@ -45,8 +45,24 @@
 ```cmd
 cd 项目目录
 idf.py set-target esp32s3
+idf.py menuconfig
 idf.py build
 ```
+
+#### 编译期功能选择（menuconfig）
+
+`idf.py menuconfig`（顶层菜单）里，可选功能全部是编译期开关（默认全开）：
+
+| 配置项 | 说明 |
+|--------|------|
+| `配网方式` | BLE 蓝牙配网 / AP 热点配网，二选一 |
+| `启用 Lua 脚本引擎` | 所有固件必选（游戏、电子书、商店都依赖它） |
+| `FEATURE_GAME` | 游戏菜单 + 应用商店；关闭后不编译游戏入口与图标 |
+| `FEATURE_EBOOK` | 电子书；关闭后菜单里没有电子书入口 |
+| `FEATURE_INTERCOM` | 好友 / 语音对讲；关闭后不编译对讲与相关指令 |
+
+关闭的功能会用空实现替代对应源文件，菜单条目、图标一起消失，可直接省下 Flash 与内部 RAM。
+只想保留最小固件时，把 `FEATURE_GAME` / `FEATURE_EBOOK` / `FEATURE_INTERCOM` 全部关掉即可。
 
 ### 3. 烧录
 
@@ -65,10 +81,14 @@ esptool.py --chip esp32s3 merge_bin -o merged_firmware.bin ^
   0x8000 build/partition_table/partition-table.bin ^
   0xd000 build/ota_data_initial.bin ^
   0x10000 build/srmodels/srmodels.bin ^
-  0x100000 build/esp-ai-idf-client.bin
+  0x60000 build/esp-ai-idf-client.bin
 
 esptool.py --chip esp32s3 -p COMx write_flash 0x0 merged_firmware.bin
 ```
+
+> 分区表已把 app 起始地址改为 `0x60000`（双 OTA 各 5MB）。从旧分区表的固件升级时，
+> 需要先整片擦除再烧录（`esptool.py --chip esp32s3 -p COMx erase_flash`），
+> 旧的 NVS 配置会一起清掉，需要重新配网。
 
 ### 4. 配网
 

@@ -981,6 +981,18 @@ CONFIG_BOARD_AI_VOX3=y
 CONFIG_AUDIO_CODEC_ES8311=y
 # default:
 CONFIG_ENABLE_LUA=y
+
+#
+# 可选功能模块（编译期选择）
+#
+# default:
+CONFIG_FEATURE_GAME=y
+# default:
+CONFIG_FEATURE_EBOOK=y
+# default:
+CONFIG_FEATURE_INTERCOM=y
+# end of 可选功能模块（编译期选择）
+
 # default:
 CONFIG_LUA_MODULE_ENVIRONMENTAL_SENSOR_BACKEND_DHT=y
 # default:

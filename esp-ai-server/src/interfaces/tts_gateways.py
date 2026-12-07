@@ -462,7 +462,7 @@ class TTSSession:
             "req_params": {
                 "speaker": self._gateway.voice_type,
                 "audio_params": {
-                    "format": "mp3",
+                    "format": self._gateway.audio_format,
                     "sample_rate": self._gateway.sample_rate,
                     "speed_ratio": self._gateway.speed_ratio,
                     "volume_ratio": self._gateway.volume_ratio,
@@ -638,7 +638,13 @@ class VolcEngineTTSGateway(TTSRepository):
         self.volume_ratio = effective.get("volume_ratio", tts_config.volume_ratio)
         self.pitch_ratio = effective.get("pitch_ratio", tts_config.pitch_ratio)
         self.explicit_dialect = effective.get("explicit_dialect", tts_config.explicit_dialect) or ""
-        self.enable_subtitle = effective.get("enable_subtitle", tts_config.enable_subtitle)
+        # 输出音频格式：mp3（默认，兼容现有设备）/ pcm（小智等需要裸 PCM 的场景）
+        self.audio_format = str(effective.get("audio_format") or "mp3").lower()
+        # 字级字幕依赖 MP3 流解析，PCM 模式关闭字幕，改由时长估算生成时间戳
+        self.enable_subtitle = (
+            bool(effective.get("enable_subtitle", tts_config.enable_subtitle))
+            and self.audio_format == "mp3"
+        )
         self._max_retries = 3
         self._ping_interval = 30
         self._connection_timeout = 15
@@ -880,7 +886,7 @@ class VolcEngineTTSGateway(TTSRepository):
                     "req_params": {
                         "speaker": self.voice_type,
                         "audio_params": {
-                            "format": "mp3",
+                            "format": self.audio_format,
                             "sample_rate": self.sample_rate,
                             "speed_ratio": self.speed_ratio,
                             "volume_ratio": self.volume_ratio,
@@ -982,7 +988,7 @@ class VolcEngineTTSGateway(TTSRepository):
                 "req_params": {
                     "speaker": self.voice_type,
                     "audio_params": {
-                        "format": "mp3",
+                        "format": self.audio_format,
                         "sample_rate": self.sample_rate,
                         "speed_ratio": self.speed_ratio,
                         "volume_ratio": self.volume_ratio,

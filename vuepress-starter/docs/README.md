@@ -60,7 +60,7 @@ config:
         details: 火山引擎/腾讯云/阿里云/讯飞 ASR，火山引擎 TTS，DeepSeek/GPT 等 LLM
       - title: 插件生态
         icon: 🔌
-        details: manifest + @tool 插件体系，17 个内置插件 82 个工具，另有 MCP 与 Lua 扩展
+        details: manifest + @tool 插件体系，17 个内置插件 86 个工具，另有 MCP 与 Lua 扩展
       - title: 多设备管理
         icon: 👥
         details: 每设备独立 LLM Key、音色、系统提示词、插件与 MCP 配置

@@ -1,6 +1,6 @@
 # 固件指令参考
 
-客户端固件的所有服务端指令都走同一套 **注册表 + 三层分发** 机制：在 `commands/` 下新建 `.c` 文件即可扩展，核心代码零改动。本文列出当前全部 44 条指令，并说明新增指令的完整步骤。
+客户端固件的所有服务端指令都走同一套 **注册表 + 三层分发** 机制：在 `commands/` 下新建 `.c` 文件即可扩展，核心代码零改动。本文列出当前全部 50 条指令，并说明新增指令的完整步骤。
 
 ## 分发架构
 
@@ -123,6 +123,16 @@ typedef struct command_entry {
 | `execute_lua_file` | 文件路径 | 执行 Lua 文件（SD 卡或 SPIFFS） |
 | `stop_lua` | — | 停止当前 Lua 执行 |
 | `game_mode` | `enter` / `exit` / 文件路径 | 进入/退出游戏模式，或直接运行指定游戏 |
+| `lua_ai_response` | JSON（req_id/op/结果） | Lua `ai.*` 调用服务端 AI 的回执，按 req_id 配对唤醒等待中的脚本 |
+
+### 应用商店 · `game_mode.c`
+
+应用商店的远程安装/卸载指令在 `game_mode.c` 中注册（不在 `commands/` 目录），与开机同步共用一套下载链路：
+
+| command_id | data | 说明 |
+|-----------|------|------|
+| `install_app` | 应用 id（`[a-z0-9_]`） | 拉清单校验大小后下载 `<id>.lua` 到同步目录，登记 `installed.json` |
+| `uninstall_app` | 应用 id | 删除 `<id>.lua`（SD 卡与内置存储都处理，封面保留），从 `installed.json` 移除 |
 
 ### SD 卡 · `sd_commands.c`
 

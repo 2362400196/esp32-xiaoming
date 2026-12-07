@@ -29,6 +29,10 @@ logger = get_logger(__name__)
 class SetupMixin:
     """连接初始化相关方法。"""
 
+    def _make_channel(self) -> WSChannel:
+        """创建会话通道；不同设备协议可覆盖此方法返回自定义通道。"""
+        return WSChannel()
+
     async def initialize(self) -> None:
         """初始化会话：接收连接、创建网关、Session、启动后台任务
 
@@ -65,7 +69,7 @@ class SetupMixin:
         await websocket.accept()
         logger.info(f"[WS] Connection accepted for device: {device_key[:16]}")
 
-        channel = WSChannel()
+        channel = self._make_channel()
         fsm = SessionFSM(on_change=lambda s: self._broadcast_device_state(True, s.value))
         channel.bind(websocket)
         self.channel = channel
@@ -119,6 +123,26 @@ class SetupMixin:
                 logger.info(f"[WS] 已同步显示配置到设备: {display_sync}")
             except Exception as e:
                 logger.warning(f"[WS] 同步显示配置失败: {e}")
+
+        # 设备连接/重连时同步设备级音频配置（实时打断开关/唤醒灵敏度）。
+        # 与显示配置同理：后台改开关时若设备离线，API 的 WS 推送会被静默跳过
+        # （devices.py 里 resolve 不到在线设备就直接 return），DB 已更新而设备
+        # NVS 还是旧值。2026-12-05 08:12 VOX3 事故：DB vad_barge_in_enabled=false
+        # 但设备仍按 true 跑 VAD 打断，TTS 播放中回声自打断。重连即纠正。
+        if device_mac:
+            try:
+                from src.infrastructure.db.repositories.device_repository import DeviceRepository
+                dev_cfg = await DeviceRepository().get_device_config(device_mac)
+                if dev_cfg:
+                    audio_sync = {
+                        "vad_barge_in_enabled": str(dev_cfg.get("vad_barge_in_enabled", "true")),
+                        "wake_sensitivity": str(dev_cfg.get("wake_sensitivity", "0.55")),
+                    }
+                    from src.use_cases.sdk.device import send_device_command
+                    await send_device_command(tool_mgr, "update_config", audio_sync)
+                    logger.info(f"[WS] 已同步设备音频配置到设备: {audio_sync}")
+            except Exception as e:
+                logger.warning(f"[WS] 同步设备音频配置失败: {e}")
 
         user_mcp_servers = user_config.mcp_servers if user_config and user_config.mcp_servers else None
         _disabled_mcp_servers = getattr(user_config, 'disabled_mcp_servers', None) if user_config else None
@@ -281,6 +305,8 @@ class SetupMixin:
         self.llm_processor = llm_processor
 
         tts_processor = None
+        # 设备协议可能要求不同的 TTS 输出格式（小智需要 PCM16/16k → Opus）
+        _tts_audio_format = getattr(self, "tts_audio_format", "mp3") or "mp3"
         try:
             # 优先尝试 TTS 服务插件
             tts_plugin_config = {}
@@ -291,6 +317,7 @@ class SetupMixin:
                     "resource_id": user_tts_cfg.get("resource_id", ""),
                     "voice_type": user_tts_cfg.get("voice_type", ""),
                     "sample_rate": self.spk_sample_rate or settings.tts.sample_rate or 24000,
+                        "audio_format": _tts_audio_format,
                     "speed_ratio": user_tts_cfg.get("speed_ratio", 1.0),
                     "volume_ratio": user_tts_cfg.get("volume_ratio", 1.0),
                     "pitch_ratio": user_tts_cfg.get("pitch_ratio", 1.0),
@@ -301,11 +328,18 @@ class SetupMixin:
                     "resource_id": settings.tts.resource_id or "",
                     "voice_type": settings.tts.voice_type or "BV001_streaming",
                     "sample_rate": self.spk_sample_rate or settings.tts.sample_rate or 24000,
+                        "audio_format": _tts_audio_format,
                     "speed_ratio": settings.tts.speed_ratio or 1.0,
                     "volume_ratio": settings.tts.volume_ratio or 1.0,
                     "pitch_ratio": settings.tts.pitch_ratio or 1.0,
                 }
             tts_processor = create_plugin_tts_gateway(config=tts_plugin_config)
+            if tts_processor is not None and _tts_audio_format != "mp3":
+                # 插件 TTS 网关目前固定输出 MP3；设备要求 PCM 等格式时使用内置网关
+                logger.info(
+                    f"[WS] 设备要求 TTS 输出 {_tts_audio_format}，跳过插件网关，使用内置网关"
+                )
+                tts_processor = None
             if tts_processor is None:
                 # 回退到传统网关
                 if is_multi_mode and user_config and user_config.tts_config:
@@ -315,6 +349,7 @@ class SetupMixin:
                         "resource_id": user_tts_cfg.get("resource_id", ""),
                         "voice_type": user_tts_cfg.get("voice_type", ""),
                         "sample_rate": self.spk_sample_rate or settings.tts.sample_rate or 24000,
+                        "audio_format": _tts_audio_format,
                         "speed_ratio": user_tts_cfg.get("speed_ratio", 1.0),
                         "volume_ratio": user_tts_cfg.get("volume_ratio", 1.0),
                         "pitch_ratio": user_tts_cfg.get("pitch_ratio", 1.0),
@@ -333,6 +368,7 @@ class SetupMixin:
                         "resource_id": settings.tts.resource_id or "",
                         "voice_type": settings.tts.voice_type or "BV001_streaming",
                         "sample_rate": self.spk_sample_rate or settings.tts.sample_rate or 24000,
+                        "audio_format": _tts_audio_format,
                         "speed_ratio": settings.tts.speed_ratio or 1.0,
                         "volume_ratio": settings.tts.volume_ratio or 1.0,
                         "pitch_ratio": settings.tts.pitch_ratio or 1.0,

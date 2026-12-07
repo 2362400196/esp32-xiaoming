@@ -121,6 +121,23 @@ class MessageLoopMixin:
                             ):
                                 tool_mgr._pending_command_ack_future.set_result(str(ack_data))
                                 tool_mgr._pending_command_ack_future = None
+                        elif t == "wechat_bind_request" or (t == "instruct" and data.get("command_id") == "wechat_bind_request"):
+                            # 设备设置页「微信绑定」入口：检查微信集成插件与登录态，
+                            # 生成配对码并下发 show_wx_bind_qr（设备屏幕渲染绑定二维码）
+                            device_id_bind = self.device_mac or self.device_key
+                            from src.use_cases.wechat_binding import handle_device_wechat_bind_request
+                            background_task(
+                                handle_device_wechat_bind_request(device_id_bind, tool_mgr),
+                                name="wx_bind_request",
+                            )
+                        elif t == "lua_ai_request" or (t == "instruct" and data.get("command_id") == "lua_ai_request"):
+                            # 设备 Lua ai 模块请求：op=tts 播报 / op=ask LLM 补全，
+                            # 应答 lua_ai_response 按 req_id 配对唤醒设备端脚本
+                            from src.use_cases.lua_ai_bridge import handle_lua_ai_request
+                            background_task(
+                                handle_lua_ai_request(self, data),
+                                name="lua_ai_request",
+                            )
                         elif t == "factory_reset":
                             # 设备端"恢复出厂设置"：设备已清空本地 WiFi/后端配置，
                             # 服务端同步解除账号绑定，使其回到未绑定状态

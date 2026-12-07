@@ -12,6 +12,18 @@ logger = get_logger(__name__)
 class SenderWorkerMixin:
     """Sender Worker：按播放速率节流发送音频帧。"""
 
+    def _frame_audio_ms(self, frame: bytes) -> float:
+        """按 TTS 输出格式估算一帧音频的播放时长（毫秒）。
+
+        帧结构为 4 字节会话 ID + 2 字节状态 + 音频载荷。
+        """
+        payload_len = max(0, len(frame) - 6)
+        fmt = str(getattr(self.tts_processor, "audio_format", "mp3") or "mp3").lower()
+        if fmt == "pcm":
+            rate = int(getattr(self.tts_processor, "sample_rate", 16000) or 16000)
+            return payload_len / (rate * 2) * 1000.0
+        return payload_len * 8.0 / 64.0
+
     async def _sender_task(self):
         """Sender Worker：send_queue → 发送音频到客户端
         字幕和时长信息已由 _tts_task 直接发送，不再经过此队列。"""
@@ -28,7 +40,6 @@ class SenderWorkerMixin:
         # 超过 300ms 时客户端流缓冲排空 → I2S 欠载（"卡顿一下"）。
         # 加大到 1000ms，客户端维持 ~1s 缓冲吸收间隙（客户端流缓冲 50KB≈6.4s，足够容纳）。
         TARGET_AUDIO_LEAD_MS = 1000
-        AUDIO_BITRATE_KBPS = 64      # MP3 发送比特率（与客户端 spk_bitrate=64 一致）
 
         try:
             while True:
@@ -81,10 +92,10 @@ class SenderWorkerMixin:
                     return
 
                 # 流控：按音频播放速率(1x)节流，允许 TARGET_AUDIO_LEAD_MS 超前。
-                # 帧时长按 MP3 比特率估算：frame_ms = bytes * 8 / bitrate_kbps
+                # 帧时长按 TTS 输出格式估算（MP3 按比特率，PCM 按采样率）
                 if send_start_time is None:
                     send_start_time = time.time()
-                frame_audio_ms = len(audio) * 8.0 / AUDIO_BITRATE_KBPS
+                frame_audio_ms = self._frame_audio_ms(audio)
                 sent_audio_ms_total += frame_audio_ms
                 elapsed_real_ms = (time.time() - send_start_time) * 1000.0
                 overrun_ms = sent_audio_ms_total - elapsed_real_ms

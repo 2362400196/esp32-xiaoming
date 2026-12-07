@@ -77,6 +77,32 @@ class AsrMixin:
             await session.send_session_end()
             return
 
+        # Lua ai.listen 听写模式：识别结果直接经 lua_ai_response 回给设备脚本，
+        # 不走 LLM/TTS（由 lua_ai_bridge 标记，session 同一时刻至多一个听写）。
+        # 同样放在空文本检查之前：没听清也要回执（空文本），设备才能结束等待。
+        lua_listen = getattr(self, "lua_listen_mode", None)
+        if lua_listen is not None:
+            self.lua_listen_mode = None
+            lua_listen["event"].set()   # 唤醒 lua_ai_bridge 的等待循环
+            logger.info(f"[LuaListen] 识别结果: {(text or '')[:60]}")
+            # 计费：与正常对话同口径累加 ASR 音频时长
+            try:
+                session.billing.add_asr(session._billing_asr_minutes())
+            except Exception:
+                pass
+            try:
+                await channel.send_json({
+                    "type": "instruct",
+                    "command_id": "lua_ai_response",
+                    "req_id": lua_listen["req_id"],
+                    "ok": True,
+                    "text": text or "",
+                })
+            except Exception as e:
+                logger.warning(f"[LuaListen] 结果下发失败: {e}")
+            await session.send_session_end()
+            return
+
         if not text.strip():
             await session.send_session_end()
             return

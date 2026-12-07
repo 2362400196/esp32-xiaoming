@@ -31,6 +31,14 @@ async def on_wechat_message(bot, chat_id, sender_id, message_id, text, context_t
     text_stripped = (text or "").strip()
     binding = bind_mgr.get_by_wechat(chat_id)
 
+    # 发布「收到微信消息」事件（收到即发布，而非设备回复时——
+    # 供插件/Lua 触发引擎订阅：来消息就能触发自动化，publish 内部容错）
+    try:
+        from src.use_cases.sdk.events import EVENT_WECHAT_MESSAGE, publish
+        publish(EVENT_WECHAT_MESSAGE, chat_id=chat_id, text=text or "")
+    except Exception as e:
+        logger.debug(f"[WeChat] 消息事件发布失败: {e}")
+
     # 已绑定用户发送「解绑」→ 解除该微信的绑定
     if binding and text_stripped == "解绑":
         bind_mgr.unbind_by_wechat(chat_id)
@@ -61,6 +69,12 @@ async def on_wechat_message(bot, chat_id, sender_id, message_id, text, context_t
                     await bot.send_text(chat_id, "绑定成功，现在可以开始对话了")
                 except Exception:
                     pass
+                # 通知设备绑定成功（设备设置页的绑定二维码页 / 待绑定弹窗都会刷新）
+                try:
+                    from src.use_cases.wechat_binding import _send_instruct_raw
+                    _send_instruct_raw(device_key, "wechat_bind_success", "")
+                except Exception as e:
+                    logger.debug(f"[WeChatBind] 推送绑定成功通知失败: {e}")
                 logger.info(f"[WeChat] 配对码绑定: wechat={chat_id[:16]} → device={device_key[:16]}")
             else:
                 try:

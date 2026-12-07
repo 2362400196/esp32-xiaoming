@@ -37,11 +37,17 @@ def _get_plugin_data_dir() -> str:
 
 
 def _safe_resolve_path(base: str, relative_path: str) -> str:
-    """安全解析路径，防止路径穿越攻击。"""
-    full = os.path.normpath(os.path.join(base, relative_path))
-    if not full.startswith(base):
+    """安全解析路径，防止路径穿越攻击。
+
+    注意必须用 base + os.sep 做前缀比较：直接 startswith(base) 会被
+    同级目录前缀绕过（如 base="plug"、目标="../plug_evil/x" 归一化后
+    仍以 "plug" 开头，却已越过 base 边界）。
+    """
+    base_abs = os.path.abspath(base)
+    full_abs = os.path.abspath(os.path.join(base_abs, relative_path))
+    if full_abs != base_abs and not full_abs.startswith(base_abs + os.sep):
         raise PermissionError(f"路径越界: {relative_path}")
-    return full
+    return full_abs
 
 
 def plugin_data_read(path: str, tool_manager=None) -> str | None:

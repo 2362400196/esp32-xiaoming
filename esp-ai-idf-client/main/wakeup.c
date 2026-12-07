@@ -78,6 +78,14 @@ static TickType_t s_last_wakeup_trigger_tick = 0;
 
 #define WAKEUP_TRIGGER_COOLDOWN_MS 3000
 
+// 播放中唤醒阈值加成：TTS 出声期间 WakeNet 跑在 AEC 残留上，回声漏出更容易
+// 误触发 vad_barge_in（2026-12-05 三次误打断全部发生在 TTS 出声 ~1.4s，打断后
+// 开麦 10 秒 ASR 零人声——设备把自己的回声当成了唤醒词）。播放中临时抬高
+// 阈值：真人贴麦的直达声分数远高于回声残留，正常"播放中喊唤醒词打断"不受影响。
+#define WAKENET_PLAYBACK_THRESHOLD_BONUS 0.10f
+static float s_wakenet_playback_bonus = 0.0f;     // 当前生效的播放加成
+static bool s_wakenet_bonus_playing = false;      // 上次同步加成时的播放状态
+
 // WakeNet 状态（纯 wakenet 接口，无 AFE）
 static const esp_wn_iface_t *s_wakenet = NULL;      // WakeNet 接口
 static model_iface_data_t *s_wakenet_data = NULL;   // WakeNet 实例（激活缓冲，~80KB）
@@ -2100,6 +2108,13 @@ static void afe_task(void *arg)
         // wn9 在 AFE 内不检出（模型缺失），故用纯实例 detect()。
         if (s_wakenet != NULL && s_wakenet_data != NULL) {
             bool spk_now = audio_spk_is_playing();
+            /* 播放状态切换时同步阈值加成：播放中抬高、停播恢复。
+               停播必须立刻恢复，别影响安静环境下的正常唤醒灵敏度。 */
+            if (spk_now != s_wakenet_bonus_playing) {
+                s_wakenet_bonus_playing = spk_now;
+                s_wakenet_playback_bonus = spk_now ? WAKENET_PLAYBACK_THRESHOLD_BONUS : 0.0f;
+                wakeup_apply_det_threshold();
+            }
             if (!spk_now || (s_aec_lag_valid && !s_aec_diverged)) {
                 const int16_t *wn_in = (spk_now && res->data != NULL) ? res->data : mic_buf;
                 wakenet_state_t wn_state = s_wakenet->detect(s_wakenet_data, (int16_t *)wn_in);
@@ -2798,15 +2813,19 @@ static void wakeup_apply_det_threshold(void)
     // 统一走外挂纯 WakeNet 实例（AFE 内 wakenet 已关闭，AFE 接口的
     // set_wakenet_threshold 对 wakenet_init=false 的实例无效）
     if (!s_wakenet || !s_wakenet_data) return;
+    // 播放中加成：见文件头 WAKENET_PLAYBACK_THRESHOLD_BONUS 的说明
+    float eff = s_wakenet_det_threshold + s_wakenet_playback_bonus;
+    if (eff > WAKENET_DET_THRESHOLD_MAX) eff = WAKENET_DET_THRESHOLD_MAX;
     int wn = s_wakenet->get_word_num(s_wakenet_data);
     if (wn <= 0) return;
     for (int i = 0; i < wn; i++) {
         int idx = i + 1;  // 唤醒词索引从 1 开始
         float old_t = s_wakenet->get_det_threshold(s_wakenet_data, idx);
-        s_wakenet->set_det_threshold(s_wakenet_data, s_wakenet_det_threshold, idx);
+        s_wakenet->set_det_threshold(s_wakenet_data, eff, idx);
         float new_t = s_wakenet->get_det_threshold(s_wakenet_data, idx);
         const char *wname = s_wakenet->get_word_name(s_wakenet_data, idx);
-        ESP_LOGI(TAG, "唤醒阈值[%s]: %.3f → %.3f", wname ? wname : "?", old_t, new_t);
+        ESP_LOGI(TAG, "唤醒阈值[%s]: %.3f → %.3f%s", wname ? wname : "?", old_t, new_t,
+                 s_wakenet_playback_bonus > 0.0f ? "（播放中加成）" : "");
     }
 }
 

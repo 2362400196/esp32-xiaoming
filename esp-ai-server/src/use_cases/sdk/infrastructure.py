@@ -4,6 +4,8 @@
 避免直接 import src.infrastructure 下的模块。
 """
 
+from src.infrastructure.plugin_security import require_permission
+
 
 def get_logger(name):
     """获取日志记录器。"""
@@ -55,6 +57,7 @@ async def speak_to_device(device_key: str, text: str) -> bool:
     Returns:
         True 表示播报已提交；设备离线 / 注册表或 Speaker 不可用 / 播报异常时返回 False。
     """
+    require_permission("device", "向设备播报语音")
     if not device_key or not text:
         return False
     registry = get_device_registry()

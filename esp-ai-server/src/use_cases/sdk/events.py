@@ -36,7 +36,7 @@ logger = get_logger(__name__)
 EVENT_DEVICE_ONLINE = "device_online"        # 设备上线（payload: device_id）
 EVENT_DEVICE_OFFLINE = "device_offline"      # 设备离线（payload: device_id）
 EVENT_SESSION_START = "session_start"        # 语音会话开始（payload: device_key）
-EVENT_WECHAT_MESSAGE = "wechat_message"      # 微信消息事件（payload: chat_id, text）
+EVENT_WECHAT_MESSAGE = "wechat_message"      # 收到微信消息（payload: chat_id, text）
 EVENT_SESSION_END = "session_end"            # 设备会话结束/断连（payload: device_key）
 
 

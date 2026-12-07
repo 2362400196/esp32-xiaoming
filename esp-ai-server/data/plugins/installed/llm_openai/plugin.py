@@ -29,6 +29,20 @@ logger = logging.getLogger("plugin.llm_openai")
 _sessions: dict[str, dict] = {}
 
 
+def _collect_tool_calls(session: dict) -> list:
+    """把按 index 累积的分片整理成调用方要的 tool_calls 列表。"""
+    return [
+        {
+            "id": v["id"],
+            "function_name": v["function_name"],
+            "arguments": v["arguments"],
+            "index": i,
+        }
+        for i, v in sorted(session["raw_tool_calls"].items())
+        if v["function_name"]
+    ]
+
+
 @tool(cache=False)
 async def llm_openai_start_chat(messages: list, config: dict | None = None,
                                 tool_manager=None) -> dict:
@@ -71,7 +85,10 @@ async def llm_openai_start_chat(messages: list, config: dict | None = None,
             "Accept": "text/event-stream",
         },
         content=json.dumps(payload),
-        timeout=30.0,
+        # 思考模式模型 TTFT 实测可达 25~31s+（思考完才出首字节），
+        # 30s 会在"等响应头"阶段误判超时。放宽到 60s，期间调用方
+        # （service_plugin_adapter）靠 2s 心跳维持 pipeline 不被砍。
+        timeout=60.0,
     )
 
     if err:
@@ -85,7 +102,10 @@ async def llm_openai_start_chat(messages: list, config: dict | None = None,
         "start_time": time.time(),
         "first_token_logged": False,
         "reasoning_seen": False,
+        "reasoning": "",  # 思考模式：本轮流式累积的 reasoning_content，随 tool_calls 回传
         "raw_tool_calls": {},  # index → {"id","function_name","arguments"}
+        "name_reported": False,  # 过渡语提示只提前报一次，报完继续把参数读完
+        "finish_pending": False,  # 正文与 finish_reason 同 chunk 时，结束标记待补发
     }
     return {"chat_id": chat_id, "error": None}
 
@@ -98,7 +118,9 @@ async def llm_openai_get_next(chat_id: str, tool_manager=None) -> dict:
         chat_id: start_chat 返回的会话 ID
 
     Returns:
-        {"token": str, "done": bool, "error": str|null}
+        {"token": str, "done": bool, "error": str|null,
+         "tool_name": str,   # 仅在工具调用参数流式生成期间出现，函数名一到就带上
+         "tool_calls": list}  # 仅在 finish_reason 时一次性返回
     """
     session = _sessions.get(chat_id)
     if not session:
@@ -107,6 +129,14 @@ async def llm_openai_get_next(chat_id: str, tool_manager=None) -> dict:
         return {"token": "", "done": True, "error": session["error"]}
     if session["done"]:
         return {"token": "", "done": True, "error": None}
+
+    # 上一次调用已经把正文吐出去了，但同一 chunk 里还带着 finish_reason，
+    # 结束标记不能丢，这里补发一次。
+    if session.get("finish_pending"):
+        session["done"] = True
+        return {"token": "", "tool_calls": _collect_tool_calls(session),
+                "reasoning_content": session.get("reasoning", ""),
+                "done": True, "error": None, "usage": session.get("usage")}
 
     # 持续读取 SSE 行，直到拿到一段内容或流结束
     while True:
@@ -145,9 +175,13 @@ async def llm_openai_get_next(chat_id: str, tool_manager=None) -> dict:
         delta = choices[0].get("delta") or {}
         # 诊断：检测推理模型（reasoning_content 先于 content 输出）
         reasoning = delta.get("reasoning_content") or ""
-        if reasoning and not session["reasoning_seen"]:
-            session["reasoning_seen"] = True
-            logger.info("[llm_openai] 检测到 reasoning_content（模型在思考），首字延迟将包含推理耗时")
+        if reasoning:
+            # 累积本轮流式思考内容：DeepSeek 思考模式要求回传 tool_calls 时
+            # 原样带回 reasoning_content，缺了直接 400 拒绝整轮工具调用。
+            session["reasoning"] += reasoning
+            if not session["reasoning_seen"]:
+                session["reasoning_seen"] = True
+                logger.info("[llm_openai] 检测到 reasoning_content（模型在思考），首字延迟将包含推理耗时")
         # 工具调用：按 index 分片累积
         for tc in delta.get("tool_calls") or []:
             idx = tc.get("index", 0)
@@ -169,20 +203,38 @@ async def llm_openai_get_next(chat_id: str, tool_manager=None) -> dict:
                     f"[llm_openai] 首 token 延迟: {ttft:.0f} ms "
                     f"(reasoning={'是' if session['reasoning_seen'] else '否'})"
                 )
+            if choices[0].get("finish_reason"):
+                # 同一 chunk 里既有正文又有结束标记：先把正文吐出去，
+                # 结束标记留到下一次调用补发，避免工具调用被吞。
+                session["finish_pending"] = True
             return {"token": content, "done": False, "error": None}
+
+        # 流结束（含 tool_calls 收尾）必须**先于**过渡语判断。
+        # 反了的话：函数名一出现就每次 get_next 都提前 return tool_name，
+        # finish_reason 分支永远走不到，调用方永远拿不到 tool_calls，
+        # 表现就是"模型只输出几十个 token，什么都没干"。
         if choices[0].get("finish_reason"):
             session["done"] = True
-            tool_calls = [
-                {
-                    "id": v["id"],
-                    "function_name": v["function_name"],
-                    "arguments": v["arguments"],
-                    "index": i,
-                }
-                for i, v in sorted(session["raw_tool_calls"].items())
-                if v["function_name"]
-            ]
-            return {"token": "", "tool_calls": tool_calls, "done": True, "error": None, "usage": session.get("usage")}
+            return {"token": "", "tool_calls": _collect_tool_calls(session),
+                    "reasoning_content": session.get("reasoning", ""),
+                    "done": True, "error": None, "usage": session.get("usage")}
+
+        # 工具调用参数正在流式生成：函数名在**第一个分片**就到了，先报给调用方。
+        # 现场写一个游戏，整段 Lua 作为 arguments 要流 20s 以上，期间 content 一直是空的；
+        # 如果只在 finish_reason 才报，调用方（service_plugin_adapter）完全不知道
+        # 模型正在 make_app，用户就会先听 20 秒静音再听到"装好了"——这就是
+        # "卡住了 / 它不说话"的真正来源。只报一次，之后继续读，不能挡住 finish_reason。
+        _pending_name = next(
+            (v["function_name"] for v in session["raw_tool_calls"].values()
+             if v["function_name"]),
+            "",
+        )
+        if _pending_name and not session["name_reported"]:
+            session["name_reported"] = True
+            return {"token": "", "done": False, "error": None, "tool_name": _pending_name}
+
+        # 既没有正文也没结束：参数还在流，继续读下一行（读不到会由 timeout 分支返回）
+        continue
 
 
 @tool(cache=False)

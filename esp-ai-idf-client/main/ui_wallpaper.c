@@ -7,8 +7,10 @@
  *      cover 裁剪并转 RGB565 小端裸像素 → 设备拉到 PSRAM → lv_image 直接显示。
  *      设备端不碰任何图片解码格式，固件体积零增长（只多 cJSON 解析）。
  *
- * 图片放在 lv_scr_act() 最底层，上面再盖一层很淡的黑色 scrim（18%），
- * 保证浅色照片上白字仍然可读；各页面容器此时把背景设透明。
+ * 图片放在 lv_scr_act() 最底层。黑色 scrim（18%）直接烘进像素
+ * （bake_scrim，c×(255-46)/255）：曾经是独立的全屏半透明 lv_obj，
+ * 每个脏区都要多一次 alpha 混合，launcher 滑动/选中这类高频重绘掉帧。
+ * 烘焙后视觉逐像素等价，每帧少渲染一整层；各页面容器此时把背景设透明。
  */
 #include "ui_wallpaper.h"
 
@@ -77,7 +79,6 @@ static uint8_t *s_pixels = NULL;
 static int s_pix_w = 0, s_pix_h = 0;
 static lv_image_dsc_t s_dsc;
 static lv_obj_t *s_bg = NULL;
-static lv_obj_t *s_scrim = NULL;
 
 static TaskHandle_t s_sync_task = NULL;
 static volatile bool s_fetching = false;
@@ -86,6 +87,16 @@ static int64_t s_last_sync_ms = 0;
 /* ────────────── 内部工具 ────────────── */
 
 static void wall_cache_path(char *out, size_t n, const char *id, int w, int h)
+{
+    /* _b 后缀 = 遮罩已烘进像素的缓存。黑色遮罩原本是独立的全屏半透明 lv_obj：
+       每个脏区都要多一次全幅 alpha 混合，launcher 滑动/选中渐变这类高频重绘
+       直接掉帧。烘焙进像素后视觉完全一致（c×(255-46)/255，与半透明叠加同式），
+       每帧少渲染一整层。 */
+    snprintf(out, n, WALL_CACHE_DIR "/%s_%dx%d_b.bin", id, w, h);
+}
+
+/* 旧版（未烘焙）缓存路径：读到后现烘并转存新格式，避免重新下载 */
+static void wall_cache_path_raw(char *out, size_t n, const char *id, int w, int h)
 {
     snprintf(out, n, WALL_CACHE_DIR "/%s_%dx%d.bin", id, w, h);
 }
@@ -107,13 +118,32 @@ static int img_index_of(const char *id)
     return -1;
 }
 
+/** 把黑色遮罩烘进 RGB565(小端)像素：c' = c×(255-OPA)/255（带舍入），
+    与 lv_obj 半透明黑色叠加逐像素等价。在同步任务里跑一次，之后每帧白赚。 */
+static void bake_scrim(uint8_t *pixels, int w, int h)
+{
+#if WALL_SCRIM_OPA > 0
+    const uint32_t keep = 255 - WALL_SCRIM_OPA;
+    size_t n = (size_t)w * h;
+    uint16_t *p = (uint16_t *)(void *)pixels;
+    for (size_t i = 0; i < n; i++) {
+        uint16_t v = p[i];
+        uint32_t r = (((v >> 11) & 0x1F) * keep + 127) / 255;
+        uint32_t g = (((v >> 5) & 0x3F) * keep + 127) / 255;
+        uint32_t b = ((v & 0x1F) * keep + 127) / 255;
+        p[i] = (uint16_t)((r << 11) | (g << 5) | b);
+    }
+#endif
+}
+
 /* ────────────── 背景层 ────────────── */
 
-/** 建立（或复用）底层背景图 + 遮罩。须在 LVGL 锁内调用。 */
+/** 建立（或复用）底层背景图。须在 LVGL 锁内调用。
+    【遮罩已废弃】黑色遮罩烘进了像素（bake_scrim），不再有全屏半透明层——
+    它让每个脏区多一次 alpha 混合，launcher 高频重绘掉帧。 */
 static void ensure_bg_layer(int w, int h)
 {
     if (s_bg && !lv_obj_is_valid(s_bg)) s_bg = NULL;
-    if (s_scrim && !lv_obj_is_valid(s_scrim)) s_scrim = NULL;
 
     if (!s_bg) {
         s_bg = lv_image_create(lv_scr_act());
@@ -123,32 +153,17 @@ static void ensure_bg_layer(int w, int h)
         lv_obj_add_flag(s_bg, LV_OBJ_FLAG_IGNORE_LAYOUT);
         lv_obj_add_flag(s_bg, LV_OBJ_FLAG_HIDDEN);
     }
-    if (!s_scrim) {
-        s_scrim = lv_obj_create(lv_scr_act());
-        lv_obj_remove_style_all(s_scrim);
-        lv_obj_set_style_bg_color(s_scrim, lv_color_hex(0x000000), 0);
-        lv_obj_set_style_bg_opa(s_scrim, WALL_SCRIM_OPA, 0);
-        lv_obj_set_style_radius(s_scrim, 0, 0);
-        lv_obj_clear_flag(s_scrim, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_flag(s_scrim, LV_OBJ_FLAG_IGNORE_LAYOUT);
-        lv_obj_add_flag(s_scrim, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_set_pos(s_scrim, 0, 0);
-        lv_obj_set_size(s_scrim, w, h);
-    }
     lv_obj_set_size(s_bg, w, h);
-    lv_obj_set_size(s_scrim, w, h);
-    /* 层级必须钉死：0 = 背景图，1 = 遮罩，之后创建的页面容器自然在遮罩之上。
-       页面会反复重建（clear_page + 新建），新建的追加在末尾，所以只要把这两个
-       固定在最前两位即可，不用每次重排。 */
+    /* 层级必须钉死：0 = 背景图。之后创建的页面容器自然在它之上。
+       页面会反复重建（clear_page + 新建），新建的追加在末尾，所以把
+       背景固定在第 0 位即可，不用每次重排。 */
     if (lv_obj_get_index(s_bg) != 0) lv_obj_move_to_index(s_bg, 0);
-    if (lv_obj_get_index(s_scrim) != 1) lv_obj_move_to_index(s_scrim, 1);
 }
 
 static void show_bg_layer(void)
 {
     if (!s_bg || !s_pixels) return;
     if (!lv_obj_is_valid(s_bg)) { s_bg = NULL; return; }
-    if (!lv_obj_is_valid(s_scrim)) s_scrim = NULL;
 
     memset(&s_dsc, 0, sizeof(s_dsc));
     s_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
@@ -163,10 +178,6 @@ static void show_bg_layer(void)
     lv_obj_set_size(s_bg, s_pix_w, s_pix_h);
     lv_obj_clear_flag(s_bg, LV_OBJ_FLAG_HIDDEN);
     if (lv_obj_get_index(s_bg) != 0) lv_obj_move_to_index(s_bg, 0);
-    if (s_scrim && lv_obj_is_valid(s_scrim)) {
-        lv_obj_clear_flag(s_scrim, LV_OBJ_FLAG_HIDDEN);
-        if (lv_obj_get_index(s_scrim) != 1) lv_obj_move_to_index(s_scrim, 1);
-    }
 
     lv_obj_invalidate(lv_scr_act());
 }
@@ -176,12 +187,11 @@ static void hide_bg_layer(void)
     if (s_bg && lv_obj_is_valid(s_bg) && !lv_obj_has_flag(s_bg, LV_OBJ_FLAG_HIDDEN)) {
         lv_obj_add_flag(s_bg, LV_OBJ_FLAG_HIDDEN);
     }
-    if (s_scrim && lv_obj_is_valid(s_scrim) && !lv_obj_has_flag(s_scrim, LV_OBJ_FLAG_HIDDEN)) {
-        lv_obj_add_flag(s_scrim, LV_OBJ_FLAG_HIDDEN);
-    }
 }
 
 /* ────────────── 像素加载（任务内，不持 LVGL 锁） ────────────── */
+
+static void save_to_cache(const char *id, int w, int h, const uint8_t *data);  // 前向声明：旧缓存烘焙转存用
 
 static uint8_t *load_from_cache(const char *id, int w, int h)
 {
@@ -189,6 +199,12 @@ static uint8_t *load_from_cache(const char *id, int w, int h)
     char path[80];
     wall_cache_path(path, sizeof(path), id, w, h);
     FILE *f = fopen(path, "rb");
+    bool baked = (f != NULL);
+    if (!f) {
+        /* 旧版缓存是未烘焙的裸像素：读到后现烘，再转存新格式 */
+        wall_cache_path_raw(path, sizeof(path), id, w, h);
+        f = fopen(path, "rb");
+    }
     if (!f) return NULL;
     long size = (long)w * h * 2;
     uint8_t *buf = (uint8_t *)heap_caps_malloc((size_t)size, MALLOC_CAP_SPIRAM);
@@ -198,6 +214,11 @@ static uint8_t *load_from_cache(const char *id, int w, int h)
     if ((long)rd != size) {
         heap_caps_free(buf);
         return NULL;
+    }
+    if (!baked) {
+        bake_scrim(buf, w, h);
+        save_to_cache(id, w, h, buf);
+        ESP_LOGI(TAG, "壁纸 %s 旧缓存已烘焙转存", id);
     }
     ESP_LOGI(TAG, "壁纸 %s 命中 SD 缓存 (%d KB)", id, (int)(size / 1024));
     return buf;
@@ -248,6 +269,7 @@ static uint8_t *fetch_pixels(const char *id, int w, int h)
     }
     ESP_LOGI(TAG, "壁纸 %s 下载完成 %d KB，用时 %dms", id, (int)(got / 1024),
              (int)((esp_timer_get_time() - t0) / 1000));
+    bake_scrim(raw, w, h);          /* 下载的裸像素先烘遮罩再入缓存 */
     save_to_cache(id, w, h, raw);
     return raw;
 }
@@ -602,7 +624,11 @@ void ui_wallpaper_apply(lv_obj_t *obj)
     const ui_wallpaper_t *w = &s_walls[s_preset];
     uint32_t top, bottom;
     if (w->follow_theme) {
-        top = bottom = ui_theme_palette()->bg;
+        /* 跟随主题：bg → track 的竖向渐变。原来是 bg → card_sel，
+           而 card_sel 是淡蓝，暖乳白的底被拉成蓝紫，整屏发灰。 */
+        const ui_palette_t *p = ui_theme_palette();
+        top = p->bg;
+        bottom = p->track;
     } else {
         top = w->top;
         bottom = w->bottom;

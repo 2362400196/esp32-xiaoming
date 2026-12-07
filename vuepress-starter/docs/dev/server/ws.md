@@ -188,6 +188,15 @@ OTA 升级失败通知，服务端会清除设备的 OTA 升级中状态。
 
 设备端 Lua 脚本执行完成后返回结果给服务端。服务端通过 `tool_manager._pending_lua_future` 将结果传递给等待中的工具调用。
 
+#### `lua_ai_request` — 设备 Lua 调用服务端 AI
+
+```json
+{"type": "instruct", "command_id": "lua_ai_request",
+ "data": "{\"req_id\":7,\"op\":\"ask\",\"text\":\"今天上海天气怎么样\",\"params\":{}}"}
+```
+
+设备端 Lua `ai` 模块（`ai.ask` / `ai.tts` / `ai.call` / `ai.listen`）发起的请求，由服务端 `lua_ai_bridge` 处理：`ask` 调 LLM、`tts` 直接合成播报、`call` 调工具（全权限链路）、`listen` 打开麦克风进入听写。处理完成后回 `lua_ai_response`（按 `req_id` 配对唤醒等待中的脚本；`tts` 为 fire-and-forget，回执 `req_id=0`）。详见[设备端 Lua：模块 API 参考](/lua/lua-capabilities)。
+
 #### `device_state_result` — 设备状态回执
 
 ```json
@@ -312,7 +321,7 @@ bytes: <原始 PCM 音频数据>
 > - `on_tool_status` 携带工具调用状态提示，仅显示在设备状态栏（top_left），不进入 TTS
 > - 两者分离是为了避免工具状态提示干扰 TTS 文字同步
 
-设备侧共有 44 条 `command_id` 可用，完整清单（含 data 格式与回执）见[固件指令参考 · 指令清单](/dev/client/idf-commands#指令清单)，常用的有：
+设备侧共有 50 条 `command_id` 可用，完整清单（含 data 格式与回执）见[固件指令参考 · 指令清单](/dev/client/idf-commands#指令清单)，常用的有：
 
 | command_id | 用途 |
 |-----------|------|
@@ -321,6 +330,8 @@ bytes: <原始 PCM 音频数据>
 | `show_card` / `refresh_emo` / `set_rotation` | 卡片、表情刷新、屏幕旋转 |
 | `play_music` / `stop_music` / `lyric_line` | 音乐与歌词 |
 | `execute_lua` / `execute_lua_file` / `stop_lua` / `game_mode` | Lua 与游戏 |
+| `lua_ai_response` | 设备 Lua `ai.*` 调用服务端 AI 的回执（按 req_id 配对）|
+| `install_app` / `uninstall_app` | 应用商店远程安装/卸载 |
 | `sd_list` / `sd_read` / `sd_write` / `sd_download` | SD 卡读写 |
 | `get_battery` / `get_ip` / `get_volume` / `get_brightness` | 状态查询（回 `device_state_result`）|
 | `ota_update` / `restart` / `factory_reset` | 运维类 |

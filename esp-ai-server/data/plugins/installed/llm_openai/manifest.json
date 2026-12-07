@@ -1,13 +1,16 @@
 {
-    "id": "llm_openai",
-    "name": "OpenAI 兼容 LLM 提供商",
-    "version": "1.0.0",
-    "author": "system",
-    "description": "通过 OpenAI 兼容接口（SSE 流式）提供大语言模型对话服务",
-    "api_version": "1.0",
-    "optional": true,
-    "permissions": ["network"],
-    "provides": {
-        "llm": ["openai"]
-    }
+  "id": "llm_openai",
+  "name": "OpenAI 兼容 LLM 提供商",
+  "version": "1.0.0",
+  "author": "system",
+  "description": "通过 OpenAI 兼容接口（SSE 流式）提供大语言模型对话服务",
+  "api_version": "1.0",
+  "permissions": [
+    "network"
+  ],
+  "provides": {
+    "llm": [
+      "openai"
+    ]
+  }
 }

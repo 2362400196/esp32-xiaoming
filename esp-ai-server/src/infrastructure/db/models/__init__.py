@@ -20,6 +20,7 @@ from src.infrastructure.db.models.growth import (
 from src.infrastructure.db.models.emo import EmoPackModel
 from src.infrastructure.db.models.skill import SkillModel
 from src.infrastructure.db.models.site_setting import SiteSettingModel
+from src.infrastructure.db.models.user_setting import UserSettingModel
 from src.infrastructure.db.models.billing import BillingConfigModel, BillingRecordModel
 from src.infrastructure.db.models.marketplace import (
     MarketplacePluginModel,
@@ -27,6 +28,7 @@ from src.infrastructure.db.models.marketplace import (
     PluginVersionModel,
     MarketplaceSkillModel,
 )
+from src.infrastructure.db.models.lua_trigger import LuaTriggerModel
 
 __all__ = [
     "UserModel",
@@ -43,10 +45,12 @@ __all__ = [
     "EmoPackModel",
     "SkillModel",
     "SiteSettingModel",
+    "UserSettingModel",
     "BillingConfigModel",
     "BillingRecordModel",
     "MarketplacePluginModel",
     "PluginVersionModel",
     "PluginReviewModel",
     "MarketplaceSkillModel",
+    "LuaTriggerModel",
 ]

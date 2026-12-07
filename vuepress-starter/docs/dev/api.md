@@ -333,16 +333,18 @@ POST `/api/v1/skills` 请求体：
 |------|------|------|
 | `/api/v1/plugins/frontend-pages` | GET | 已注册的插件页面清单（导航用）|
 | `/api/v1/plugins/{name}/frontend/{path}` | GET | 插件前端静态文件 |
-| `/api/v1/plugins/{name}/content/{path}` | GET | 插件内容资源；games 插件另有 `lua/store.json`（应用商店目录）和 `lua/index.json?installed=a,b`（只下发菜单 + 已装游戏）|
+| `/api/v1/plugins/{name}/content/{path}` | GET | 插件内容资源（如 app_factory 的设备图标）；设备端应用商店内容已迁到 `/api/v1/apps/device/...`|
 | `/api/v1/plugins/{name}/tools` | GET | 插件工具（仅 `name` / `description`）|
 | `/api/v1/plugins/theme.css` | GET | 插件注入的主题样式 |
 | `/api/v1/plugins/{name}/exec` | POST | 插件前端调用后端能力 |
 
-### 游戏应用商店（games 插件）
+### 设备端应用商店（统一应用库 data/apps）
 
-设备上的「商店」入口直接调用这两个接口，不需要登录态（内网设备 HTTP 直连）。
+游戏与应用统一存放在 `esp-ai-server/data/apps/<app_id>/`（manifest.json +
+store_meta.json + 应用脚本），由插件商店退役后的专用路由供数。设备上的
+「商店」入口直接调用这些接口，不需要登录态（内网设备 HTTP 直连）。
 
-**商店目录** `GET /api/v1/plugins/games/content/lua/store.json`
+**商店目录** `GET /api/v1/apps/device/store.json`
 
 ```json
 {
@@ -353,7 +355,8 @@ POST `/api/v1/skills` 请求体：
       "id": "flappy",
       "title": "像素小鸟",
       "desc": "按一下扇一次翅膀，别撞上水管",
-      "tag": "动作",
+      "tag": "游戏",
+      "category": "game",
       "size": 48614,
       "preinstalled": true,
       "files": [
@@ -365,16 +368,53 @@ POST `/api/v1/skills` 请求体：
 }
 ```
 
-上架/下架只改 `src/plugins/games/store.json`：`games` 里删掉一条即下架（已装设备不受影响），
-新增一条且 `lua/` 下存在同名 `.lua` 即上架。`preinstalled` 决定设备端「不允许卸载」的名单。
+上架/下架只改 `data/apps/<id>/store_meta.json` 的 `published`（Web 后台应用商店
+可视化管理）；`featured` 决定设备端「不允许卸载」的预装名单。`device_flat: false`
+的多文件应用（如电子书）不进设备平铺视图。
 
-**按需同步清单** `GET /api/v1/plugins/games/content/lua/index.json?installed=flappy,stack`
+**按需同步清单** `GET /api/v1/apps/device/index.json?installed=flappy,stack`
 
 | 参数 | 说明 |
 |------|------|
-| `installed` | 设备已安装的游戏 id（逗号分隔）。传了只下发 `menu.lua`/`store.lua` + 这些游戏的文件；不传返回全量（兼容没有商店的旧固件）|
+| `installed` | 设备已安装的应用 id（逗号分隔）。传了只下发 `menu.lua`/`store.lua` + 这些应用的文件；不传返回全量（兼容没有商店的旧固件）|
+| `device` | 设备标识（紧凑 MAC，如 `AABBCCDDEEFF`）。新固件上报后，服务端把已装清单登记到 `data/apps/_device_installed.json`，供 Web 后台展示「已安装」并支持远程卸载 |
 
-设备开机同步一次，之后装/卸游戏只影响下次同步的下发内容，不会重复下载已存在的同名同大小文件。
+设备开机同步一次，之后装/卸应用只影响下次同步的下发内容，不会重复下载已存在的同名同大小文件。
+
+**文件下载** `GET /api/v1/apps/device/file/<name>`（`<id>.lua` 自动映射到包内
+`entry` 脚本；`titles.lua` 按 manifest 中文名动态生成）
+**电子书直下** `GET /api/v1/apps/device/books/<name>`
+
+**已装查询 / 远程卸载**（管理员 JWT）
+
+| 接口 | 方法 | 说明 |
+|------|------|------|
+| `/api/v1/apps/installed/{device_id}` | GET | 查询设备已装应用快照（`reported=false` 表示该设备从未上报过，老固件）|
+| `/api/v1/apps/install/{device_id}/{app_id}` | POST | 向在线设备下发 `instruct install_app`；设备拉清单校验大小后下载脚本并登记 `installed.json`。未上架 404、多文件应用 400、离线 409 |
+| `/api/v1/apps/uninstall/{device_id}/{app_id}` | POST | 向在线设备下发 `instruct uninstall_app`；设备删除 `<id>.lua` 并更新 `installed.json`（封面保留）。预装（featured）应用拒绝卸载，设备离线返回 409 |
+
+> 兼容：老固件把 URL 硬编码在 `game_mode.c` 与旧 `store.lua` 里，
+> 旧路径 `/api/v1/plugins/games/content/lua/...`、`.../content/books/...`
+> 由同一 handler 原样保留，老设备不升级固件也能继续同步。
+
+### Lua 脚本在线开发（开发者页）
+
+Web 开发者页「Lua 脚本」Tab 的后端。脚本包与应用商店共用 `data/apps/<id>/` 存储，
+发布（`published=true`）后即出现在应用商店供所有设备安装。
+
+> 通道边界：这里只出现**用户自己开发的脚本**。系统内置应用（电子书、平衡球等，
+> `store_meta.builtin=true`，由 `scripts/mark_builtin_apps.py` 依 manifest.author=="系统" 标记）
+> 与 featured 系统入口不进列表、不可经此通道编辑/删除/在线运行，仅通过应用商店分发安装。
+> 多文件设备应用（`manifest.device_flat=false`，常驻循环）不支持在线运行。
+
+| 接口 | 方法 | 说明 |
+|------|------|------|
+| `/api/v1/lua/dev/scripts` | GET | 可编辑脚本列表（排除 featured 系统入口与 builtin 系统内置应用），需 admin |
+| `/api/v1/lua/dev/scripts/{id}` | GET | 脚本详情（含入口 Lua 源码 `code`） |
+| `/api/v1/lua/dev/scripts` | POST | 新建：`{id, name, desc, category, code}` → 生成 manifest + `<id>.lua` + store_meta；ID 重复 409 |
+| `/api/v1/lua/dev/scripts/{id}` | PUT | 保存源码/名称/分类，`{published}` 即上架/下架开关 |
+| `/api/v1/lua/dev/scripts/{id}` | DELETE | 删除脚本包（先改名再删，Windows 句柄锁安全） |
+| `/api/v1/lua_trigger/run` | POST | **在线运行**：`{device_id, code, timeout}` → 设备 `execute_lua` 指令执行，等待 `lua_result` 回传；需登录且设备已绑定给当前用户 |
 
 ### 插件市场
 

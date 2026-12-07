@@ -302,3 +302,164 @@ def consume_pairing_code(code: str) -> Optional[str]:
         return None
     logger.info(f"[WeChatBind] 配对码消费成功: device={device_key[:16]}")
     return device_key
+
+
+# ── 设备端「微信绑定」设置项 ─────────────────────────────────
+# 设备设置页新增「微信绑定」入口：设备发 wechat_bind_request，
+# 服务端检查微信集成插件启用与 bot 登录态，正常则生成配对码并下发
+# show_wx_bind_qr，设备屏幕本地渲染「绑定 XXXXXX」二维码，
+# 用户微信扫码复制后发给机器人即完成绑定（复用配对码文本流程）。
+
+
+def _send_instruct_raw(device_key: str, command_id: str, data: str) -> bool:
+    """不依赖绑定关系，直接按 device_key 找在线设备发 instruct 指令。
+
+    send_instruct_to_device 要求设备已绑定（find_binding），而设备绑定
+    流程本身也需要下发指令，所以这里绕过绑定检查直连 channel。
+    """
+    from src.infrastructure.web import get_device_registry
+
+    registry = get_device_registry()
+    if not registry:
+        logger.warning("[WeChatBind] 设备注册表不可用")
+        return False
+    session = None
+    for key in (device_key,):
+        try:
+            session = registry.resolve(key)
+        except Exception:
+            session = None
+        if session:
+            break
+    if not session:
+        session = registry.get_by_mac(device_key) if hasattr(registry, "get_by_mac") else None
+    channel = (session or {}).get("channel")
+    if not channel:
+        logger.warning(f"[WeChatBind] 设备 {device_key[:16]} 不在线，无法下发 {command_id}")
+        return False
+    try:
+        channel.send_queue.put_nowait({
+            "kind": "json",
+            "data": {"type": "instruct", "command_id": command_id, "data": data},
+        })
+        return True
+    except Exception as e:
+        logger.error(f"[WeChatBind] 下发 {command_id} 失败: {e}")
+        return False
+
+
+async def handle_device_wechat_bind_request(device_key: str, tool_manager=None) -> None:
+    """处理设备设置页发起的微信绑定请求（instruct: wechat_bind_request）。
+
+    设备端可独立完成绑定，两种路径：
+    - bot 已登录 → 配对码流程：生成 6 位配对码（10 分钟有效），下发
+      show_wx_bind_qr {ok, mode:"pairing", code, text:"绑定 XXXXXX"}，
+      设备本地渲染二维码，微信扫码复制发给机器人完成绑定。
+    - bot 未登录 → 设备引导登录流程（esp-claw 同款）：服务端向 ilink 云
+      申请登录二维码（get_bot_qrcode），返回的 qrcode_img_content 是一个
+      纯文本 URL（非图片），直接下发 {ok, mode:"qr_login", text:<URL>}，
+      设备用本地 qrcodegen 渲染；用户扫码确认后云端下发 bot_token，
+      服务端自动激活并绑定扫码人到该设备（见 finish_device_wechat_bind）。
+    - 插件未启用 → 提示错误。
+    """
+    ok = False
+    mode = ""
+    code = ""
+    qr_text = ""
+    reason = ""
+    try:
+        # 1) 插件启用检查：_enabled_plugins 为 None = 不限制（全部启用）
+        enabled = True
+        if tool_manager is not None:
+            ep = getattr(tool_manager, "_enabled_plugins", None)
+            if ep is not None and "wechat_bot" not in ep:
+                enabled = False
+        if not enabled:
+            reason = "微信集成插件未开启，请在 Web 控制台启用后再试"
+        else:
+            from src.use_cases.sdk.infrastructure import get_wechat_bot
+            bot = get_wechat_bot()
+            if bot and getattr(getattr(bot, "state", None), "configured", False):
+                # bot 已登录：配对码流程（原路径）
+                code = create_pairing_code(device_key)
+                mode = "pairing"
+                qr_text = f"绑定 {code}"
+                ok = True
+            elif bot:
+                # bot 未登录：设备引导扫码登录（设备端独立完成绑定）
+                qr = await bot.qr_login_start(
+                    account_id=f"device-bind", force=True,
+                    bind_device_key=device_key)
+                if qr.qr_data_url:
+                    mode = "qr_login"
+                    qr_text = qr.qr_data_url   # ilink 返回的确认 URL，纯文本
+                    ok = True
+                    logger.info(
+                        f"[WeChatBind] 设备 {device_key[:16]} 引导登录二维码已下发"
+                        f"（qrcode={qr.qrcode[:12]}...）")
+                else:
+                    reason = qr.message or "获取登录二维码失败，请稍后再试"
+            else:
+                reason = "微信集成插件未加载，请重启服务端后再试"
+    except Exception as e:
+        logger.warning(f"[WeChatBind] 设备绑定请求处理失败: {e}")
+        reason = "服务端处理失败，请稍后再试"
+
+    payload = json.dumps({
+        "ok": ok,
+        "mode": mode,
+        "code": code,
+        "text": qr_text,
+        "msg": reason,
+    }, ensure_ascii=False)
+
+    sent = _send_instruct_raw(device_key, "show_wx_bind_qr", payload)
+    logger.info(
+        f"[WeChatBind] 设备 {device_key[:16]} 绑定请求: ok={ok}, mode={mode}, sent={sent}"
+        + (f", reason={reason}" if not ok else ""))
+
+
+async def finish_device_wechat_bind(device_key: str, ilink_user_id: str) -> None:
+    """设备引导扫码登录的收尾：绑定扫码人 + 通知设备绑定成功。
+
+    由 wechat_bot._qr_poll_loop 在 QR confirmed 且 token 激活成功后调用。
+    """
+    if not ilink_user_id:
+        logger.warning("[WeChatBind] 设备绑定收尾：扫码人 user_id 为空，跳过绑定")
+        return
+    try:
+        bind_mgr = get_wechat_binding_manager()
+        if bind_mgr.get_by_wechat(ilink_user_id):
+            logger.info(f"[WeChatBind] 扫码人已有绑定关系，更新到设备 {device_key[:16]}")
+        bind_mgr.bind(ilink_user_id, ilink_user_id, device_key)
+        logger.info(
+            f"[WeChatBind] 设备引导登录绑定完成: user={ilink_user_id[:16]} "
+            f"→ device={device_key[:16]}")
+        # 尽力给扫码人发一条确认消息（chat_id 与 ilink_user_id 同一命名空间）
+        try:
+            from src.use_cases.sdk.infrastructure import get_wechat_bot
+            bot = get_wechat_bot()
+            if bot and getattr(getattr(bot, "state", None), "configured", False):
+                await bot.send_text(ilink_user_id, "绑定成功，现在可以开始对话了")
+        except Exception:
+            pass
+    except Exception as e:
+        logger.warning(f"[WeChatBind] 绑定写入失败: {e}")
+
+    _notify_device_bind_stage(device_key, "", success=True)
+
+
+def _notify_device_bind_stage(device_key: str, stage_msg: str,
+                              success: bool = False) -> None:
+    """向设备推送绑定进度/结果（设备绑定页实时刷新）。"""
+    if success:
+        _send_instruct_raw(device_key, "wechat_bind_success", "")
+    elif stage_msg:
+        payload = json.dumps({
+            "ok": True,
+            "mode": "qr_login",
+            "stage": "scanned",
+            "text": "",
+            "msg": stage_msg,
+        }, ensure_ascii=False)
+        _send_instruct_raw(device_key, "show_wx_bind_qr", payload)

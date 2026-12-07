@@ -19,7 +19,7 @@ esp-ai-idf-client 固件构建脚本
 
 说明：
   - 环境与 build.ps1 保持一致（ESP-IDF 6.0.2，D:\\idf\\.espressif\\v6.0.2）。
-  - OTA 分区为 6MB，app 固件超过该大小会写失败，脚本会做大小检查。
+  - OTA 分区为 5MB，app 固件超过该大小会写失败，脚本会做大小检查。
 """
 
 from __future__ import annotations
@@ -55,8 +55,8 @@ _PATH_BLOCK_RE = re.compile(
 # app 二进制名（CMakeLists.txt 中 project() 定义）
 APP_BIN = "esp-ai-idf-client.bin"
 
-# OTA 分区大小上限（partitions.csv: ota_0/ota_1 各 6MB）
-OTA_PARTITION_MAX = 6 * 1024 * 1024
+# OTA 分区大小上限（partitions.csv: ota_0/ota_1 各 5MB）
+OTA_PARTITION_MAX = 5 * 1024 * 1024
 
 # 各目标芯片的全量固件合并布局（偏移, 相对 build 目录的文件）
 MERGE_LAYOUT = {
@@ -65,7 +65,7 @@ MERGE_LAYOUT = {
         (0x8000, "partition_table/partition-table.bin"),
         (0xD000, "ota_data_initial.bin"),
         (0x10000, "srmodels/srmodels.bin"),
-        (0x100000, APP_BIN),
+        (0x60000, APP_BIN),
     ],
     "esp32c3": [
         (0x0, "bootloader/bootloader.bin"),

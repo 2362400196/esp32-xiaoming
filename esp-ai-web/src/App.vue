@@ -1,5 +1,9 @@
 <template>
   <div class="app">
+    <!-- 用户自己的控制台背景壁纸：固定层，铺在极光底之上、内容之下。
+         每个用户独立（/api/v1/user/ui-settings），A 设了不影响 B。 -->
+    <div v-if="uiWallpaper" class="ui-wallpaper" :style="wallpaperStyle"></div>
+
     <!-- 未登录时不显示导航栏（登录页保持干净）；开发者编辑器打开时隐藏导航栏（带过渡动画） -->
     <Transition name="nav">
       <NavBar v-if="loggedIn && !editorOpen && tab !== 'admin'" :active="tab" :items="navItems" :is-admin="isAdmin" :site-name="siteName" @switch="switchTab" />
@@ -15,14 +19,18 @@
             @select="selectDevice" @speak="speakToDevice" @stop="stopDevice" @settings="openDeviceSettings"
             @unbind="onDeviceUnbind" @bound="onDeviceBound" @toast="toast" />
           <StoreView v-else-if="tab === 'store'" :key="'store'" @toast="toast" @plugin-changed="syncPluginNav" />
-          <DeveloperView v-else-if="tab === 'developer'" :key="'developer'" :current-device="currentDevice" @toast="toast" @editor-change="onEditorChange" />
+          <AppStoreView v-else-if="tab === 'apps'" :key="'apps'" :current-device="currentDevice" @toast="toast" />
+          <DeveloperView v-else-if="tab === 'developer'" :key="'developer'" :current-device="currentDevice" :devices="devices" @toast="toast" @editor-change="onEditorChange" />
           <ControlView v-else-if="tab === 'control'" :key="'control'" :current-device="currentDevice"
             :devices="devices" :plugin-count="pluginCount"
+            @toast="toast" @select-device="selectDevice" />
+          <LuaTriggerView v-else-if="tab === 'automation'" :key="'automation'" :current-device="currentDevice"
+            :devices="devices"
             @toast="toast" @select-device="selectDevice" />
           <EmotionView v-else-if="tab === 'emotion'" :key="'emotion'" :current-device="currentDevice"
             :devices="devices"
             @toast="toast" @select-device="selectDevice" />
-          <WallpaperView v-else-if="tab === 'wallpaper'" :key="'wallpaper'" @toast="toast" />
+          <WallpaperView v-else-if="tab === 'wallpaper'" :key="'wallpaper'" @toast="toast" @ui-changed="loadUiSettings" />
           <FriendsView v-else-if="tab === 'friends'" :key="'friends'" :current-device="currentDevice"
             :devices="devices"
             @toast="toast" @select-device="selectDevice" />
@@ -49,8 +57,10 @@ import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import NavBar from './components/NavBar.vue'
 import DevicesView from './views/DevicesView.vue'
 import StoreView from './views/StoreView.vue'
+import AppStoreView from './views/AppStoreView.vue'
 import DeveloperView from './views/DeveloperView.vue'
 import ControlView from './views/ControlView.vue'
+import LuaTriggerView from './views/LuaTriggerView.vue'
 import EmotionView from './views/EmotionView.vue'
 import WallpaperView from './views/WallpaperView.vue'
 import FriendsView from './views/FriendsView.vue'
@@ -92,11 +102,42 @@ async function loadSiteSettings() {
     document.title = siteName.value ? `${siteName.value} · 智能语音助手` : '小明同学 · 智能语音助手'
   }
 }
-const navItems = ref([
-  { id: 'devices', label: '设备' },
-  { id: 'store', label: '商店' },
+// ===== 控制台背景壁纸（每个用户自己的，存在服务端 user_settings） =====
+const uiWallpaper = ref('')
+const uiWallpaperOpacity = ref(35)
+const uiWallpaperBlur = ref(0)
+const wallpaperStyle = computed(() => {
+  const op = Math.min(100, Math.max(0, Number(uiWallpaperOpacity.value) || 0)) / 100
+  const blur = Math.min(20, Math.max(0, Number(uiWallpaperBlur.value) || 0))
+  return {
+    backgroundImage: `url("${uiWallpaper.value}")`,
+    opacity: String(op),
+    filter: blur ? `blur(${blur}px)` : 'none',
+  }
+})
+
+async function loadUiSettings() {
+  if (!isLoggedIn()) {
+    uiWallpaper.value = ''
+    return
+  }
+  try {
+    const res = await api.uiSettings()
+    if (res.status === 200 && res.data?.code === 0) {
+      const d = res.data.data || {}
+      uiWallpaper.value = d.ui_wallpaper || ''
+      uiWallpaperOpacity.value = Number(d.ui_wallpaper_opacity ?? 35)
+      uiWallpaperBlur.value = Number(d.ui_wallpaper_blur ?? 0)
+    }
+  } catch { /* 背景图失败不影响主流程 */ }
+}
+
+const navItems = ref([  { id: 'devices', label: '设备' },
+  { id: 'store', label: '插件商店' },
+  { id: 'apps', label: '应用商店' },
   { id: 'developer', label: '开发者' },
   { id: 'control', label: '控制' },
+  { id: 'automation', label: '自动化' },
   { id: 'emotion', label: '表情' },
   { id: 'wallpaper', label: '壁纸' },
   { id: 'friends', label: '好友' },
@@ -381,6 +422,9 @@ async function onLogin() {
     tab.value = 'devices'   // 登录成功 → 跳设备页
     refreshDevices()
     connectWs()
+    loadUiSettings()
+  } else {
+    uiWallpaper.value = ''
   }
 }
 
@@ -392,6 +436,7 @@ onMounted(async () => {
   await syncPluginNav()
   connectWs()
   loadSiteSettings()
+  loadUiSettings()
   pollTimer = setInterval(() => { if (isLoggedIn()) refreshDevices() }, 20000)
 })
 onBeforeUnmount(() => { clearInterval(pollTimer); clearTimeout(editorCloseTimer); disconnectWs() })
@@ -399,6 +444,20 @@ onBeforeUnmount(() => { clearInterval(pollTimer); clearTimeout(editorCloseTimer)
 
 <style scoped>
 .app { min-height: 100%; display: flex; flex-direction: column; position: relative; z-index: 1; }
+
+/* 用户背景壁纸层：inset 负值 + 放大，模糊时不露白边；
+   z-index 0 在 .app 的层叠上下文里，nav/stage 都是 1，自然压在它上面 */
+.ui-wallpaper {
+  position: fixed;
+  inset: -24px;
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+  pointer-events: none;
+  z-index: 0;
+  transition: opacity .45s var(--ease), filter .45s var(--ease);
+  will-change: opacity;
+}
 .stage {
   flex: 1;
   display: flex;

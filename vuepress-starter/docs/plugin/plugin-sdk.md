@@ -795,11 +795,11 @@ data = json_loads('{"name": "小明"}')
 
 | 函数 | 用途 | 读写 |
 |------|------|------|
-| `gpio_mode(pin, mode)` | 配置引脚模式（output/input/input_pullup） | 写 |
+| `gpio_mode(pin, mode)` | 配置引脚模式（output/input/input_pullup/input_pulldown） | 写 |
 | `gpio_write(pin, value)` | 写入数字信号（0 或 1） | 写 |
 | `gpio_read(pin)` | 读取数字信号（返回 0 或 1） | 读 |
 | `pwm_write(pin, duty, freq)` | PWM 输出，duty 0-1023，freq 默认 5000Hz | 写 |
-| `adc_read(pin)` | 读取模拟值（GPIO1-10，返回 0-4095） | 读 |
+| `adc_read(pin)` | 读取模拟值（GPIO1-10，返回校准后的毫伏电压值，失败 -1） | 读 |
 | `servo_write(pin, angle)` | 控制舵机角度（0-180 度） | 写 |
 
 ### 写操作：GPIO 输出 / PWM / 舵机
@@ -850,7 +850,7 @@ async def read_light_sensor(tool_manager=None) -> str:
     val = await adc_read(1, tool_manager=tool_manager)
     if val == -1:
         return "读取失败"
-    return f"光线强度: {val}/4095"
+    return f"光线传感器电压: {val} mV"
 ```
 
 ### 注意事项

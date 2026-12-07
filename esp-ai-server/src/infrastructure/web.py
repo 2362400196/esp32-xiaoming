@@ -66,6 +66,11 @@ async def lifespan(app: FastAPI):
     app.mount("/firmware", StaticFiles(directory=str(firmware_dir), html=False), name="firmware")
     logger.info(f"[Static] Firmware directory mounted: /firmware -> {firmware_dir}")
 
+    # 应用商店存储目录（设备 Lua APP：data/apps/<app_id>/）
+    from src.infrastructure.routes.app_store import ensure_apps_dir
+    ensure_apps_dir()
+    logger.info("[AppStore] 应用商店存储目录已就绪")
+
     # 启动时迁移旧格式表情目录（meta 写入 DB）
     from src.infrastructure.emo_pack import migrate_old_format
     await migrate_old_format()
@@ -74,6 +79,23 @@ async def lifespan(app: FastAPI):
     if emos_dir.exists():
         app.mount("/emos", StaticFiles(directory=str(emos_dir)), name="emos")
         logger.info(f"[Static] Emotion resources mounted: /emos -> {emos_dir}")
+
+    # 后台管理界面的背景壁纸：前端用 CSS background-image 直接引用，
+    # 浏览器不会给 background 请求带 Authorization 头，所以这里必须公开可读。
+    # 文件名是随机 hex，不列目录，不算敏感数据。
+    admin_wallpaper_dir = Path(__file__).resolve().parents[2] / "data" / "admin_wallpapers"
+    admin_wallpaper_dir.mkdir(parents=True, exist_ok=True)
+    app.mount("/admin-wallpapers", StaticFiles(directory=str(admin_wallpaper_dir)),
+              name="admin-wallpapers")
+    logger.info(f"[Static] Admin wallpaper mounted: /admin-wallpapers -> {admin_wallpaper_dir}")
+
+    # 用户控制台背景壁纸（每用户一个子目录）。同理必须公开可读：
+    # CSS background-image 请求不带 Authorization，文件名是随机 hex 不可枚举。
+    user_wallpaper_dir = Path(__file__).resolve().parents[2] / "data" / "ui_wallpapers"
+    user_wallpaper_dir.mkdir(parents=True, exist_ok=True)
+    app.mount("/ui-wallpapers", StaticFiles(directory=str(user_wallpaper_dir)),
+              name="ui-wallpapers")
+    logger.info(f"[Static] User UI wallpaper mounted: /ui-wallpapers -> {user_wallpaper_dir}")
 
     try:
         from src.interfaces.gateways import create_asr_gateway
@@ -198,6 +220,12 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning(f"[Alarm] 闹钟管理器启动失败: {e}")
 
+        # Lua 触发引擎：服务端事件（微信消息/设备上线/会话开始）+ 定时器
+        # → 自动在设备上执行 Lua 脚本（规则存 DB lua_triggers 表）
+        from src.use_cases.lua_trigger import get_lua_trigger_engine
+        await get_lua_trigger_engine().start()
+        logger.info("[LuaTrigger] 触发引擎已启动")
+
         logger.info("[Services] Auxiliary services initialized")
     except Exception as e:
         logger.warning(f"[Services] Auxiliary services initialization failed: {e}")
@@ -244,6 +272,14 @@ async def lifespan(app: FastAPI):
     logger.info("=" * 60)
 
     # ── 阶段 1：停业务入口，防止新的后台任务继续产生 ──
+    # Lua 触发引擎（事件订阅 + 定时循环）先停
+    from src.use_cases.lua_trigger import get_lua_trigger_engine
+    try:
+        await get_lua_trigger_engine().stop()
+        logger.info("[Shutdown] Lua trigger engine stopped")
+    except Exception as e:
+        logger.error(f"[Shutdown] Error stopping Lua trigger engine: {e}")
+
     # 必须最先关闭微信 Bot（停止轮询），并取消所有后台任务：
     # 设备断连通知、闹钟触发等 fire-and-forget 任务如果在网关关闭后
     # 才执行，会撞上已关闭的 HTTP 客户端/TTS 报错刷屏（历史日志可见）
@@ -381,6 +417,7 @@ def create_app() -> FastAPI:
         {"name": "emos", "description": "表情包管理：表情包 CRUD、GIF 上传、设备激活表情包"},
         {"name": "growth", "description": "AI 成长系统：设备日记、用户画像、情绪历史"},
         {"name": "marketplace", "description": "云市场：开发者认证、插件上传/下载、评论、分类聚合"},
+        {"name": "app-store", "description": "应用商店：设备 Lua APP 的清单、图标、资源与管理端上传/上下架"},
         {"name": "admin", "description": "管理员后台：用户管理、设备管理、系统统计"},
         {"name": "wechat", "description": "微信集成：设备绑定配对码管理"},
     ]
@@ -782,9 +819,20 @@ def _register_routes(app: FastAPI) -> None:
     from src.infrastructure.routes.auth import router as auth_router
     app.include_router(auth_router)
 
+    # 用户个性化界面设置（每个用户自己的控制台背景壁纸）
+    from src.infrastructure.routes.user_ui import router as user_ui_router
+    app.include_router(user_ui_router)
+
     # 插件管理路由（热加载）
     from src.infrastructure.routes.plugins import router as plugins_router
     app.include_router(plugins_router)
+
+    # 设备端应用商店路由（固件同步清单 / store.lua 目录 / 文件下载，
+    # 含老固件 /api/v1/plugins/games/... 兼容路径）。
+    # 必须注册在 plugin_frontend 之前：它的 /api/v1/plugins/{name}/content/{path}
+    # 通配路由会吞掉 games 兼容路径。
+    from src.infrastructure.routes.device_store import router as device_store_router
+    app.include_router(device_store_router)
 
     # 插件前端页面路由（静态文件托管 + 页面列表 API）
     from src.infrastructure.routes.plugin_frontend import router as plugin_frontend_router
@@ -793,6 +841,14 @@ def _register_routes(app: FastAPI) -> None:
     # 云市场路由（开发者认证、插件上传/下载、评论、分类）
     from src.infrastructure.routes.marketplace import router as marketplace_router
     app.include_router(marketplace_router)
+
+    # 应用商店路由（设备 Lua APP 商店 + 管理端上传/上下架）
+    from src.infrastructure.routes.app_store import router as app_store_router
+    app.include_router(app_store_router)
+
+    # Lua 脚本在线开发（开发者页：脚本 CRUD + 发布，与 app_store 共用 data/apps）
+    from src.infrastructure.routes.lua_dev import router as lua_dev_router
+    app.include_router(lua_dev_router)
 
     # 管理员后台路由
     from src.infrastructure.routes.admin import router as admin_router
@@ -813,6 +869,14 @@ def _register_routes(app: FastAPI) -> None:
     # 天气路由（设备端天气应用取数：/sdk/weather，高德 + 体感/气压补算）
     from src.infrastructure.routes.weather import router as weather_router
     app.include_router(weather_router)
+
+    # 小智 AI 设备接入（OTA 配置 + WebSocket 会话）
+    from src.infrastructure.routes.xiaozhi import router as xiaozhi_router
+    app.include_router(xiaozhi_router)
+
+    # Lua 触发规则管理（事件/定时器自动执行设备 Lua 脚本）
+    from src.infrastructure.routes.lua_trigger import router as lua_trigger_router
+    app.include_router(lua_trigger_router)
 
 
 def get_server_ips() -> list[str]:

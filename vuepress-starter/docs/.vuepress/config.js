@@ -19,6 +19,7 @@ export default defineUserConfig({
       { text: '用户文档', link: '/guide/intro' },
       { text: '开发者文档', link: '/dev/api' },
       { text: '插件开发', link: '/plugin/plugin-dev' },
+      { text: 'Lua 开发', link: '/lua/lua-support' },
     ],
     sidebar: {
       '/guide/': [
@@ -51,6 +52,7 @@ export default defineUserConfig({
           collapsed: false,
           items: [
             { text: '操作指南', link: '/guide/app/guide' },
+            { text: '自动化规则', link: '/guide/app/automation' },
           ],
         },
       ],
@@ -61,6 +63,7 @@ export default defineUserConfig({
           items: [
             { text: 'IDF 客户端简介', link: '/dev/client/idf-intro' },
             { text: '编译固件', link: '/dev/client/idf-compile' },
+            { text: 'menuconfig 配置说明', link: '/dev/client/idf-menuconfig' },
             { text: '固件指令参考', link: '/dev/client/idf-commands' },
             { text: '切换开发板', link: '/dev/client/idf-board-switch' },
             { text: '适配自己的开发板', link: '/dev/client/idf-board-adaptation' },
@@ -96,7 +99,14 @@ export default defineUserConfig({
             { text: '插件开发教程', link: '/plugin/plugin-dev' },
             { text: '编写第一个插件', link: '/plugin/writing-first-plugin' },
             { text: '插件示例合集（可直接测试）', link: '/plugin/plugin-examples' },
+          ],
+        },
+        {
+          text: '功能进阶',
+          collapsed: false,
+          items: [
             { text: '插件 UI 开发', link: '/plugin/plugin-ui' },
+            { text: '生命周期与事件', link: '/plugin/lifecycle-events' },
           ],
         },
         {
@@ -109,13 +119,22 @@ export default defineUserConfig({
           ],
         },
         {
-          text: '插件 SDK',
+          text: 'SDK 参考',
           collapsed: false,
           items: [
             { text: '公共工具库（Plugin SDK）', link: '/plugin/plugin-sdk' },
-            { text: '设备端 Lua 能力', link: '/plugin/lua-capabilities' },
-            { text: '生命周期与事件', link: '/plugin/lifecycle-events' },
             { text: '插件沙箱机制', link: '/plugin/sandbox' },
+          ],
+        },
+      ],
+      '/lua/': [
+        {
+          text: '设备端 Lua',
+          collapsed: false,
+          items: [
+            { text: 'Lua 能力总览', link: '/lua/lua-support' },
+            { text: 'Lua 示例合集（可直接测试）', link: '/lua/lua-examples' },
+            { text: '模块 API 参考', link: '/lua/lua-capabilities' },
           ],
         },
       ],

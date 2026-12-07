@@ -38,7 +38,17 @@ endif()
 # 默认关闭；需要语音画图 / execute_lua 时在 menuconfig 打开。
 # 注意：本文件也会被 component_get_requirements 以 script 模式解析（无 CONFIG_*），
 # 因此这里直接读 sdkconfig 判断，不能使用 if(CONFIG_xxx)。
-set(_SDKCONFIG_FILE "${CMAKE_CURRENT_SOURCE_DIR}/../sdkconfig")
+# 构建目录不一定在工程内（如 -B D:/build/x）。component_get_requirements 以 script 模式
+# 包含本文件时，CMAKE_CURRENT_SOURCE_DIR / CMAKE_CURRENT_LIST_DIR 都指向「构建目录」，
+# 拼 ../sdkconfig 会读到构建目录的父目录里去。IDF 会把工程侧信息写进 SDKCONFIG 和
+# PROJECT_DIR 两个变量（script 模式下同样可用），优先用它们定位。
+if(SDKCONFIG AND IS_ABSOLUTE "${SDKCONFIG}" AND EXISTS "${SDKCONFIG}")
+    set(_SDKCONFIG_FILE "${SDKCONFIG}")
+elseif(SDKCONFIG AND EXISTS "${PROJECT_DIR}/${SDKCONFIG}")
+    set(_SDKCONFIG_FILE "${PROJECT_DIR}/${SDKCONFIG}")
+else()
+    set(_SDKCONFIG_FILE "${PROJECT_DIR}/sdkconfig")
+endif()
 file(STRINGS "${_SDKCONFIG_FILE}" _LUA_ENABLED REGEX "^CONFIG_ENABLE_LUA=y$")
 set(LUA_SRCS)
 if(_LUA_ENABLED)
@@ -69,6 +79,8 @@ if(_LUA_ENABLED)
         "lua/modules/thread_job.c"
         "lua/modules/thread_sync.c"
         "lua/modules/cap_lua_jobs.c"
+        "lua/modules/lua_module_ai.c"
+        "lua/modules/lua_module_music.c"
         ${LUA_PCNT_SRCS}
         ${EXTRA_LUA_DRIVER_SRCS}
     )
@@ -88,12 +100,32 @@ if(_PROV_BLE_ENABLED)
     list(APPEND PROV_REQUIRES bt)
 endif()
 
+# ==================== 可选功能模块（menuconfig 编译期选择）====================
+# 与 Lua 一样，这里直接读 sdkconfig，兼容 component_get_requirements 的 script 模式。
+# 注意：游戏中心/应用商店/电子书已不是编译选项，game_mode.c 与对应桌面入口
+# 始终编译（游戏与电子书本体是 Lua 应用，由应用商店安装/卸载）。
+file(STRINGS "${_SDKCONFIG_FILE}" _FEATURE_INTERCOM_ENABLED REGEX "^CONFIG_FEATURE_INTERCOM=y$")
+
+# 好友/对讲关闭时用空实现替代，并移除对应指令注册
+set(INTERCOM_SRC "intercom.c")
+set(INTERCOM_COMMAND_SRC "${CMAKE_CURRENT_SOURCE_DIR}/commands/intercom_commands.c")
+if(NOT _FEATURE_INTERCOM_ENABLED)
+    set(INTERCOM_SRC "intercom_stub.c")
+    list(REMOVE_ITEM COMMAND_SOURCES "${INTERCOM_COMMAND_SRC}")
+endif()
+
+# 可选功能对应的启动器图标（游戏/商店/电子书入口固定编译，图标固定加入）
+set(LAUNCHER_OPTIONAL_ICONS)
+if(_FEATURE_INTERCOM_ENABLED)
+    list(APPEND LAUNCHER_OPTIONAL_ICONS "assets/launcher_friend_icon.c")
+endif()
+
 idf_component_register(
     SRCS "main.c" "device_id.c" "wifi.c" "websocket.c" "audio.c" "wakeup.c"
          "provisioning.c" "captive_portal.c"
          "hardware_io.c" "network_audio.c" "ota_update.c"
          "power_manager.c"
-         "battery.c" "keys.c" "sdcard.c" "game_mode.c" "launcher.c" "intercom.c"
+         "battery.c" "keys.c" "sdcard.c" "game_mode.c" "launcher.c" "launcher_apps.c" ${INTERCOM_SRC}
          # 板级包核心（board_select.h 自动选择板型，无需手动添加板型源文件）
          "boards/board.c"
          # 板级扩展组件（extras，各板型按需挂载到 BOARD_CONFIG.extras）
@@ -106,13 +138,15 @@ idf_component_register(
          # EEUI 移植层
          "eeui_port.cpp" "gif_downloader.cpp"
          # 菜单图标位图（阿里图标库 PNG 转 LVGL RGB565A8 数组）
-         "assets/launcher_games_icon.c"
          "assets/launcher_ai_icon.c"
-         "assets/launcher_ebook_icon.c"
-         "assets/launcher_friend_icon.c"
          "assets/launcher_settings_icon.c"
-         "assets/launcher_store_icon.c"
          "assets/launcher_weather_icon.c"
+         "assets/launcher_calendar_icon.c"
+         # 游戏 / 应用商店 / 电子书入口固定编译（本体是商店安装的 Lua 应用）
+         "assets/launcher_games_icon.c"
+         "assets/launcher_store_icon.c"
+         "assets/launcher_ebook_icon.c"
+         ${LAUNCHER_OPTIONAL_ICONS}
          # 关于页抖音二维码（200x200 RGB565 不透明）
          "assets/about_qr.c"
          # 设置页（WiFi 网络 / 关于）与 WiFi 记录持久化

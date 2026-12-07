@@ -21,8 +21,13 @@
 #include "config.h"
 #include "driver/gpio.h"
 #include "eeui_port.h"
+#include "esp_heap_caps.h"
+#include "esp_image_format.h"
 #include "esp_log.h"
+#include "esp_ota_ops.h"
+#include "esp_spiffs.h"
 #include "esp_timer.h"
+#include "esp_vfs_fat.h"
 #include "esp_wifi.h"
 #include "nvs_flash.h"
 #include "freertos/FreeRTOS.h"
@@ -30,10 +35,15 @@
 #include "keys.h"
 #include "lvgl.h"
 #include "provisioning.h"
+#include "sdcard.h"
 #include "ui_theme.h"
 #include "ui_kit.h"
 #include "ui_wallpaper.h"
 #include "wifi_store.h"
+/* LVGL 自带的 QR 生成器（lv_qrcode 的底层库）。
+   不直接用 lv_qrcode：其 I1 画布在本机 RGB565 混合路径上实测不渲染（空白），
+   改为生成模块矩阵后自己填 RGB565 像素，与壁纸/about_qr 同款已验证路径。 */
+#include "../components/lvgl__lvgl/src/libs/qrcode/qrcodegen.h"
 
 static const char *TAG = "settings";
 
@@ -60,11 +70,26 @@ extern const lv_img_dsc_t about_qr;
 #define PAGE_RESET  4   /* 恢复出厂设置确认页 */
 #define PAGE_THEME  5   /* 主题配色选择页 */
 #define PAGE_WALL   6   /* 壁纸选择页 */
+#define PAGE_STORAGE 7  /* 存储/内存占用总览页 */
+#define PAGE_WXBIND 8   /* 微信绑定页：设备请求 → 服务端下发二维码 → 本地渲染 */
+
+/* 微信绑定页状态（服务端 show_wx_bind_qr / wechat_bind_success 指令驱动） */
+#define WX_BIND_IDLE     0   /* 已发请求，等二维码数据 */
+#define WX_BIND_READY    1   /* 收到配对码，渲染绑定二维码 */
+#define WX_BIND_FAIL     2   /* 插件未启用 / 服务端出错 */
+#define WX_BIND_SUCCESS  3   /* 微信端绑定完成 */
+#define WX_BIND_SCANNED  4   /* 用户已扫码，等待微信内确认 */
 
 static lv_obj_t *s_root = NULL;
 static int s_page = PAGE_MAIN;
 static int s_sel = 0;
 static int s_scroll = 0;
+
+static volatile int s_wx_bind_state = WX_BIND_IDLE;
+static char s_wx_bind_code[16] = "";
+/* 设备引导扫码登录：服务端下发的 ilink 确认 URL（纯文本），本地生成二维码 */
+static char s_wx_bind_qr[176] = "";
+static char s_wx_bind_msg[96] = "";
 
 static volatile int s_wifi_state = 0;   // 0 空闲 1 连接中 2 成功 3 失败
 static char s_wifi_msg[80] = "";
@@ -87,14 +112,16 @@ static int wifi_item_count(void)
 static int page_item_count(void)
 {
     switch (s_page) {
-    case PAGE_MAIN:  return 6;   /* WiFi / 关于 / 主题配色 / 壁纸 / 恢复出厂 / 返回 */
+    case PAGE_MAIN:  return 8;   /* WiFi / 关于 / 主题配色 / 壁纸 / 微信绑定 / 存储空间 / 恢复出厂 / 返回 */
     /* 网络列表 + 「连接新WiFi」 + 末行「返回」；无记录时用一行占位 */
     case PAGE_WIFI:  return wifi_item_count() + 2;
     case PAGE_ABOUT: return 4;   /* 版本 / 作者 / 二维码 / 返回 */
     case PAGE_QR:    return 1;   /* 预览页：BOOT 返回 */
     case PAGE_RESET: return 2;   /* 取消 / 确认恢复 */
-    case PAGE_THEME: return 4;   /* 3 套主题 + 返回 */
+    case PAGE_THEME: return UI_THEME_COUNT + 1;   /* 各套主题 + 返回 */
     case PAGE_WALL:  return ui_wallpaper_count() + 1;  /* 壁纸预设 + 返回 */
+    case PAGE_STORAGE: return 1; /* 只读页：BOOT 返回 */
+    case PAGE_WXBIND: return 1;  /* 绑定页：BOOT 返回 */
     default:         return 0;
     }
 }
@@ -138,20 +165,40 @@ static const char *page_title(void)
     case PAGE_RESET: return "恢复出厂设置";
     case PAGE_THEME: return "主题配色";
     case PAGE_WALL:  return "壁纸";
+    case PAGE_STORAGE: return "存储空间";
+    case PAGE_WXBIND: return "微信绑定";
     default:         return "设置";
     }
 }
 
-/** 头部右侧说明：只放极短的动词，长状态交给页脚，避免压住 22px 标题 */
+/** 主页面 7 项的分组（design 里 连接 / 设备 / 外观 三段） */
+static const char *main_group(int sel)
+{
+    switch (sel) {
+    case 0:  return "连接";   /* WiFi 网络 */
+    case 1:  return "信息";   /* 关于 */
+    case 2:
+    case 3:  return "外观";   /* 主题配色 / 壁纸 */
+    case 4:  return "连接";   /* 微信绑定 */
+    case 5:
+    case 6:  return "设备";   /* 存储空间 / 恢复出厂 */
+    default: return "系统";   /* 返回功能菜单 */
+    }
+}
+
+/** 头部右侧说明：主页面给当前分组，其余页只放极短动词，
+    长状态交给页脚，避免压住 22px 标题 */
 static const char *page_hint(void)
 {
     switch (s_page) {
     case PAGE_WIFI:  return "连接";
-    case PAGE_MAIN:  return "进入";
+    case PAGE_MAIN:  return main_group(s_sel);
     case PAGE_QR:    return "返回";
     case PAGE_RESET: return "确认";
     case PAGE_THEME: return "应用";
     case PAGE_WALL:  return "应用";
+    case PAGE_STORAGE: return "返回";
+    case PAGE_WXBIND: return s_wx_bind_state == WX_BIND_READY ? "扫码" : "返回";
     default:         return "查看";
     }
 }
@@ -197,13 +244,13 @@ static void row_after_chip(lv_obj_t *row, uint32_t value_color)
     if (!row || !lv_obj_is_valid(row)) return;
     lv_obj_t *title = lv_obj_get_child(row, 2);
     if (title && lv_obj_is_valid(title)) {
-        lv_obj_set_pos(title, 64, (ROW_H - 20) / 2);
-        lv_obj_set_width(title, 88);
+        lv_obj_set_pos(title, 62, (ROW_H - 20) / 2);
+        lv_obj_set_width(title, 68);
     }
     lv_obj_t *value = lv_obj_get_child(row, 3);
     if (value && lv_obj_is_valid(value)) {
-        lv_obj_set_pos(value, UIK_CONTENT_W - 74, (ROW_H - 20) / 2);
-        lv_obj_set_width(value, 64);
+        lv_obj_set_pos(value, UIK_CONTENT_W - 80, (ROW_H - 20) / 2);
+        lv_obj_set_width(value, 56);
         lv_obj_set_style_text_color(value, lv_color_hex(value_color), 0);
     }
 }
@@ -288,6 +335,130 @@ static void render_qr_page(void)
     lv_obj_align(img, LV_ALIGN_CENTER, 0, 0);
 }
 
+/* ── 微信绑定页 ─────────────────────────────────────────────
+ * 交互：设置主页点「微信绑定」→ 发 wechat_bind_request → 服务端
+ * 校验插件/登录态 → show_wx_bind_qr 下发配对码 → 本地 lv_qrcode
+ * 渲染「绑定 XXXXXX」→ 用户微信扫码复制后发给机器人完成绑定。
+ * 渲染由主循环的状态变化检测驱动（同 WiFi 状态刷新模式）。 */
+/* ── 微信绑定二维码：qrcodegen 生成矩阵 → RGB565 像素（128×128，PSRAM） ── */
+#define WX_QR_PX 128
+static uint16_t *s_wx_qr_px = NULL;        /* 首次渲染时从 PSRAM 分配，复用 */
+static lv_image_dsc_t s_wx_qr_dsc;
+static uint8_t s_qr_code[qrcodegen_BUFFER_LEN_FOR_VERSION(10)];
+static uint8_t s_qr_temp[qrcodegen_BUFFER_LEN_FOR_VERSION(10)];
+
+/** 把任意文本（确认 URL 或「绑定 XXXXXX」）渲染进 s_wx_qr_px。失败返回 false。 */
+static bool wx_qr_render(const char *content)
+{
+    if (!s_wx_qr_px) {
+        s_wx_qr_px = heap_caps_malloc((size_t)WX_QR_PX * WX_QR_PX * 2,
+                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_wx_qr_px)   /* 无 PSRAM 的板子退回内部 RAM */
+            s_wx_qr_px = heap_caps_malloc((size_t)WX_QR_PX * WX_QR_PX * 2,
+                                          MALLOC_CAP_8BIT);
+    }
+    if (!s_wx_qr_px) {
+        ESP_LOGE(TAG, "二维码像素缓冲分配失败（%d KB）", WX_QR_PX * WX_QR_PX * 2 / 1024);
+        return false;
+    }
+
+    size_t len = strlen(content);
+    if (len == 0 || len > 140) return false;
+    if (!qrcodegen_encodeText(content, s_qr_temp, s_qr_code,
+                              qrcodegen_Ecc_MEDIUM,
+                              1, 10, qrcodegen_Mask_AUTO, true)) {
+        ESP_LOGW(TAG, "二维码编码失败: len=%d", (int)len);
+        return false;
+    }
+
+    int n = qrcodegen_getSize(s_qr_code);
+    int scale = WX_QR_PX / n;
+    if (scale <= 0) return false;
+    int off = (WX_QR_PX - n * scale) / 2;
+
+    /* 白底 + 黑色模块（RGB565，本机原生字节序） */
+    for (int i = 0; i < WX_QR_PX * WX_QR_PX; i++) s_wx_qr_px[i] = 0xFFFF;
+    for (int y = 0; y < n; y++) {
+        for (int x = 0; x < n; x++) {
+            if (!qrcodegen_getModule(s_qr_code, x, y)) continue;
+            for (int sy = 0; sy < scale; sy++) {
+                uint16_t *row = s_wx_qr_px + (off + y * scale + sy) * WX_QR_PX;
+                for (int sx = 0; sx < scale; sx++) row[off + x * scale + sx] = 0x0000;
+            }
+        }
+    }
+
+    memset(&s_wx_qr_dsc, 0, sizeof(s_wx_qr_dsc));
+    s_wx_qr_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+    s_wx_qr_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+    s_wx_qr_dsc.header.w = WX_QR_PX;
+    s_wx_qr_dsc.header.h = WX_QR_PX;
+    s_wx_qr_dsc.header.stride = WX_QR_PX * 2;
+    s_wx_qr_dsc.data_size = (uint32_t)WX_QR_PX * WX_QR_PX * 2;
+    s_wx_qr_dsc.data = (const uint8_t *)s_wx_qr_px;
+    ESP_LOGI(TAG, "二维码已生成: 模块 %d, 缩放 %d", n, scale);
+    return true;
+}
+
+static void render_wx_bind_page(void)
+{
+    uik_header(s_root, page_title(), page_hint());
+
+    if (s_wx_bind_state == WX_BIND_READY) {
+        /* 二维码 128px：plate (50,62)-(190,202)，下方两行文字到屏幕底 */
+        lv_obj_t *plate = make_obj(s_root, 50, 62, 140, 140,
+                                   ui_theme_palette_of(UI_THEME_LIGHT)->card, 10);
+        lv_obj_set_style_border_width(plate, 1, 0);
+        lv_obj_set_style_border_color(plate, lv_color_hex(SET_COLOR_BORDER), 0);
+        /* 两种内容：设备引导登录 = ilink 确认 URL；配对码 = "绑定 XXXXXX" */
+        char payload[176];
+        bool qr_login = s_wx_bind_qr[0] != '\0';
+        if (qr_login) {
+            strlcpy(payload, s_wx_bind_qr, sizeof(payload));
+        } else {
+            snprintf(payload, sizeof(payload), "绑定 %s", s_wx_bind_code);
+        }
+        if (!wx_qr_render(payload)) {
+            uik_label(plate, "生成失败", SET_COLOR_DANGER,
+                      &font_puhui_16_4, 0, 56, 140, LV_TEXT_ALIGN_CENTER);
+            return;
+        }
+        lv_obj_t *img = lv_image_create(plate);
+        lv_image_set_src(img, &s_wx_qr_dsc);
+        lv_obj_center(img);
+
+        if (qr_login) {
+            uik_label(s_root, "微信扫码并确认登录", SET_COLOR_STRONG,
+                      &font_puhui_16_4, 10, 206, 220, LV_TEXT_ALIGN_CENTER);
+            uik_label(s_root, "确认后自动完成绑定", SET_COLOR_DIM,
+                      &font_puhui_16_4, 10, 224, 220, LV_TEXT_ALIGN_CENTER);
+        } else {
+            char code_line[48];
+            snprintf(code_line, sizeof(code_line), "绑定码 %s", s_wx_bind_code);
+            uik_label(s_root, code_line, SET_COLOR_STRONG,
+                      &font_puhui_16_4, 10, 206, 220, LV_TEXT_ALIGN_CENTER);
+            uik_label(s_root, "微信扫码→复制→发给机器人", SET_COLOR_DIM,
+                      &font_puhui_16_4, 10, 224, 220, LV_TEXT_ALIGN_CENTER);
+        }
+    } else if (s_wx_bind_state == WX_BIND_SCANNED) {
+        uik_label(s_root, "已扫码 ✓", SET_COLOR_SUCCESS,
+                  &font_puhui_16_4, 10, 110, 220, LV_TEXT_ALIGN_CENTER);
+        uik_label(s_root, "请在微信中确认登录", SET_COLOR_STRONG,
+                  &font_puhui_16_4, 10, 136, 220, LV_TEXT_ALIGN_CENTER);
+    } else if (s_wx_bind_state == WX_BIND_SUCCESS) {
+        uik_label(s_root, "微信已绑定 ✓", SET_COLOR_SUCCESS,
+                  &font_puhui_16_4, 10, 120, 220, LV_TEXT_ALIGN_CENTER);
+    } else if (s_wx_bind_state == WX_BIND_FAIL) {
+        uik_label(s_root, s_wx_bind_msg, SET_COLOR_DANGER,
+                  &font_puhui_16_4, 20, 100, 200, LV_TEXT_ALIGN_CENTER);
+        uik_label(s_root, "BOOT 返回", SET_COLOR_DIM,
+                  &font_puhui_16_4, 10, 180, 220, LV_TEXT_ALIGN_CENTER);
+    } else {   /* WX_BIND_IDLE：等服务端回应 */
+        uik_label(s_root, "正在获取绑定二维码...", SET_COLOR_DIM,
+                  &font_puhui_16_4, 10, 120, 220, LV_TEXT_ALIGN_CENTER);
+    }
+}
+
 static void render_wifi_page(void)
 {
     int n = wifi_store_count();
@@ -365,6 +536,122 @@ static void render_about_page(void)
     }
 }
 
+/* ==================== 存储空间页 ====================
+ * 进度条展示内部存储、运行内存、PSRAM、SD 卡四块的占用。
+ * 数据在每次进入页面时读取一次；运行内存是动态值，重进即刷新。 */
+static void fmt_capacity(char *buf, size_t len, uint64_t used, uint64_t total)
+{
+    if (total >= 1024ULL * 1024 * 1024) {
+        double used_gb = (double)used / (1024.0 * 1024.0 * 1024.0);
+        /* 64G 卡上只放了几 MB 资源时，按 GB 显示会变成 "0.0 / 62.5 GB"，
+           看着像没读出来。已用不足 0.1GB 就单独用 MB 表示。 */
+        if (used > 0 && used_gb < 0.1) {
+            snprintf(buf, len, "%.1f MB / %.1f GB",
+                     (double)used / (1024.0 * 1024.0),
+                     (double)total / (1024.0 * 1024.0 * 1024.0));
+        } else {
+            snprintf(buf, len, "%.1f / %.1f GB", used_gb,
+                     (double)total / (1024.0 * 1024.0 * 1024.0));
+        }
+    } else if (total >= 1024ULL * 1024) {
+        snprintf(buf, len, "%.1f / %.1f MB",
+                 (double)used / (1024.0 * 1024.0),
+                 (double)total / (1024.0 * 1024.0));
+    } else {
+        snprintf(buf, len, "%u / %u KB",
+                 (unsigned)(used / 1024), (unsigned)(total / 1024));
+    }
+}
+
+/** 一行容量信息：左侧名称 + 右侧数值 + 下方进度条 */
+static void add_storage_block(int y, const char *title, uint64_t used,
+                              uint64_t total, bool available,
+                              const char *missing_text)
+{
+    const ui_palette_t *pal = ui_theme_palette();
+    uik_label(s_root, title, SET_COLOR_TEXT, &font_puhui_16_4,
+              UIK_MARGIN, y, 84, LV_TEXT_ALIGN_LEFT);
+
+    char val[48];
+    int pct = 0;
+    uint32_t fill = pal->accent;
+    if (!available) {
+        snprintf(val, sizeof(val), "%s", missing_text);
+        fill = pal->dim;
+    } else {
+        fmt_capacity(val, sizeof(val), used, total);
+        pct = total ? (int)(used * 100 / total) : 0;
+        if (pct > 100) pct = 100;
+        if (pct >= 90) fill = pal->danger;
+        else if (pct >= 75) fill = pal->warn;
+    }
+    uik_label(s_root, val, SET_COLOR_DIM, &font_puhui_16_4,
+              UIK_MARGIN + 84, y, UIK_W - UIK_MARGIN * 2 - 84, LV_TEXT_ALIGN_RIGHT);
+
+    lv_obj_t *track = make_obj(s_root, UIK_MARGIN, y + 22, UIK_CONTENT_W, 8,
+                               pal->track, 4);
+    if (available && pct > 0) {
+        int w = UIK_CONTENT_W * pct / 100;
+        if (w < 4) w = 4;   /* 有占用但很小时也画一小段，避免看起来像空 */
+        make_obj(track, 0, 0, w, 8, fill, 4);
+    }
+}
+
+static void render_storage_page(void)
+{
+    /* 1) 内部存储：直接看固件分区（4.5MB / 5MB 才有意义）。
+       之前读的是 storage 分区的 SPIFFS，而设备把资源全放 SD 卡，
+       SPIFFS 天生是空的——面板上永远显示 0，看着像坏了。
+       已用长度从镜像元数据里取（只读分区头部，不校验，几十微秒）。 */
+    const esp_partition_t *run = esp_ota_get_running_partition();
+    uint64_t fw_total = run ? run->size : 0;
+    uint64_t fw_used = 0;
+    if (run) {
+        esp_image_metadata_t meta = {0};
+        esp_partition_pos_t pos = {.offset = run->address, .size = run->size};
+        if (esp_image_get_metadata(&pos, &meta) == ESP_OK) {
+            fw_used = meta.image_len;
+        }
+    }
+
+    /* 2) 运行内存：内部 RAM 堆 */
+    size_t ram_total = heap_caps_get_total_size(MALLOC_CAP_INTERNAL);
+    size_t ram_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    size_t ram_used = ram_total > ram_free ? ram_total - ram_free : 0;
+
+    /* 3) PSRAM */
+    size_t ps_total = heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
+    size_t ps_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    size_t ps_used = ps_total > ps_free ? ps_total - ps_free : 0;
+
+    /* 4) SD 卡：总容量取 CSD（FATFS 那边在 64G 卡上算出来偏小），
+       已用 = 总容量 - 剩余。fs_total 只用来兜底和打日志。 */
+    uint64_t fs_total = 0, fs_free = 0;
+    bool sd_ok = sdcard_is_mounted() &&
+                 esp_vfs_fat_info(sdcard_mount_point(), &fs_total, &fs_free) == ESP_OK;
+    uint64_t sd_total = sdcard_total_bytes();
+    if (sd_total == 0) sd_total = fs_total;
+    /* 已用优先用目录扫描的实测值：CSD 总容量和 FATFS 剩余来自两个数据源，
+       一旦 FSINFO 里的空闲簇是脏的（0），"总 - 剩余"就等于整卡，界面报满。 */
+    uint64_t sd_used = sdcard_used_bytes();
+    if (!sdcard_used_ready() && sd_ok && fs_total > fs_free) {
+        sd_used = fs_total - fs_free;
+    }
+    if (sd_used > sd_total) sd_used = 0;   /* 数据源打架时宁可显示 0，也别报满 */
+    ESP_LOGI(TAG, "存储: 固件 %llu/%llu, csd=%llu, fat total=%llu free=%llu, 扫描已用=%llu(%s)",
+             (unsigned long long)fw_used, (unsigned long long)fw_total,
+             (unsigned long long)sdcard_total_bytes(),
+             (unsigned long long)fs_total, (unsigned long long)fs_free,
+             (unsigned long long)sd_used, sdcard_used_ready() ? "就绪" : "未就绪");
+
+    add_storage_block(54,  "固件", fw_used, fw_total, fw_total > 0, "未知");
+    add_storage_block(92,  "运行内存", ram_used, ram_total, true, "");
+    add_storage_block(130, "PSRAM", ps_used, ps_total, ps_total > 0, "不可用");
+    add_storage_block(168, "SD 卡", sd_used, sd_total, sd_ok, "未插入");
+
+    uik_footer(s_root, "占用超过 90% 时进度条变红");
+}
+
 /** 壁纸页：小样 + 名称 + 「使用中」，选中即应用（不用再按确认） */
 static void render_wall_page(void)
 {
@@ -397,25 +684,43 @@ static void render_page(void)
         return;
     }
 
+    /* 存储空间：只读总览页，不参与列表选中/滚动 */
+    if (s_page == PAGE_STORAGE) {
+        uik_header(s_root, page_title(), page_hint());
+        render_storage_page();
+        lv_obj_move_foreground(s_root);
+        eeui_port_lvgl_unlock();
+        return;
+    }
+
+    /* 微信绑定：单页状态视图，不参与列表选中/滚动 */
+    if (s_page == PAGE_WXBIND) {
+        render_wx_bind_page();
+        lv_obj_move_foreground(s_root);
+        eeui_port_lvgl_unlock();
+        return;
+    }
+
     ensure_visible();
     uik_header(s_root, page_title(), page_hint());
 
     if (s_page == PAGE_MAIN) {
-        static const char *const mono[6] = {"网", "关", "色", "纸", "复", NULL};
-        static const char *const items[6] = {
-            "WiFi 网络", "关于", "主题配色", "壁纸", "恢复出厂设置", "返回功能菜单",
+        static const char *const mono[8] = {"网", "关", "色", "纸", "微", "存", "复", NULL};
+        static const char *const items[8] = {
+            "WiFi 网络", "关于", "主题配色", "壁纸", "微信绑定",
+            "存储空间", "恢复出厂设置", "返回功能菜单",
         };
-        for (int i = s_scroll; i < 6 && i < s_scroll + LIST_ROWS; i++) {
-            if (i == 5) {      /* 返回功能菜单：和其它页的返回行同一套样式 */
+        for (int i = s_scroll; i < 8 && i < s_scroll + LIST_ROWS; i++) {
+            if (i == 7) {      /* 返回功能菜单：和其它页的返回行同一套样式 */
                 add_back_row(i - s_scroll, items[i], i == s_sel);
                 continue;
             }
-            add_row(i - s_scroll, mono[i], items[i], NULL, i == s_sel, i == 4);
+            add_row(i - s_scroll, mono[i], items[i], NULL, i == s_sel, i == 6);
         }
     } else if (s_page == PAGE_THEME) {
         int cur = (int)ui_theme_current();
-        for (int i = s_scroll; i <= 3 && i < s_scroll + LIST_ROWS; i++) {
-            if (i < 3) {
+        for (int i = s_scroll; i <= UI_THEME_COUNT && i < s_scroll + LIST_ROWS; i++) {
+            if (i < UI_THEME_COUNT) {
                 add_theme_row(i - s_scroll, (ui_theme_id_t)i, s_sel == i, i == cur);
             } else {
                 add_back_row(i - s_scroll, "返回", s_sel == i);
@@ -573,14 +878,20 @@ static void ap_guide_popup_show(void)
               16, 8, 184, LV_TEXT_ALIGN_LEFT);
     make_obj(card, 16, 40, 184, 1, SET_COLOR_BORDER, 0);
 
-    uik_label(card, "1. 手机连接热点 " SET_AP_SSID, SET_COLOR_TEXT,
+    /* 热点名/网址单独成行（缩进 + 强调色）：整行文字超过内容宽 184px 会换行，
+       第二行文字会压到下一行条目上（实测表现为两行叠字） */
+    uik_label(card, "1. 手机连接热点", SET_COLOR_TEXT,
               &font_puhui_16_4, 16, 50, 184, LV_TEXT_ALIGN_LEFT);
-    uik_label(card, "2. 浏览器打开 " SET_AP_URL, SET_COLOR_TEXT,
-              &font_puhui_16_4, 16, 74, 184, LV_TEXT_ALIGN_LEFT);
+    uik_label(card, SET_AP_SSID, SET_COLOR_MINT,
+              &font_puhui_16_4, 36, 72, 164, LV_TEXT_ALIGN_LEFT);
+    uik_label(card, "2. 浏览器打开网址", SET_COLOR_TEXT,
+              &font_puhui_16_4, 16, 94, 184, LV_TEXT_ALIGN_LEFT);
+    uik_label(card, SET_AP_URL, SET_COLOR_MINT,
+              &font_puhui_16_4, 36, 116, 164, LV_TEXT_ALIGN_LEFT);
     uik_label(card, "3. 选择 WiFi 并输入密码", SET_COLOR_TEXT,
-              &font_puhui_16_4, 16, 98, 184, LV_TEXT_ALIGN_LEFT);
+              &font_puhui_16_4, 16, 138, 184, LV_TEXT_ALIGN_LEFT);
     uik_label(card, "4. 保存后设备自动重启", SET_COLOR_MINT,
-              &font_puhui_16_4, 16, 122, 184, LV_TEXT_ALIGN_LEFT);
+              &font_puhui_16_4, 16, 160, 184, LV_TEXT_ALIGN_LEFT);
 
     lv_obj_move_foreground(mask);
     s_ap_popup = mask;
@@ -719,10 +1030,21 @@ static bool confirm_selection(void)
             /* 进壁纸页顺手刷一次清单：服务端刚上传的壁纸不用重启就能看到 */
             ui_wallpaper_sync_start();
         }
-        else if (s_sel == 4) { s_page = PAGE_RESET; s_sel = 0; s_scroll = 0; }
+        else if (s_sel == 4) {                       /* 微信绑定：请求服务端下发二维码 */
+            s_wx_bind_state = WX_BIND_IDLE;
+            s_wx_bind_code[0] = '\0';
+            s_wx_bind_msg[0] = '\0';
+            websocket_send_text("{\"type\":\"instruct\",\"command_id\":\"wechat_bind_request\",\"data\":\"\"}");
+            ESP_LOGI(TAG, "微信绑定：已请求服务端下发配对码");
+            s_page = PAGE_WXBIND; s_sel = 0; s_scroll = 0;
+        }
+        else if (s_sel == 5) { s_page = PAGE_STORAGE; s_sel = 0; s_scroll = 0; }
+        else if (s_sel == 6) { s_page = PAGE_RESET; s_sel = 0; s_scroll = 0; }
         else return true;   // 返回功能菜单
+    } else if (s_page == PAGE_WXBIND) {
+        return go_back();    /* 绑定页单页，BOOT 返回主菜单 */
     } else if (s_page == PAGE_THEME) {
-        if (s_sel == 3) return go_back();   // 返回
+        if (s_sel == UI_THEME_COUNT) return go_back();   // 返回
         /* 立即切换并落 NVS，下一帧按新调色板重绘 */
         ui_theme_set((ui_theme_id_t)s_sel);
     } else if (s_page == PAGE_WALL) {
@@ -745,6 +1067,8 @@ static bool confirm_selection(void)
         else if (s_sel == 3) return go_back();              // 末行「返回」
     } else if (s_page == PAGE_QR) {
         return go_back();                                   // 放大页只有「返回」
+    } else if (s_page == PAGE_STORAGE) {
+        return go_back();                                   // 存储总览页只有「返回」
     }
     return false;
 }
@@ -754,6 +1078,52 @@ static bool go_back(void)
     if (s_page == PAGE_QR) { s_page = PAGE_ABOUT; s_sel = 3; return false; }
     if (s_page != PAGE_MAIN) { s_page = PAGE_MAIN; s_sel = 0; s_scroll = 0; return false; }
     return true;   // 退出设置
+}
+
+bool settings_mode_wx_bind_event(int event, const char *code, const char *msg)
+{
+    if (!s_active) return false;   /* 设置页没开：调用方走整屏文本兜底 */
+
+    switch (event) {
+    case WX_BIND_EV_QR:
+        s_wx_bind_state = WX_BIND_READY;
+        s_wx_bind_qr[0] = '\0';
+        strncpy(s_wx_bind_code, code ? code : "", sizeof(s_wx_bind_code) - 1);
+        s_wx_bind_code[sizeof(s_wx_bind_code) - 1] = '\0';
+        ESP_LOGI(TAG, "微信绑定：收到配对码 %s", s_wx_bind_code);
+        break;
+    case WX_BIND_EV_QR_LOGIN:
+        s_wx_bind_state = WX_BIND_READY;
+        s_wx_bind_code[0] = '\0';
+        strncpy(s_wx_bind_qr, code ? code : "", sizeof(s_wx_bind_qr) - 1);
+        s_wx_bind_qr[sizeof(s_wx_bind_qr) - 1] = '\0';
+        ESP_LOGI(TAG, "微信绑定：收到扫码登录 URL (%d 字节)", (int)strlen(s_wx_bind_qr));
+        break;
+    case WX_BIND_EV_SCANNED:
+        s_wx_bind_state = WX_BIND_SCANNED;
+        ESP_LOGI(TAG, "微信绑定：用户已扫码，等待确认");
+        break;
+    case WX_BIND_EV_FAIL:
+        s_wx_bind_state = WX_BIND_FAIL;
+        strncpy(s_wx_bind_msg, msg ? msg : "微信绑定失败", sizeof(s_wx_bind_msg) - 1);
+        s_wx_bind_msg[sizeof(s_wx_bind_msg) - 1] = '\0';
+        ESP_LOGW(TAG, "微信绑定失败: %s", s_wx_bind_msg);
+        break;
+    case WX_BIND_EV_SUCCESS:
+        s_wx_bind_state = WX_BIND_SUCCESS;
+        ESP_LOGI(TAG, "微信绑定成功");
+        break;
+    default:
+        return false;
+    }
+
+    /* 用户多半还停在绑定页等结果；在别的子页也拉回绑定页展示 */
+    if (s_page != PAGE_WXBIND) {
+        s_page = PAGE_WXBIND;
+        s_sel = 0;
+        s_scroll = 0;
+    }
+    return true;   /* 重绘由主循环的状态变化检测驱动 */
 }
 
 void settings_mode_enter(void)
@@ -866,6 +1236,16 @@ void settings_mode_enter(void)
             int wv = ui_wallpaper_ver();
             if (wv != last_wver) {
                 last_wver = wv;
+                render_page();
+            }
+        }
+
+        /* 微信绑定：服务端指令（show_wx_bind_qr / wechat_bind_success）
+           到达后重建绑定页（WS 任务里只改状态，这里负责重绘） */
+        if (s_page == PAGE_WXBIND) {
+            static int last_wx_state = -1;
+            if (s_wx_bind_state != last_wx_state) {
+                last_wx_state = s_wx_bind_state;
                 render_page();
             }
         }

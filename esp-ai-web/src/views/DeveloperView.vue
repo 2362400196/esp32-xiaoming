@@ -40,56 +40,11 @@
 
     <!-- 已是开发者 -->
     <div v-else>
-      <!-- 全屏代码编辑器（组件见 components/developer/PluginEditor.vue） -->
-      <PluginEditor v-if="codeEditor.show" :current-device="currentDevice" />
+      <!-- 全屏代码编辑器：仅在非「本地插件」标签页出现（本地插件页内嵌三栏 IDE，避免双重渲染） -->
+      <PluginEditor v-if="codeEditor.show && codeEditor.mode !== 'local-edit' && activeTab !== 'local'" :current-device="currentDevice" />
 
       <!-- 仪表盘 -->
       <div v-else class="dev-dashboard">
-        <!-- 开发者概览卡片 -->
-        <div class="overview-card glass card-in">
-          <div class="overview-left">
-            <div class="overview-avatar">
-              <span>{{ (devInfo.username || '?').charAt(0).toUpperCase() }}</span>
-            </div>
-            <div class="overview-info">
-              <h2 class="overview-name">{{ devInfo.username }}</h2>
-              <p class="overview-email">{{ devInfo.email }}</p>
-            </div>
-          </div>
-          <div class="overview-stats">
-            <div class="stat-item">
-              <span class="stat-value">{{ myPlugins.length }}</span>
-              <span class="stat-label">已发布</span>
-            </div>
-            <div class="stat-divider"></div>
-            <div class="stat-item">
-              <span class="stat-value">{{ totalDownloads }}</span>
-              <span class="stat-label">总下载</span>
-            </div>
-            <div class="stat-divider"></div>
-            <div class="stat-item">
-              <span class="stat-value">{{ customLocalPlugins.length }}</span>
-              <span class="stat-label">本地测试</span>
-            </div>
-          </div>
-          <div class="overview-actions">
-            <button class="btn-mint" @click="openCreateEditor">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-                <line x1="12" y1="5" x2="12" y2="19"/>
-                <line x1="5" y1="12" x2="19" y2="12"/>
-              </svg>
-              新建插件
-            </button>
-            <button class="btn-ghost" :disabled="devLoading" @click="enableDev">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-                <polyline points="23 4 23 10 17 10"/>
-                <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
-              </svg>
-              重新生成
-            </button>
-          </div>
-        </div>
-
         <!-- 标签页导航 -->
         <div class="tabs-nav glass card-in">
           <button class="tab-btn" :class="{ active: activeTab === 'local' }" @click="activeTab = 'local'">
@@ -105,6 +60,13 @@
             </svg>
             已发布
             <span v-if="myPlugins.length" class="tab-badge">{{ myPlugins.length }}</span>
+          </button>
+          <button class="tab-btn" :class="{ active: activeTab === 'lua' }" @click="activeTab = 'lua'">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="16 18 22 12 16 6"/>
+              <polyline points="8 6 2 12 8 18"/>
+            </svg>
+            Lua 脚本
           </button>
           <button class="tab-btn" :class="{ active: activeTab === 'upload' }" @click="activeTab = 'upload'">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
@@ -127,7 +89,8 @@
 
         <!-- 标签页内容 -->
         <div class="tab-content">
-          <LocalPluginsTab v-if="activeTab === 'local'" @go-upload="activeTab = 'upload'" />
+          <LocalPluginsTab v-if="activeTab === 'local'" :current-device="currentDevice" :devices="devices" @go-upload="activeTab = 'upload'" />
+          <LuaDevTab v-else-if="activeTab === 'lua'" :current-device="currentDevice" :devices="devices" @toast="emit('toast', $event)" />
           <PublishedPluginsTab v-else-if="activeTab === 'published'" />
           <UploadTab v-else-if="activeTab === 'upload'" />
           <LogsTab v-else-if="activeTab === 'logs'" />
@@ -146,12 +109,13 @@ import { isLoggedIn } from '../api'
 import { setToastHandler } from '../composables/useToastBridge'
 import {
   devInfo, devLoading, enableDev, loadDevInfo,
-  myPlugins, totalDownloads, formatDownloads,
+  myPlugins,
 } from '../composables/useDeveloper'
 import { customLocalPlugins, loadLocalInstalled } from '../composables/useLocalPlugins'
-import { codeEditor, openCreateEditor, onEditorShowChange } from '../composables/usePluginEditor'
+import { codeEditor } from '../composables/usePluginEditor'
 import { logView, clearLogs, stopAutoRefresh } from '../composables/usePluginLogs'
 import LocalPluginsTab from '../components/developer/LocalPluginsTab.vue'
+import LuaDevTab from '../components/developer/LuaDevTab.vue'
 import PublishedPluginsTab from '../components/developer/PublishedPluginsTab.vue'
 import UploadTab from '../components/developer/UploadTab.vue'
 import LogsTab from '../components/developer/LogsTab.vue'
@@ -163,13 +127,18 @@ const emit = defineEmits(['toast', 'editor-change'])
 
 const props = defineProps({
   currentDevice: { type: Object, default: null },
+  devices: { type: Array, default: () => [] },
 })
 
 const isLoggedInUser = computed(() => isLoggedIn())
 const activeTab = ref('local')
 
-// 编辑器开关 → 通知 App 隐藏/显示导航栏
-onEditorShowChange(v => emit('editor-change', v))
+// 编辑器开关 → 通知 App 隐藏/显示导航栏。
+// 仅在「全屏编辑器真正渲染」时隐藏导航（已发布/上传流程）；
+// 本地插件 Tab 的内嵌三栏 IDE 不再隐藏全局导航。
+const fullscreenEditorVisible = computed(() =>
+  codeEditor.value.show && codeEditor.value.mode !== 'local-edit' && activeTab.value !== 'local')
+watch(fullscreenEditorVisible, v => emit('editor-change', v), { immediate: true })
 
 // 快捷键：Esc 退出编辑器全屏；Ctrl/Cmd+L 清空日志（日志 Tab 激活时）
 function onKeydown(e) {

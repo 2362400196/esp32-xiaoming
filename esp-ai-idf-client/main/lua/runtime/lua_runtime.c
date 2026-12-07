@@ -249,6 +249,21 @@ static void lua_timeout_hook(lua_State *L, lua_Debug *ar)
     }
 }
 
+/* 顺延当前脚本的超时预算：阻塞式 C 函数（ai.ask 等）在等待前调用，
+ * 截止时间与 3s 硬限制的 start_us 同步后推，返回后钩子不会立刻误判超时。 */
+void lua_runtime_extend_deadline(lua_State *L, int64_t extra_ms)
+{
+    if (!L || extra_ms <= 0) return;
+    lua_getglobal(L, "__lua_rt_ctx");
+    lua_runtime_exec_ctx_t *ctx = (lua_runtime_exec_ctx_t *)lua_touserdata(L, -1);
+    lua_pop(L, 1);
+    if (!ctx || ctx->deadline_us == 0) return;   /* 无截止时间（游戏模式）不处理 */
+    ctx->deadline_us += extra_ms * 1000;
+    if (ctx->start_us != 0) {
+        ctx->start_us += extra_ms * 1000;
+    }
+}
+
 /* JSON → Lua table 递归推入 */
 static void push_json_value(lua_State *L, const cJSON *item)
 {

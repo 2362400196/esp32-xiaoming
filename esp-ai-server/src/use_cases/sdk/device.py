@@ -16,12 +16,13 @@ def _discard_stale_future(tool_manager, future_attr: str) -> None:
     """主动失败旧的未完成回执 Future。
 
     单槽 pending future 被新指令覆盖时，旧等待方将永远收不到结果、
-    只能干等到超时；这里在覆盖前主动给它一个失败结果，让旧调用立即返回。
+    只能干等到超时；这里在覆盖前主动给它一个失败结果，让旧调用立即返回
+    error（而非把错误文本伪装成 "ok" 的正常结果）。
     """
     old = getattr(tool_manager, future_attr, None)
     if old is not None and not old.done():
         try:
-            old.set_result("[Error] 有更新的设备指令发出，本次结果已被丢弃")
+            old.set_exception(RuntimeError("有更新的设备指令发出，本次结果已被丢弃"))
         except Exception:
             pass
     setattr(tool_manager, future_attr, None)
@@ -69,8 +70,14 @@ async def send_device_command_ack(tool_manager, command_id, data="", timeout=8.0
         return result, "ok", ""
     except asyncio.TimeoutError:
         return None, "timeout", f"设备未在 {timeout} 秒内确认指令 {command_id}"
+    except Exception as e:
+        # 被新指令覆盖的 stale future 会 set_exception 到这里
+        return None, "error", str(e)
     finally:
-        tool_manager._pending_command_ack_future = None
+        # 仅当槽位仍是自己的 future 时才清空——并发调用时先返回的一方
+        # 不能把后发起方的 pending future 一起抹掉（否则设备回执永远无法解析）
+        if getattr(tool_manager, "_pending_command_ack_future", None) is future:
+            tool_manager._pending_command_ack_future = None
 
 
 async def request_device_result(tool_manager, command_id, future_attr, timeout=8.0, data="", if_busy=None):
@@ -105,8 +112,13 @@ async def request_device_result(tool_manager, command_id, future_attr, timeout=8
         return result, "ok", ""
     except asyncio.TimeoutError:
         return None, "timeout", f"设备未在 {timeout} 秒内响应"
+    except Exception as e:
+        # 被新指令覆盖的 stale future 会 set_exception 到这里
+        return None, "error", str(e)
     finally:
-        setattr(tool_manager, future_attr, None)
+        # 仅当槽位仍是自己的 future 时才清空（并发保护，见 device_command_ack 注释）
+        if getattr(tool_manager, future_attr, None) is future:
+            setattr(tool_manager, future_attr, None)
 
 
 # ══════════════════════════════════════════════════════════════

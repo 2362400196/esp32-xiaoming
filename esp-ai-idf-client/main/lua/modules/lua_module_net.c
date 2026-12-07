@@ -16,6 +16,7 @@
  * Lua API:
  *   net.base()            -> string|nil        服务器 HTTP 根地址（无则 nil）
  *   net.online()          -> boolean           是否已连上 WiFi 且拿到 IP
+ *   net.ip()              -> string|nil        当前 IPv4 地址（未联网 nil）
  *   net.get(url)          -> string|nil, err   下载到内存（清单等小文件）
  *   net.save(url, path)   -> boolean, err      下载并写入文件（游戏/封面）
  */
@@ -51,6 +52,18 @@ static int l_net_online(lua_State *L)
 {
     char ip[16];
     lua_pushboolean(L, wifi_is_connected() && wifi_get_ip_str(ip, sizeof(ip)));
+    return 1;
+}
+
+/* net.ip() -> string|nil  当前 IPv4 地址，未联网返回 nil */
+static int l_net_ip(lua_State *L)
+{
+    char ip[16];
+    if (!wifi_is_connected() || !wifi_get_ip_str(ip, sizeof(ip))) {
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_pushstring(L, ip);
     return 1;
 }
 
@@ -113,6 +126,8 @@ int luaopen_net(lua_State *L)
     lua_setfield(L, -2, "base");
     lua_pushcfunction(L, l_net_online);
     lua_setfield(L, -2, "online");
+    lua_pushcfunction(L, l_net_ip);
+    lua_setfield(L, -2, "ip");
     lua_pushcfunction(L, l_net_get);
     lua_setfield(L, -2, "get");
     lua_pushcfunction(L, l_net_save);

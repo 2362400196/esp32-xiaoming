@@ -101,7 +101,8 @@ class TestPluginLLMGatewayBilling:
     """PluginLLMGateway.stream_chat 暴露 last_* tokens"""
 
     async def test_stream_chat_exposes_last_tokens(self, monkeypatch):
-        async def fake_call_llm_chat(messages, config, tool_manager, provider=None, usage_sink=None):
+        async def fake_call_llm_chat(messages, config, tool_manager, provider=None,
+                                     usage_sink=None, progress_hook=None):
             if usage_sink is not None:
                 usage_sink["input_tokens"] = 12
                 usage_sink["output_tokens"] = 34
@@ -119,7 +120,8 @@ class TestPluginLLMGatewayBilling:
         assert gw.last_cache_hit_tokens == 5
 
     async def test_stream_chat_no_usage_defaults_zero(self, monkeypatch):
-        async def fake_call_llm_chat(messages, config, tool_manager, provider=None, usage_sink=None):
+        async def fake_call_llm_chat(messages, config, tool_manager, provider=None,
+                                     usage_sink=None, progress_hook=None):
             yield "ok"
 
         with patch("src.interfaces.plugin_gateways.call_llm_chat", new=fake_call_llm_chat):
@@ -131,7 +133,8 @@ class TestPluginLLMGatewayBilling:
         assert gw.last_cache_hit_tokens == 0
 
     async def test_stream_chat_not_configured(self, monkeypatch):
-        async def fake_call_llm_chat(messages, config, tool_manager, provider=None, usage_sink=None):
+        async def fake_call_llm_chat(messages, config, tool_manager, provider=None,
+                                     usage_sink=None, progress_hook=None):
             yield "[LLM not configured: no LLM service plugin installed]"
 
         with patch("src.interfaces.plugin_gateways.call_llm_chat", new=fake_call_llm_chat):

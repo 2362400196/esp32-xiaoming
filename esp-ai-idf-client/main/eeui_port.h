@@ -269,6 +269,28 @@ void eeui_port_show_launcher(int selected);
 void eeui_port_hide_launcher(void);
 
 /**
+ * 桌面在前台时按最新注册表重建图标网格（格子数没变就什么都不做）。
+ * 服务端装完/卸载完应用后调用，避免屏幕上留着旧图标。
+ */
+void eeui_port_refresh_launcher(void);
+
+/**
+ * 当前桌面实际建出来的格子数（含内置入口 + 动态应用）。
+ * 菜单主循环必须用它做选择范围：refresh_launcher 可能在菜单开着的时候
+ * 重建网格（AI 会话在后台跑，菜单仍在前台），此时 launcher_apps_total_cells()
+ * 已经变了，而循环里缓存的旧值会让光标永远走不到新格子。
+ * 返回 0 表示菜单还没建出来。
+ */
+int eeui_port_launcher_cell_count(void);
+
+/**
+ * 全屏提示页（标题 + 最多两行说明），阻塞 duration_ms 后自动关闭。
+ * 桌面入口指向的脚本还没同步下来时用，避免 Lua 直接跑不存在的文件留下白屏。
+ */
+void eeui_port_show_hint(const char *title, const char *line1,
+                         const char *line2, uint32_t duration_ms);
+
+/**
  * 暂停/恢复后台 UI 刷新（表情、状态文字、字幕、电量、音量、信号、表情下载进度、音乐播放器）
  * 开机功能选择菜单和游戏模式期间置 true，避免后台任务盖住主界面。
  */
@@ -400,6 +422,18 @@ bool eeui_port_msg_popup_visible(void);
 
 /** 新消息弹窗周期性置顶 */
 void eeui_port_raise_msg_popup(void);
+
+// ==================== 切页重绘控制 ====================
+/**
+ * 暂停屏幕重绘 ms 毫秒（到时自动恢复）。
+ * 用途：切页时要「先删旧页面，再建新页面」，中间那次只有背景的刷新会让用户
+ * 看到白闪 + 整屏扫描；暂停期间面板 GRAM 保持上一帧，画面不会跳。
+ * 有超时兜底，不会永久冻屏。
+ */
+void eeui_port_paint_hold(uint32_t ms);
+
+/** 立刻恢复重绘并画出挂起的改动（新页面建好后调用） */
+void eeui_port_paint_release(void);
 
 #ifdef __cplusplus
 }

@@ -1028,3 +1028,28 @@ class TestMemorySearchKeywords:
     def test_create_pipeline_default_keywords_none(self):
         p = create_pipeline(make_mock_llm(["hi"]), make_mock_tts(), MagicMock(), MagicMock())
         assert p.memory_search_keywords is None
+
+
+class TestLLMFailureAnnouncement:
+    """LLM 连接失败必须出声，不能静默收场。
+
+    实测（2026-12-05 02:36）：用户听到"好，我这就改"后，
+    LLM 报 ``All connection attempts failed``，整轮再无声音，
+    用户无法判断是在思考还是已经挂了。
+    """
+
+    async def test_connect_error_produces_fallback_reply(self):
+        from src.use_cases.pipeline import LLM_CONNECT_FAILED_REPLY, LLM_ERROR_PREFIX
+
+        channel = MagicMock()
+        channel.send_json = AsyncMock()
+        channel.send_bytes = AsyncMock()
+        fsm = MagicMock()
+        fsm.set = AsyncMock()
+        tts = make_mock_tts([b"\x01\x02"])
+        llm = make_mock_llm([f"{LLM_ERROR_PREFIX}: All connection attempts failed"])
+
+        p = make_pipeline(llm=llm, tts=tts, channel=channel, fsm=fsm)
+        await p.run("把那个鱼改一下")
+
+        assert LLM_CONNECT_FAILED_REPLY in tts._session.synthesize_calls

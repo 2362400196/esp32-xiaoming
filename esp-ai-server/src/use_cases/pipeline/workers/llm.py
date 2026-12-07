@@ -5,7 +5,11 @@ import asyncio
 import time
 
 from src.infrastructure.logging import get_logger
-from src.use_cases.pipeline.signals import LLM_ERROR_PREFIX, STOP_PIPELINE_SENTINEL
+from src.use_cases.pipeline.signals import (
+    LLM_CONNECT_FAILED_REPLY,
+    LLM_ERROR_PREFIX,
+    STOP_PIPELINE_SENTINEL,
+)
 
 logger = get_logger(__name__)
 
@@ -37,10 +41,23 @@ class LlmWorkerMixin:
 
                 if token.startswith(LLM_ERROR_PREFIX):
                     logger.error(f"[Pipeline] LLM 错误: {token}")
+                    # 失败必须出声：用户常常刚听到"好，我这就改"就陷入无限安静，
+                    # 分不清是在思考还是已经挂了。补一句收尾，让失败可感知。
+                    if not self.cancel_event.is_set():
+                        try:
+                            await self.queues.text.put((seq_id, LLM_CONNECT_FAILED_REPLY))
+                            seq_id += 1
+                        except Exception as e:
+                            logger.warning(f"[Pipeline] 失败提示入队异常: {e}")
                     break
 
                 if not _perf["llm_first_token"]:
                     _perf["llm_first_token"] = time.time()
+
+                # 双保险心跳：网关适配器每 300ms 的 get_next 轮询里也会喂心跳，
+                # 但只要还有一个 token 到达 worker，这里再喂一次——不管中间哪一环
+                # 掉链子，只要 LLM 还在出字，pipeline 的 30s 死线就不会到期。
+                self._note_progress()
 
                 full_text += token
                 sentences = self.splitter.feed(token)

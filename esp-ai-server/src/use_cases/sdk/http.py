@@ -168,8 +168,12 @@ async def http_stream_read(stream_id: str, timeout: float = 0.5):
     if kind == "line":
         return payload, None
     if kind == "error":
+        # 出错即终结：清理 entry，避免插件不再 read 后资源滞留到 TTL
+        await http_stream_close(stream_id)
         return None, RuntimeError(payload)
-    return None, None  # done
+    # done：流已读完，立即清理（后台任务已自然结束）
+    await http_stream_close(stream_id)
+    return None, None
 
 
 async def http_stream_close(stream_id: str) -> None:

@@ -1,65 +1,81 @@
-# ==================== 配网方式选择 ====================
-choice PROV_TYPE
-    prompt "配网方式"
-    default PROV_TYPE_AP
+# =============================================================
+# 项目自定义配置（全部收纳在一个顶层菜单里，避免与 ESP-IDF
+# 标准项混在一起）。菜单名必须是纯 ASCII：Kconfig 会把它原样
+# 写进 sdkconfig 的注释行，而 esp-sr 的 movemodel.py 用系统默认
+# 编码（Windows 下是 GBK）读 sdkconfig，一旦出现 UTF-8 中文就
+# UnicodeDecodeError 直接中断构建。中文说明放各条目的 prompt/help。
+# =============================================================
+menu "XiaoMing Project Configuration"
 
-    config PROV_TYPE_BLE
-        bool "BLE 蓝牙配网 (NimBLE)"
+    # ============ 配网方式选择 ============
+    choice PROV_TYPE
+        prompt "配网方式"
+        default PROV_TYPE_AP
 
-    config PROV_TYPE_AP
-        bool "AP 热点配网"
+        config PROV_TYPE_BLE
+            bool "BLE 蓝牙配网 (NimBLE)"
 
-endchoice
+        config PROV_TYPE_AP
+            bool "AP 热点配网"
 
-# ==================== 板型选择（由 gen_boards.py 自动生成）====================
-rsource "boards/Kconfig.gen"
+    endchoice
 
-# ==================== 音频编解码器选择 ====================
-# ES8311 等编解码器作为独立配置项，与板型解耦
-# 选择后板型定义中的 es8311_cfg 引脚配置生效
-choice AUDIO_CODEC
-    prompt "音频编解码器"
-    default AUDIO_CODEC_NONE
+    # ============ 板型选择（由 gen_boards.py 自动生成）============
+    rsource "boards/Kconfig.gen"
 
-    config AUDIO_CODEC_NONE
-        bool "I2S 直连 (INMP441 + MAX98357)"
+    # ============ 音频编解码器选择 ============
+    # ES8311 等编解码器作为独立配置项，与板型解耦
+    # 选择后板型定义中的 es8311_cfg 引脚配置生效
+    choice AUDIO_CODEC
+        prompt "音频编解码器"
+        default AUDIO_CODEC_NONE
+
+        config AUDIO_CODEC_NONE
+            bool "I2S 直连 (INMP441 + MAX98357)"
+            help
+                不使用外置编解码器，麦克风和扬声器各自通过独立 I2S 总线直连。
+
+        config AUDIO_CODEC_ES8311
+            bool "ES8311 (全双工 I2S)"
+            help
+                使用 ES8311 编解码器，单 I2S 总线全双工驱动 ADC（麦克风）和 DAC（扬声器）。
+                需要板型定义中提供 es8311_cfg 引脚配置。
+
+    endchoice
+
+    # ============ 基础能力 ============
+    config ENABLE_LUA
+        bool "启用 Lua 脚本引擎（所有固件必选）"
+        default y
         help
-            不使用外置编解码器，麦克风和扬声器各自通过独立 I2S 总线直连。
+            Lua 5.4 解释器与全部 lua 模块（LVGL/GPIO/HTTP/线程等）是所有固件的
+            基础能力，游戏、电子书、应用商店、语音画图都依赖它，默认且建议保持开启。
 
-    config AUDIO_CODEC_ES8311
-        bool "ES8311 (全双工 I2S)"
+    # ============ 可选功能 ============
+    # 注意：
+    # - 游戏/应用商店/电子书入口不是编译选项 —— 它们是 Lua 应用，内容由服务端
+    #   应用商店安装/卸载，入口（游戏菜单、商店、电子书阅读器）始终编译进固件。
+    # - environmental_sensor 的 DHT 后端也不再是编译选项 —— 始终编译，Lua 脚本
+    #   运行时用不用由代码决定（不调用 new({type="dht"}) 即零开销）。
+    # 这里只保留真正影响 Flash/RAM 占用的硬件能力开关。
+    config FEATURE_INTERCOM
+        bool "好友 / 语音对讲"
+        default y
         help
-            使用 ES8311 编解码器，单 I2S 总线全双工驱动 ADC（麦克风）和 DAC（扬声器）。
-            需要板型定义中提供 es8311_cfg 引脚配置。
+            关闭后不编译 intercom.c（好友列表、来电弹窗、全双工对讲），
+            可显著减小 Flash 与内部 RAM 占用；相关 WebSocket 信令自动忽略。
 
-endchoice
+    # ============ 日志级别 ============
+    choice LOG_LEVEL_CHOICE
+        prompt "日志级别"
+        default LOG_LEVEL_PRODUCTION
 
-# ==================== 功能裁剪 ====================
-config ENABLE_LUA
-    bool "启用 Lua 脚本引擎（语音画图 / execute_lua）"
-    default n
-    help
-        开启后编译 Lua 5.4 解释器与全部 lua 模块（LVGL/GPIO/HTTP/线程等），
-        设备可执行服务端 device_control 插件下发的 execute_lua 指令实现画图。
-        关闭可显著减小固件体积；关闭后 execute_lua/stop_lua 指令不可用。
+        config LOG_LEVEL_PRODUCTION
+            bool "生产模式 (仅 Warning + Error)"
 
-# ==================== 环境传感器（environmental_sensor Lua 模块）====================
-config LUA_MODULE_ENVIRONMENTAL_SENSOR_BACKEND_DHT
-    bool "DHT11/DHT22 温湿度传感器 (GPIO 单总线)"
-    default y
-    help
-        启用 environmental_sensor Lua 模块的 DHT 后端，通过 GPIO 单总线读取
-        DHT11/DHT22/AM2301/SI7021 温湿度数据。依赖 esp-dht 驱动组件。
+        config LOG_LEVEL_DEBUG
+            bool "调试模式 (全部输出)"
 
-# ==================== 日志级别 ====================
-choice LOG_LEVEL_CHOICE
-    prompt "日志级别"
-    default LOG_LEVEL_PRODUCTION
+    endchoice
 
-    config LOG_LEVEL_PRODUCTION
-        bool "生产模式 (仅 Warning + Error)"
-
-    config LOG_LEVEL_DEBUG
-        bool "调试模式 (全部输出)"
-
-endchoice
+endmenu

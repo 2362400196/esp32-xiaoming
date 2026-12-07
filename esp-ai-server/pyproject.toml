@@ -20,6 +20,7 @@ dependencies = [
     "prometheus-fastapi-instrumentator>=7.0",
     "pillow>=12.2.0",
     "packaging>=26.2",
+    "pyogg==0.6.14a1",
     "sqlalchemy>=2.0.0",
     "aiosqlite>=0.20.0",
     "passlib>=1.7.4",

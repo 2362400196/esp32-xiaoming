@@ -18,6 +18,17 @@ from src.use_cases.pipeline import llm_stream_error_token
 logger = get_logger(__name__)
 
 MAX_TOOL_ROUNDS = 10
+
+# 耗时超过 2 秒、执行期间 pipeline 完全静默的工具 → 过渡语。
+# 这类工具（现场写 Lua 应用、装游戏）要跑多次设备往返，期间一条音频都不推，
+# 用户听不到任何声音就会以为设备死机。模型自己没开口时由网关补一句。
+# 注意不能改用 speaker.speak_direct 硬推音频：设备端在麦克风录音时会把
+# play_audio 直接丢弃，且 tts_task_id 与 pipeline 撞号会被当成同一段的分片。
+_SLOW_TOOL_HINTS = {
+    "make_app": "好，稍等一下，我马上给你做。",
+    "install_games": "好，我这就给你装，稍等一下。",
+    "install_ebooks": "好，我这就把书传上去，稍等一下。",
+}
 LLM_MAX_RETRIES = 3
 LLM_RETRY_DELAY = 1.5
 # 单次请求超时：流式对话最长也要在 2 分钟内判定失败（SDK 默认 600s 太长，会拖死会话）
@@ -40,6 +51,11 @@ class OpenAILLMGateway:
         self.temperature = (config or {}).get("temperature", 0.7)
         self.max_tokens = (config or {}).get("max_tokens", 2000)
 
+        # 进度心跳回调：pipeline 启动时挂进来，流式循环每收到一个 chunk 就调一次。
+        # 工具调用参数的流式分片不产出文本，没有这个信号时 pipeline 只看得到"没音频"，
+        # 长代码生成会被 30s 超时误杀。
+        self._progress_hook = None
+
         self.client = None
         if self.api_key:
             self.client = AsyncOpenAI(
@@ -48,6 +64,20 @@ class OpenAILLMGateway:
                 timeout=LLM_REQUEST_TIMEOUT,
                 max_retries=0,  # 重试由 _retry 统一处理，避免 openai SDK 默认 2 次叠加
             )
+
+    def set_progress_hook(self, fn) -> None:
+        """注册进度心跳回调（由 ConversationPipeline 在 run() 时挂载）。"""
+        self._progress_hook = fn
+
+    def _tick(self) -> None:
+        """刷新一次进度心跳。回调异常绝不影响主流程。"""
+        _fn = self._progress_hook
+        if _fn is None:
+            return
+        try:
+            _fn()
+        except Exception:
+            pass
 
     async def aclose(self) -> None:
         """关闭底层 HTTP 客户端（释放 SSL 连接）。
@@ -226,9 +256,13 @@ class OpenAILLMGateway:
                     reasoning_content = ""
                     raw_tool_calls: dict[int, dict] = {}
                     _tool_call_feedback_sent = False  # 标记是否已发送工具调用反馈
+                    _early_hint_sent = False  # 慢工具的过渡语是否已提前播过
 
                     logger.info("[OpenAI LLM Pipeline streaming output started]")
                     async for chunk in response:
+                        # 进度心跳：工具调用参数是流式分片过来的，这一路不产出任何文本，
+                        # 外面只看得到"没有音频"。必须在这里报进度，否则长代码生成会被超时杀掉。
+                        self._tick()
                         # 计费：usage 通常出现在空 choices 的末尾 chunk，需先于 delta 判空捕获
                         if hasattr(chunk, "usage") and chunk.usage:
                             total_tokens += (chunk.usage.completion_tokens or 0)
@@ -243,6 +277,22 @@ class OpenAILLMGateway:
                             reasoning_content += delta.reasoning_content
 
                         if delta.tool_calls:
+                            # 慢工具的第一帧就开口：函数名在首个分片里就有了，不必等参数流完。
+                            # 现场生成一个游戏，参数（整段 Lua）要流 20s 以上，等流完再播等于
+                            # 用户先听 20 秒静音——这就是"以为设备卡死"的来源。
+                            if not _early_hint_sent:
+                                for _tc in delta.tool_calls:
+                                    _fn = getattr(getattr(_tc, "function", None), "name", None)
+                                    _hint = _SLOW_TOOL_HINTS.get(_fn) if _fn else None
+                                    if _hint:
+                                        _early_hint_sent = True
+                                        if not full_text.strip():
+                                            full_text += _hint
+                                            yield _hint
+                                            logger.info(
+                                                f"[OpenAI LLM] 慢工具 {_fn} 开始生成参数，已提前播报过渡语")
+                                        break
+
                             # 首次检测到工具调用时立即发送反馈
                             # 用 on_tool_status 指令，绝不碰 on_llm_cb/tts_duration，避免干扰 TTS 文字同步
                             if not _tool_call_feedback_sent and self.tool_manager and self.tool_manager.channel:
@@ -324,6 +374,20 @@ class OpenAILLMGateway:
                     # 工具调用前发送反馈
                     # 用 on_tool_status 指令，绝不碰 on_llm_cb/tts_duration，避免干扰 TTS 文字同步
                     _tool_names = [tc["function_name"] for tc in raw_tool_calls.values()]
+
+                    # 慢工具执行前先安抚用户：模型自己没说"稍等"时才补，
+                    # 补的内容走正常 TTS 队列（yield 给 pipeline 分句合成），
+                    # 与最终回复是同一条通道，不会和设备播放状态机打架。
+                    if not full_text.strip() and not _early_hint_sent:
+                        for _tn in _tool_names:
+                            _hint = _SLOW_TOOL_HINTS.get(_tn)
+                            if _hint:
+                                full_text += _hint
+                                yield _hint
+                                logger.info(
+                                    f"[OpenAI LLM] 慢工具 {_tn} 执行前注入过渡语: {_hint}")
+                                break
+
                     if self.tool_manager and self.tool_manager.channel:
                         try:
                             _feedback = f"正在执行: {', '.join(_tool_names)}..."
@@ -349,6 +413,8 @@ class OpenAILLMGateway:
                             logger.info(f"[OpenAI LLM] Tool {tc_data['function_name']} already failed, skipping retry")
                             tool_result = "This operation was already attempted but the service is unavailable, please inform the user that this operation cannot be completed and do not try calling this tool again"
                         elif self.tool_manager:
+                            # 工具执行期间没有任何 chunk 进来，心跳要手动续上
+                            self._tick()
                             try:
                                 tool_result = await self.tool_manager.call_tool(tc_data["function_name"], func_args)
                             except StopPipeline:
@@ -364,6 +430,7 @@ class OpenAILLMGateway:
                         if "unavailable" in str(tool_result) or "failed" in str(tool_result) or "暂不可用" in str(tool_result) or "失败" in str(tool_result):
                             failed_tool_calls.add(tool_key)
 
+                        self._tick()
                         logger.info(f"[OpenAI LLM] Tool {tc_data['function_name']} returned: {str(tool_result)[:200]}")
                         messages.append(
                             {

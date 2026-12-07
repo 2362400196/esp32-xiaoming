@@ -172,12 +172,109 @@ def _get_relevant_tools_param(tool_manager, user_text: str = ""):
     return schemas if schemas else None
 
 
+# 耗时很长、执行期间完全没有语音输出的工具 → 过渡语。
+# 这类工具（现场写 Lua 应用、装游戏/电子书）要跑多次设备往返，或者参数本身
+# 就要流式生成十几二十秒，用户听不到任何声音就会以为设备死机。
+# 不能改用 speaker.speak_direct 硬推音频：设备端在麦克风录音时会把 play_audio
+# 直接丢弃，且 tts_task_id 与 pipeline 撞号会被当成同一段 TTS 的分片。
+# 正确做法是 yield 一句文本，走正常 TTS 队列（与最终回复同一条通道）。
+_SLOW_TOOL_HINTS = {
+    "make_app": "好，稍等一下，我马上给你做。",
+    "install_games": "好，我这就给你装，稍等一下。",
+    "install_ebooks": "好，我这就把书传上去，稍等一下。",
+}
+
+# "写应用/做游戏"这类请求的意图识别。
+# 为什么需要它：模型在生成一整段函数调用（含 4KB Lua）之前会长时间不出任何
+# token——实测首 token 21.5 秒，这段时间连 tool_name 都拿不到，等它到了再播
+# 过渡语，用户已经听了 20 秒静音（"它半天才回我一句稍等"就是这么来的）。
+# 所以在真正发请求之前先用关键词做一次廉价判断，命中就立刻开口。
+_BUILD_VERBS = ("写", "做", "开发", "实现", "弄", "搞", "整")
+_BUILD_OBJECTS = ("游戏", "应用", "小程序", "app", "App", "APP", "脚本", "工具", "软件",
+                  "记账", "计算器", "时钟", "番茄钟", "天气", "画板", "贪吃蛇", "俄罗斯")
+# 带这些词的更可能是"问怎么做"而不是"让我做"
+_QUESTION_WORDS = ("怎么", "如何", "什么", "为什么", "能不能", "可以吗", "是不是", "？", "?")
+
+# 对"刚装好的应用"提修改意见时的说法。这类话往往一个 _BUILD_VERBS 都不含
+# （实测："你这个鱼都是用圆圈代替的一点都不像，给我画一个差不多像的鱼"），
+# 于是模型又要闷头写十几秒，用户干等——和第一次"写个游戏"的毛病一模一样。
+_EDIT_HINTS = ("改", "修改", "重做", "重新", "换一版", "换个", "优化", "调整",
+               "不满意", "不像", "不好看", "太丑", "加上", "加个", "加一个",
+               "添加", "去掉", "再来一版", "画一个", "画个", "再画", "画得",
+               "画成", "像一点")
+# "改天再聊""改主意"不是在改应用，别被单个"改"字带偏
+_EDIT_NEGATIVE = ("改天", "改主意", "改口")
+# 会话里出现过这些词，才认为"有可改的应用"在上下文里
+_APP_CONTEXT_WORDS = ("装好了", "桌面上", "应用", "小游戏", "脚本", "做了一版",
+                      "重写", "改好", "点开")
+
+# ══ AI 判断层（可靠兜底，关键词层只是提速优化） ══
+# 模型第 1 轮就主动调用这些工具 = AI 自己认定了"做/改/删/查应用"的意图。
+# 这比任何关键词表都准：像"那个赛车游戏敌方的车是凭空出来的"这种一个动词
+# 都不含的说法，_BUILD_VERBS/_EDIT_HINTS 全漏，但模型照样先调
+# read_app_guide + list_my_apps——tool_calls 就是它的判断结果，白拿。
+_APP_INTENT_TOOLS = {
+    "make_app", "read_app_guide", "list_my_apps", "remove_app",
+    "install_games", "install_ebooks",
+}
+
+
+def _history_mentions_app(messages) -> bool:
+    """最近几轮对话里提到过应用/桌面，才把"改一下"当成修改应用的意图。
+
+    必须跳过 system：系统提示词里全是"应用/工具/技能"这类词，算进来的话
+    这个门槛等于没有，用户随口一句"改天再聊"都会被当成要改应用。
+    """
+    if not isinstance(messages, list):
+        return False
+    for m in messages[-8:]:
+        if not isinstance(m, dict) or m.get("role") == "system":
+            continue
+        c = str(m.get("content") or "")
+        if any(w in c for w in _APP_CONTEXT_WORDS):
+            return True
+    return False
+
+
+def _looks_like_app_edit(text: str, messages) -> bool:
+    """用户是不是在对已装好的应用提修改意见（改哪儿/不满意/重画）。
+
+    疑问词只排"怎么/如何/为什么"这类真提问：改应用的请求常带"能不能"
+    （"能不能把鱼画得像一点"），那个不能当疑问句排掉。
+    """
+    t = (text or "").strip()
+    if not t or len(t) > 60:
+        return False
+    if any(q in t for q in ("怎么", "如何", "为什么", "什么", "？", "?")):
+        return False
+    if any(n in t for n in _EDIT_NEGATIVE):
+        return False
+    if not any(h in t for h in _EDIT_HINTS):
+        return False
+    return _history_mentions_app(messages)
+
+
+def _looks_like_build_request(text: str) -> bool:
+    """粗略判断用户是不是在要求"现场做个应用/游戏"。
+
+    只用来决定要不要提前说一句"我马上给你做"，判错也就是多说一句客套话，
+    代价很低；漏判则要用户干等 20 秒，代价高得多。
+    """
+    t = (text or "").strip()
+    if not t or len(t) > 60:
+        return False
+    if any(q in t for q in _QUESTION_WORDS):
+        return False
+    return any(v in t for v in _BUILD_VERBS) and any(o in t for o in _BUILD_OBJECTS)
+
+
 async def call_llm_chat(
     messages: list[dict],
     config: dict | None = None,
     tool_manager=None,
     provider: str | None = None,
     usage_sink: dict | None = None,
+    progress_hook=None,
 ) -> AsyncIterator[str]:
     """通过 LLM 服务插件流式调用对话，逐 token 产出（含工具调用链）。
 
@@ -188,6 +285,8 @@ async def call_llm_chat(
         provider: 指定 Provider 名称，为 None 时用第一个注册的
         usage_sink: 计费用可变字典；流结束后写入本轮累计的
             input_tokens / output_tokens / cache_hit_tokens
+        progress_hook: 进度心跳回调。每次拿到插件返回（哪怕空 token）都调一次，
+            让 pipeline 知道"还在推进"，避免长工具调用被 30s 硬超时误杀
 
     Yields:
         逐 token 文本
@@ -206,20 +305,110 @@ async def call_llm_chat(
 
     round_num = 0
     failed_tool_calls: set = set()
+    # 整轮只安抚一次：多轮工具调用 / 校验失败重试时反复说"我这就做"很吵
+    _hint_spoken = False
+    # 上一次真正"出声"的时间（过渡语或正文 token 都算）。补播靠它判断静默多久，
+    # 不能靠 _last_hint_ts：插件只提前报一次 tool_name，之后 20 秒参数流里
+    # 一个信号都没有，挂在 tool_name 分支上的补播永远不会触发。
+    # 初始化为"现在"而不是 0：如果初始化为 0，本轮一句都没说过时
+    # （例如"继续"没命中任何过渡语），get_next 的补播条件 `_last_speak_ts > 0`
+    # 永远为假——模型思考 30 秒一个字不出，用户听到的就是纯死寂
+    # （2026-12-05 05:13「继续」轮实测：30s 零输出零补播被超时砍掉）。
+    _last_speak_ts = time.monotonic()
+    # 补一句"还在写"的机会：每次静默 12 秒消耗一次，整轮最多 3 次。
+    # 不能只给 1 次——多轮工具调用会有好几段长静默（模型思考 + 写文件 + 再思考）。
+    _nudge_left = 3
+    # 是否处于"工具参数正在流式生成"状态（插件报过 tool_name 即置位）
+    _in_tool_gen = False
+
+    def _tick() -> None:
+        if progress_hook is None:
+            return
+        try:
+            progress_hook()
+        except Exception:
+            pass
+
+    def _make_hint(tool_name: str) -> str:
+        """取出过渡语并标记已说过；没命中或已说过返回空串。"""
+        nonlocal _hint_spoken, _last_speak_ts
+        if _hint_spoken:
+            return ""
+        hint = _SLOW_TOOL_HINTS.get(tool_name or "")
+        if not hint:
+            return ""
+        _hint_spoken = True
+        _last_speak_ts = time.monotonic()
+        return hint
     # 计费：跨所有工具轮次累计 tokens（usage_sink 由 PluginLLMGateway 传入）
     total_input_tokens = 0
     total_output_tokens = 0
     total_cache_hit_tokens = 0
 
+    # 抢在模型首 token 之前开口：写应用/做游戏这类请求，模型要先"想"出整段
+    # Lua 才会吐出第一个字节（实测 21 秒），期间 tool_name 都没有。命中意图就
+    # 先播过渡语，用户 1 秒内就能听到"我马上给你做"。
+    # 改应用同理：用户说"改一下/不像/重做"时模型也是先重写整段 Lua，
+    # 一样会静默十几秒，所以用一套更宽的修改意图判断。
+    if _looks_like_build_request(user_text):
+        _early = _SLOW_TOOL_HINTS.get("make_app", "")
+        if _early:
+            _hint_spoken = True
+            _last_speak_ts = time.monotonic()
+            logger.info("[PluginLLM] 意图为「现场做应用」，模型出字前先播报过渡语")
+            yield _early
+    elif _looks_like_app_edit(user_text, messages):
+        _hint_spoken = True
+        _last_speak_ts = time.monotonic()
+        logger.info("[PluginLLM] 意图为「修改已有应用」，模型出字前先播报过渡语")
+        yield "好，稍等一下，我马上弄。"
+
     while round_num < MAX_TOOL_ROUNDS:
         round_num += 1
 
         # 1. 开始对话（支持沙箱和内置两种模式）
-        result = await _call_plugin_tool(
+        #
+        # 思考模式模型（deepseek-v4 等）出首字节前要先"想"完整轮回复，实测
+        # TTFT 25~31s。这段等待里 get_next 还没开始轮询，没有任何心跳，
+        # pipeline 的 30s 死线一到就整轮砍掉——用户听到"好，稍等一下"后再无
+        # 下文（2026-12-05 03:10/03:28 两次修改请求实测就是这么死的）。
+        # 所以这里不能直接 await：每 2s 醒来喂一次心跳，静默超 12s 补一句。
+        _start_task = asyncio.ensure_future(_call_plugin_tool(
             plugin_name, "start_chat",
             {"messages": messages, "config": config or {}},
             tool_manager,
-        )
+        ))
+        _sc_t0 = time.monotonic()
+        _sc_wakes = 0
+        logger.info(f"[PluginLLM] 第 {round_num} 轮 start_chat 开始（等待循环进入）")
+        # 2026-12-05 15:47 生产实测：asyncio.wait({task}, timeout=2.0) 在真实
+        # 服务进程里 30s 一次都没醒（Keepalive 每 10s 正常打点，事件循环无恙），
+        # 而同进程 tts.py 的 wait_for+shield 模式每秒都在醒。改用同一模式。
+        while not _start_task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(_start_task), timeout=2.0)
+            except asyncio.TimeoutError:
+                pass
+            _sc_wakes += 1
+            _tick()
+            # 插桩：等待循环每 10s 报一次到。2026-12-05 13:37/13:38 两轮生产
+            # 事故中这段循环 30s 内零补播零心跳，与单测/复现行为矛盾，
+            # 必须靠这条日志分辨"循环没跑"还是"跑了但信号没送到"。
+            if (not _start_task.done() and _sc_wakes % 5 == 0):
+                logger.info(
+                    f"[PluginLLM] start_chat 等待中: 已醒 {_sc_wakes} 次"
+                    f"/{time.monotonic() - _sc_t0:.0f}s, nudge_left={_nudge_left}"
+                )
+            if (not _start_task.done()
+                    and _nudge_left > 0
+                    and (time.monotonic() - _last_speak_ts) > 12.0):
+                _nudge_left -= 1
+                _last_speak_ts = time.monotonic()
+                _nudge = "还在写，稍等一下。"
+                full_text += _nudge
+                yield _nudge
+                logger.info("[PluginLLM] start_chat 等待超 12 秒，补播一次等待提示")
+        result = _start_task.result()
         if result is None:
             yield f"{LLM_ERROR_PREFIX}: LLM not configured (plugin not loaded)"
             return
@@ -228,8 +417,36 @@ async def call_llm_chat(
         except (json.JSONDecodeError, TypeError):
             parsed = {}
         if isinstance(parsed, dict) and parsed.get("error"):
-            yield llm_stream_error_token(parsed["error"])
-            return
+            err_text = str(parsed["error"])
+            # DeepSeek 思考模式校验：回传带 tool_calls 的 assistant 消息必须带
+            # reasoning_content。旧会话历史里没有时，补空字符串重试一次
+            # （实测空字符串可通过校验），而不是直接把整轮判死。
+            if "reasoning_content" in err_text.lower():
+                _patched = False
+                for _m in messages:
+                    if _m.get("role") == "assistant" and _m.get("tool_calls") \
+                            and not _m.get("reasoning_content"):
+                        _m["reasoning_content"] = ""
+                        _patched = True
+                if _patched:
+                    logger.warning("[PluginLLM] 供应商要求回传 reasoning_content，已补空字符串重试")
+                    _retry = await _call_plugin_tool(
+                        plugin_name, "start_chat",
+                        {"messages": messages, "config": config or {}},
+                        tool_manager,
+                    )
+                    _retry_parsed = None
+                    try:
+                        _retry_parsed = json.loads(_retry) if isinstance(_retry, str) else _retry
+                    except (json.JSONDecodeError, TypeError):
+                        pass
+                    if isinstance(_retry_parsed, dict) and _retry_parsed.get("chat_id"):
+                        parsed = _retry_parsed
+                        err_text = ""
+                        logger.info("[PluginLLM] 补 reasoning_content 后重试成功")
+            if err_text:
+                yield llm_stream_error_token(err_text)
+                return
         # 如果 result 是字符串但非 JSON（如沙箱崩溃错误），记录真实错误
         if isinstance(result, str) and not isinstance(parsed, dict):
             logger.error(f"[PluginLLM] LLM 插件返回非 JSON 错误: {result[:200]}")
@@ -243,6 +460,8 @@ async def call_llm_chat(
 
         full_text = ""
         raw_tool_calls: dict[int, dict] = {}
+        # 本轮模型输出的思考内容（thinking 模式），随 tool_calls 一起回传
+        _last_reasoning = ""
         # 2. 轮询获取结果
         try:
             while True:
@@ -251,6 +470,10 @@ async def call_llm_chat(
                     {"chat_id": chat_id},
                     tool_manager,
                 )
+                # 心跳：插件每 300ms 就会返回一次（无新内容时 token 为空），
+                # 这正是"还在生成"的信号。工具调用参数流式生成期间一个 token
+                # 都没有，不在这里报进度的话 pipeline 会以为卡死。
+                _tick()
                 try:
                     chunk_parsed = json.loads(chunk) if isinstance(chunk, str) else chunk
                 except (json.JSONDecodeError, TypeError):
@@ -259,9 +482,37 @@ async def call_llm_chat(
                     if chunk_parsed.get("error"):
                         yield llm_stream_error_token(chunk_parsed["error"])
                         break
+                    # 工具调用参数正在流式生成：插件在第一个分片就把函数名报上来了，
+                    # 这里立刻开口。等 finish_reason 才说等于让用户先听 20 秒静音
+                    # ——"它一直卡着不说话"就是这么来的。
+                    _early_tool = chunk_parsed.get("tool_name")
+                    if _early_tool:
+                        _in_tool_gen = True
+                        if not full_text.strip():
+                            _h = _make_hint(_early_tool)
+                            if _h:
+                                full_text += _h
+                                yield _h
+                                logger.info(
+                                    f"[PluginLLM] 检测到 {_early_tool} 正在生成参数，已提前播报过渡语")
+
+                    # 静默超过 12 秒补一句，免得用户以为死机。
+                    # 不要求之前说过话：模型在"想"整段 Lua 时一个字节都不出，
+                    # 这段时间连 tool_name 都没有（实测 21 秒），照样是死寂。
+                    # 一直在吐字的正常长回复不会触发。
+                    if (_nudge_left > 0
+                            and (time.monotonic() - _last_speak_ts) > 12.0):
+                        _nudge_left -= 1
+                        _last_speak_ts = time.monotonic()
+                        _nudge = "还在写，稍等一下。"
+                        full_text += _nudge
+                        yield _nudge
+                        logger.info("[PluginLLM] 静默超过 12 秒，补播一次等待提示")
+
                     token = chunk_parsed.get("token", "")
                     if token:
                         full_text += token
+                        _last_speak_ts = time.monotonic()
                         yield token
                     # 收集工具调用（插件按 index 分片累积后一次性返回）。
                     # 注意：插件在 finish_reason 时一次性返回 tool_calls + done=True，
@@ -269,6 +520,13 @@ async def call_llm_chat(
                     for tc in chunk_parsed.get("tool_calls") or []:
                         idx = tc.get("index", len(raw_tool_calls))
                         raw_tool_calls[idx] = tc
+                    # 思考模式模型（deepseek-v4 等）会把这轮的思考过程放在
+                    # reasoning_content 里；回传 tool_calls 时必须原样带回，
+                    # 否则下一轮 start_chat 会被供应商以 400 拒绝
+                    # （"The reasoning_content in the thinking mode must be passed back"）。
+                    _rc = chunk_parsed.get("reasoning_content")
+                    if _rc:
+                        _last_reasoning = str(_rc)
                     if chunk_parsed.get("done"):
                         # 计费：累加本轮 usage（插件在流结束时返回 usage）
                         _usage = chunk_parsed.get("usage") or {}
@@ -291,6 +549,36 @@ async def call_llm_chat(
 
         if not raw_tool_calls:
             break
+
+        # 过渡语兜底（两层，都在工具执行/下一轮请求前开口）：
+        # ① 慢工具直呼其名 → 各自的专用过渡语（换非 OpenAI 插件没提前报
+        #    tool_name 时也覆盖）。
+        # ② AI 判断：模型本轮主动调了应用工厂的任何工具（读指南/查列表/改/删
+        #    /装）。tool_calls 本身就是 AI 对用户意图的判断，比关键词表准——
+        #    "敌方的车是凭空出来的"这种说法关键词全漏，但模型照样先调
+        #    read_app_guide。等 make_app 参数分片才开口等于让用户先干等
+        #    模型想 38 秒（2026-12-05 08:00 实测），所以在这里就 yield。
+        if not _hint_spoken and not full_text.strip():
+            _hint_done = False
+            for _tc in raw_tool_calls.values():
+                _h = _make_hint(_tc.get("function_name", ""))
+                if _h:
+                    full_text += _h
+                    yield _h
+                    logger.info(f"[PluginLLM] 工具执行前补播过渡语: {_h}")
+                    _hint_done = True
+                    break
+            if not _hint_done and any(
+                    tc.get("function_name") in _APP_INTENT_TOOLS
+                    for tc in raw_tool_calls.values()):
+                _hint_spoken = True
+                _last_speak_ts = time.monotonic()
+                _ai_hint = "好，稍等一下，我马上弄。"
+                full_text += _ai_hint
+                yield _ai_hint
+                logger.info(
+                    "[PluginLLM] AI 意图判断命中（模型主动调了应用工厂工具），"
+                    f"补播过渡语，工具: {[tc.get('function_name') for tc in raw_tool_calls.values()]}")
 
         # 工具调用前发送即时反馈（设备端显示"正在处理中"）
         if tool_manager and getattr(tool_manager, "channel", None):
@@ -321,6 +609,11 @@ async def call_llm_chat(
                 for tc in raw_tool_calls.values()
             ],
         }
+        # DeepSeek 思考模式硬性要求：tool_calls 轮必须回传 reasoning_content
+        # （空字符串也行）。没有这一条，下一轮 start_chat 直接 400，
+        # 整个"多轮工具调用"流程就断了。
+        if _last_reasoning:
+            assistant_msg["reasoning_content"] = _last_reasoning
         messages.append(assistant_msg)
 
         # 5. 执行工具，结果追加为 tool 消息
@@ -330,6 +623,8 @@ async def call_llm_chat(
             except json.JSONDecodeError:
                 func_args = {}
 
+            # 工具执行期间没有任何插件返回，心跳要手动续上
+            _tick()
             logger.info(f"[PluginLLM] Calling tool: {tc_data['function_name']}({func_args})")
 
             tool_key = (tc_data["function_name"], json.dumps(func_args, sort_keys=True, ensure_ascii=False))
@@ -337,6 +632,20 @@ async def call_llm_chat(
                 tool_result = ("This operation was already attempted but the service is unavailable, "
                                "please inform the user that this operation cannot be completed and do not try calling this tool again")
             elif tool_manager:
+                # 工具执行期间（现场写应用要多次设备往返，可能 20~30 秒）没有任何
+                # 插件返回，心跳会断档，pipeline 的硬超时会把整轮对话砍掉。
+                # 这里起一个 1 秒一次的续命任务，工具返回后立刻取消。
+                ticker = None
+                if progress_hook is not None:
+                    async def _keepalive():
+                        try:
+                            while True:
+                                await asyncio.sleep(1.0)
+                                _tick()
+                        except asyncio.CancelledError:
+                            pass
+
+                    ticker = asyncio.create_task(_keepalive())
                 try:
                     tool_result = await tool_manager.call_tool(tc_data["function_name"], func_args)
                 except StopPipeline:
@@ -346,6 +655,9 @@ async def call_llm_chat(
                 except Exception as e:
                     logger.error(f"[PluginLLM] Tool execution exception: {e}")
                     tool_result = f"Tool execution exception: {e}"
+                finally:
+                    if ticker is not None:
+                        ticker.cancel()
             else:
                 tool_result = f"Tool manager not initialized, cannot call {tc_data['function_name']}"
 
@@ -353,6 +665,7 @@ async def call_llm_chat(
                     or "暂不可用" in str(tool_result) or "失败" in str(tool_result)):
                 failed_tool_calls.add(tool_key)
 
+            _tick()
             logger.info(f"[PluginLLM] Tool {tc_data['function_name']} returned: {str(tool_result)[:200]}")
             messages.append(
                 {

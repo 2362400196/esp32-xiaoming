@@ -347,6 +347,10 @@ void app_main(void)
     register_bind_commands();
     register_display_commands();
     register_config_commands();
+    {
+        extern void register_game_commands(void);
+        register_game_commands();
+    }
 
     // 注册 BLE 配网设备绑定回调（与 esp-ai-client 的 onBindDevice 一致）
     provisioning_set_on_bind_cb(on_bind_device);

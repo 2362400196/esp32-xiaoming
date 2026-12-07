@@ -28,9 +28,24 @@ from src.interfaces.service_plugin_adapter import (
     has_asr_plugin,
 )
 from src.interfaces.tts_gateways import TTSSynthEvent
-from src.use_cases.pipeline import LLM_ERROR_PREFIX, llm_stream_error_token
+from src.use_cases.pipeline import (
+    LLM_ERROR_PREFIX,
+    LLM_RETRYABLE_MARKERS,
+    llm_stream_error_token,
+)
 
 logger = get_logger(__name__)
+
+# 连接类错误的重试次数（含首次）。只在前几个 token 还没吐出去时重试，
+# 一旦已经出声就不能重放，否则用户会听到重复的半句话。
+_LLM_MAX_ATTEMPTS = 3
+# 第 n 次失败后的等待：0.4s、0.9s。够让瞬时的代理/网络抖动过去，又不会让用户等太久。
+_LLM_RETRY_BACKOFF = (0.4, 0.9)
+
+
+def _is_retryable_llm_error(text: str) -> bool:
+    low = text.lower()
+    return any(marker in low for marker in LLM_RETRYABLE_MARKERS)
 
 # ═══════════════════════════════════════════════════════════════
 # LLM 插件网关
@@ -53,6 +68,29 @@ class PluginLLMGateway:
         self.config = dict(config or {})
         self.tool_manager = tool_manager
         self.system_prompt = (config or {}).get("system_prompt", "")
+        # 进度心跳：pipeline 启动时挂进来。工具调用参数是插件内部流式累积的，
+        # 那一段既不产出 token 也不产出音频，pipeline 只看得到"没动静"，
+        # 长代码生成会被 30s 硬超时误杀（2026-12-05 实测：写大鱼吃小鱼 23s 被杀）。
+        self._progress_hook = None
+
+    def set_progress_hook(self, fn) -> None:
+        """注册进度心跳回调（由 ConversationPipeline 在 run() 时挂载）。"""
+        self._progress_hook = fn
+
+    def _tick(self) -> None:
+        """刷新一次进度心跳。回调异常绝不影响主流程。"""
+        _fn = self._progress_hook
+        if _fn is None:
+            # 插桩：心跳从未被 pipeline 挂载时一次性报警——没有这条，
+            # "tick 空转导致 30s 死线砍轮"会被完全掩盖
+            if not getattr(self, "_tick_warned", False):
+                self._tick_warned = True
+                logger.warning("[PluginLLM] 进度心跳未挂载（_progress_hook=None），tick 将空转")
+            return
+        try:
+            _fn()
+        except Exception:
+            pass
 
     def _resolve_config(self, user_config=None, device_id=None):
         """返回 (None, None, system_prompt)
@@ -78,19 +116,48 @@ class PluginLLMGateway:
         # 计费：收集本轮 tokens，流结束后暴露给 pipeline
         _usage_sink: dict = {}
 
+        emitted = False          # 是否已经向 pipeline 吐过正文
+        err_token: str | None = None
         try:
-            async for token in call_llm_chat(messages, config, self.tool_manager, usage_sink=_usage_sink):
-                if token.startswith(LLM_ERROR_PREFIX):
-                    # 流内错误信号：记指标并终止（402 已由 llm_stream_error_token 转为友好播报文本）
+            for attempt in range(1, _LLM_MAX_ATTEMPTS + 1):
+                err_token = None
+                try:
+                    async for token in call_llm_chat(messages, config, self.tool_manager,
+                                                     usage_sink=_usage_sink,
+                                                     progress_hook=self._tick):
+                        if token.startswith(LLM_ERROR_PREFIX):
+                            err_token = token
+                            break
+                        emitted = True
+                        yield token
+                except Exception as e:
+                    logger.error(f"[PluginLLM] stream_chat 异常（第 {attempt} 次）: {e}")
+                    err_token = llm_stream_error_token(e)
+
+                if err_token is None:
+                    break  # 正常结束
+
+                # 402 之类已经转成正常播报文本的，不走错误分支
+                if not err_token.startswith(LLM_ERROR_PREFIX):
+                    yield err_token
+                    break
+
+                retryable = _is_retryable_llm_error(err_token)
+                if emitted or not retryable or attempt >= _LLM_MAX_ATTEMPTS:
                     _status = "error"
-                    logger.warning(f"[PluginLLM] {token}")
-                    yield token
-                    return
-                yield token
-        except Exception as e:
-            _status = "error"
-            logger.error(f"[PluginLLM] stream_chat 异常: {e}")
-            yield llm_stream_error_token(e)
+                    logger.warning(f"[PluginLLM] {err_token}（已重试 {attempt - 1} 次，放弃）")
+                    yield err_token
+                    break
+
+                delay = _LLM_RETRY_BACKOFF[min(attempt - 1, len(_LLM_RETRY_BACKOFF) - 1)]
+                logger.warning(
+                    f"[PluginLLM] LLM 连接失败（第 {attempt}/{_LLM_MAX_ATTEMPTS} 次），"
+                    f"{delay:.1f}s 后重试: {err_token}"
+                )
+                # 重试期间也要喂心跳，否则 pipeline 的 30s 硬超时会把整轮判死
+                self._tick()
+                await asyncio.sleep(delay)
+                self._tick()
         finally:
             try:
                 get_metrics().track_llm_request("plugin", _status, time.time() - _start)

@@ -10,6 +10,50 @@
       <span class="hero-badge">{{ items.length }} 张可用</span>
     </div>
 
+    <!-- 控制台背景：每个用户自己的网页背景，不共享、不下发设备 -->
+    <div class="section-card glass card-in">
+      <div class="section-head">
+        <div class="section-title-wrap">
+          <span class="section-ico">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+          </span>
+          <span class="section-title">控制台背景</span>
+        </div>
+        <span class="section-hint">只改你自己看到的这个网页，别人登录看到的还是默认背景</span>
+      </div>
+
+      <div class="uiwp-preview" :class="{ empty: !uiWallpaper }"
+           :style="uiWallpaper ? { backgroundImage: `url(${uiWallpaper})`, opacity: uiPreviewOpacity } : {}">
+        <span v-if="!uiWallpaper">还没有设置背景 · JPG / PNG / WebP，单张 8MB 内</span>
+        <span v-else-if="!uiImageOk" class="uiwp-fail">
+          背景图加载失败（图片地址打不开，检查 /ui-wallpapers 是否可访问）
+        </span>
+      </div>
+
+      <div class="uiwp-actions">
+        <input ref="uiInput" type="file" accept="image/*" hidden @change="onUiPicked" />
+        <button class="btn-sm btn-mint" :disabled="uiUploading" @click="pickUi">
+          {{ uiUploading ? '上传中…' : (uiWallpaper ? '更换背景' : '上传背景') }}
+        </button>
+        <button v-if="uiWallpaper" class="btn-sm btn-ghost" :disabled="uiUploading" @click="clearUi">移除</button>
+        <span v-if="uiWallpaper" class="section-hint">已应用，改动滑杆会自动保存</span>
+      </div>
+
+      <div v-if="uiWallpaper" class="uiwp-sliders">
+        <div class="slider-row">
+          <label>显示强度 <b>{{ uiOpacity }}%</b></label>
+          <input type="range" min="0" max="100" step="5" v-model.number="uiOpacity" @change="saveUi" />
+        </div>
+        <div class="slider-row">
+          <label>背景模糊 <b>{{ uiBlur }}px</b></label>
+          <input type="range" min="0" max="20" step="1" v-model.number="uiBlur" @change="saveUi" />
+        </div>
+      </div>
+      <p class="hint-line">
+        强度越大背景越清楚；文字不好认就调小。模糊适合把照片糊成氛围底，不会跟卡片抢注意力。
+      </p>
+    </div>
+
     <!-- 上传区 -->
     <div class="section-card glass card-in">
       <div class="section-head">
@@ -101,10 +145,90 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { api } from '../api'
 
-const emit = defineEmits(['toast'])
+const emit = defineEmits(['toast', 'ui-changed'])
+
+// ===== 控制台背景（每个用户独立，存服务端 user_settings） =====
+const uiWallpaper = ref('')
+const uiOpacity = ref(35)
+const uiBlur = ref(0)
+const uiUploading = ref(false)
+const uiInput = ref(null)
+// 图加载失败要能看见：background-image 失败是静默的，只留一片空白，
+// 之前就是静态目录没代理导致"上传成功但全白"，排查很久
+const uiImageOk = ref(true)
+watch(uiWallpaper, (url) => {
+  if (!url) { uiImageOk.value = true; return }
+  const probe = new Image()
+  probe.onload = () => { uiImageOk.value = true }
+  probe.onerror = () => { uiImageOk.value = false }
+  probe.src = url
+}, { immediate: true })
+// 预览框本身要能看清，但又不能完全盖掉底图；直接用强度值当不透明度
+const uiPreviewOpacity = computed(() =>
+  String(Math.min(100, Math.max(15, Number(uiOpacity.value) || 0)) / 100))
+
+async function loadUi() {
+  const res = await api.uiSettings()
+  if (res.status === 200 && res.data?.code === 0) {
+    const d = res.data.data || {}
+    uiWallpaper.value = d.ui_wallpaper || ''
+    uiOpacity.value = Number(d.ui_wallpaper_opacity ?? 35)
+    uiBlur.value = Number(d.ui_wallpaper_blur ?? 0)
+  }
+}
+
+function pickUi() { if (!uiUploading.value) uiInput.value?.click() }
+
+async function onUiPicked(ev) {
+  const file = ev.target.files?.[0]
+  ev.target.value = ''
+  if (!file) return
+  if (!file.type.startsWith('image/')) { emit('toast', '请选择图片文件'); return }
+  uiUploading.value = true
+  try {
+    const res = await api.uploadUiWallpaper(file)
+    if (res.status === 200 && res.data?.code === 0) {
+      const old = uiWallpaper.value
+      uiWallpaper.value = res.data.data.url
+      await saveUi()
+      if (old && old !== uiWallpaper.value) api.deleteUiWallpaper(old).catch(() => {})
+      emit('toast', '背景已应用')
+    } else {
+      emit('toast', res.data?.detail || res.data?.message || '上传失败')
+    }
+  } catch { emit('toast', '上传失败') }
+  uiUploading.value = false
+}
+
+async function saveUi() {
+  const res = await api.saveUiSettings({
+    ui_wallpaper: uiWallpaper.value,
+    ui_wallpaper_opacity: String(uiOpacity.value),
+    ui_wallpaper_blur: String(uiBlur.value),
+  })
+  if (res.status === 200 && res.data?.code === 0) {
+    emit('ui-changed')          // 让 App.vue 重新拉一次，背景立刻变
+  } else {
+    emit('toast', '保存失败')
+  }
+}
+
+async function clearUi() {
+  const old = uiWallpaper.value
+  uiWallpaper.value = ''
+  const res = await api.saveUiSettings({ ui_wallpaper: '' })
+  if (res.status === 200 && res.data?.code === 0) {
+    emit('ui-changed')
+    emit('toast', '已恢复默认背景')
+    if (old) api.deleteUiWallpaper(old).catch(() => {})
+  } else {
+    uiWallpaper.value = old
+    emit('toast', '清除失败')
+  }
+}
 
 const items = ref([])
 const loading = ref(false)
@@ -212,7 +336,7 @@ async function remove(it) {
   }
 }
 
-onMounted(load)
+onMounted(() => { load(); loadUi() })
 onBeforeUnmount(() => {
   for (const k of Object.keys(thumbs)) URL.revokeObjectURL(thumbs[k])
 })
@@ -347,6 +471,49 @@ onBeforeUnmount(() => {
 .text-input:disabled { opacity: 0.5; }
 
 .hint-line { margin-top: 12px; font-size: 12px; line-height: 1.7; color: var(--text-dim); }
+
+/* ===== 控制台背景 ===== */
+.uiwp-preview {
+  height: 170px;
+  border-radius: var(--radius-md);
+  border: 1px dashed var(--glass-border);
+  background-color: rgba(0, 0, 0, 0.03);
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+  display: flex; align-items: center; justify-content: center;
+  transition: opacity 0.25s var(--ease);
+}
+.uiwp-preview.empty span { font-size: 12px; color: var(--text-dim); }
+.uiwp-preview .uiwp-fail {
+  font-size: 12px; color: var(--danger);
+  padding: 6px 14px; border-radius: 999px;
+  background: var(--danger-soft);
+}
+.uiwp-actions {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin-top: 14px;
+}
+.uiwp-sliders {
+  margin-top: 16px;
+  display: grid; gap: 10px;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+}
+.slider-row { display: flex; flex-direction: column; gap: 6px; }
+.slider-row label { font-size: 12px; color: var(--text-sub); }
+.slider-row label b { color: var(--mint-deep); font-weight: 700; }
+.slider-row input[type="range"] {
+  width: 100%; height: 4px; appearance: none; -webkit-appearance: none;
+  border-radius: 999px; outline: none; cursor: pointer;
+  background: linear-gradient(90deg, var(--mint) 0%, var(--mint) 100%);
+  background-color: var(--glass-border);
+}
+.slider-row input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 14px; height: 14px; border-radius: 50%;
+  background: #fff; border: 2px solid var(--mint);
+  box-shadow: var(--shadow-sm, 0 1px 4px rgba(0, 0, 0, .12));
+}
 
 /* ===== 按钮 ===== */
 .btn-sm {

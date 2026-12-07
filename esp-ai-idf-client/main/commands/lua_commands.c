@@ -54,6 +54,8 @@ void lua_commands_stop(void) {}
 #include "lua_module_net.h"
 #include "lua_module_sci.h"
 #include "lua_module_thread.h"
+#include "lua_module_ai.h"
+#include "lua_module_music.h"
 
 // lua_lvgl 声明在 lua_runtime.h 中已有 lua_lvgl_reset()
 extern int luaopen_lvgl(lua_State *L);
@@ -100,7 +102,7 @@ void lua_commands_start_file(const char *path, bool game)
     free(req);
 }
 
-/** 中断当前 Lua 脚本（游戏模式退出时调用） */
+/** 中断当前 Lua 脚本（游戏模式退出 / stop_lua 指令调用） */
 void lua_commands_stop(void)
 {
     /* 只置停止标志，由 Lua 任务在脚本退出后自行清理 LVGL 对象。
@@ -108,6 +110,15 @@ void lua_commands_stop(void)
      *  - 长按 BOOT 的调用方（btn_wakeup）栈只有 4KB，批量删对象容易卡住/溢出
      *  - 删对象会触发整屏重绘，按键任务会被阻塞数秒（表现为"退不出去"） */
     lua_runtime_request_stop();
+
+    /* 清理脚本留下的 C 层后台资源：http 服务器在脚本结束后不会自动停止，
+       端口与内部 RAM 持续被占（httpd_stop 内部处理关闭流程，栈占用很小） */
+    lua_module_http_stop_server();
+
+    /* 停止脚本遗留的音乐播放：网络音频是独立 FreeRTOS 任务，脚本被中断后
+       脚本里的 music.stop() 执行不到，音乐会在后台一直播完（用户表现为
+       「按停止不停止」）。与 http 服务器同理兜底清理。 */
+    lua_module_music_force_stop();
 }
 
 // Lua 执行 task
@@ -221,13 +232,15 @@ static void register_lua_modules(void)
     lua_runtime_register_module("net",    luaopen_net);
     lua_runtime_register_module("sci",    luaopen_sci);
     lua_runtime_register_module("thread", luaopen_thread);
+    lua_runtime_register_module("ai",    luaopen_ai);
+    lua_runtime_register_module("music", luaopen_music);
 #if CONFIG_IDF_TARGET_ESP32 || CONFIG_IDF_TARGET_ESP32S2 || CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32C2 || CONFIG_IDF_TARGET_ESP32C6
     lua_runtime_register_module("touch",  luaopen_touch);
 #endif
 #if CONFIG_IDF_TARGET_ESP32 || CONFIG_IDF_TARGET_ESP32S2 || CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32C6 || CONFIG_IDF_TARGET_ESP32P4
     lua_runtime_register_module("mcpwm",  luaopen_mcpwm);
 #endif
-    ESP_LOGI(TAG, "Lua 模块注册完成: delay, system, json, gpio, led, lvgl, environmental_sensor, adc, ledc, storage, i2c, button, uart, pcnt, rmt, http, net, sci, thread, touch, mcpwm");
+    ESP_LOGI(TAG, "Lua 模块注册完成: delay, system, json, gpio, led, lvgl, environmental_sensor, adc, ledc, storage, i2c, button, keys, sound, uart, pcnt, rmt, http, net, sci, thread, ai, music, touch, mcpwm");
 }
 
 // execute_lua: 执行 Lua 代码（异步到独立 task）
@@ -325,6 +338,13 @@ static esp_err_t cmd_game_mode(cJSON *json)
     return ESP_OK;
 }
 
+// lua_ai_response: 服务端对 Lua ai 模块请求的应答（唤醒阻塞中的 ai.ask）
+static esp_err_t cmd_lua_ai_response(cJSON *json)
+{
+    lua_ai_on_response(json);
+    return ESP_OK;
+}
+
 void register_lua_commands(void)
 {
     // 首次使用时注册模块
@@ -368,11 +388,15 @@ void register_lua_commands(void)
             .type = "instruct", .command_id = "game_mode",
             .handler = cmd_game_mode, .description = "进入/退出游戏模式"
         },
+        {
+            .type = "instruct", .command_id = "lua_ai_response",
+            .handler = cmd_lua_ai_response, .description = "Lua ai 模块服务端应答"
+        },
     };
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         command_registry_add(&cmds[i]);
     }
-    ESP_LOGI(TAG, "Lua 指令注册完成: execute_lua, execute_lua_file, stop_lua, game_mode");
+    ESP_LOGI(TAG, "Lua 指令注册完成: execute_lua, execute_lua_file, stop_lua, game_mode, lua_ai_response");
 }
 
 #endif /* CONFIG_ENABLE_LUA */

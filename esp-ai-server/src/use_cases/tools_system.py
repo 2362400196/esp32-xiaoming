@@ -817,6 +817,15 @@ class ToolRetriever:
         "get_current_date",
         "clear_screen",
         "stop_lua",
+        # 应用工厂：用户"想要个东西"是本项目的核心玩法，必须常驻。
+        # 关键词检索命中不了这类需求（描述里没有"游戏/记账"等具体名词），
+        # 一旦被 top_k 截掉，模型就会说"我只能装现成的"。
+        "make_app",
+        "read_app_guide",
+        # 卸载同样要常驻：用户说"把那个游戏删了"时描述里没有"游戏"这种具体名词，
+        # 关键词检索同样命中不了，不常驻就会出现"能装不能卸"。
+        "remove_app",
+        "list_my_apps",
     })
 
     def __init__(self, top_k: int = 12, min_result: int = 3):

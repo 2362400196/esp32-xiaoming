@@ -23,10 +23,10 @@
 #include "freertos/task.h"
 #include "i2c_bus.h"
 #endif
-#if CONFIG_LUA_MODULE_ENVIRONMENTAL_SENSOR_BACKEND_DHT
+/* DHT 后端始终编译（不再是 menuconfig 选项）：Lua 脚本用不用由运行时决定，
+ * 不调用 environmental_sensor.new({type="dht"}) 即零开销。 */
 #include "dht.h"
 #include "driver/gpio.h"
-#endif
 #include "esp_rom_sys.h"
 #include "esp_log.h"
 #include "lauxlib.h"
@@ -710,7 +710,7 @@ static int lua_module_bme690_new(lua_State *L)
 }
 #endif
 
-#if CONFIG_LUA_MODULE_ENVIRONMENTAL_SENSOR_BACKEND_DHT
+/* ============ DHT 后端（始终编译，Lua 脚本运行时选择使用）============ */
 #define LUA_MODULE_DHT_METATABLE           "environmental_sensor.dht_device"
 #define LUA_MODULE_DHT_DEFAULT_TYPE        DHT_TYPE_DHT11
 #define LUA_MODULE_DHT_PRE_READ_DELAY_US   (200 * 1000)
@@ -906,7 +906,6 @@ static void lua_module_dht_create_metatable(lua_State *L)
     }
     lua_pop(L, 1);
 }
-#endif
 
 #if CONFIG_LUA_MODULE_ENVIRONMENTAL_SENSOR_BACKEND_BME690
 static void lua_module_environmental_sensor_create_bme690_metatable(lua_State *L)
@@ -973,10 +972,9 @@ static int lua_module_environmental_sensor_new(lua_State *L)
     if (backend_type == NULL) {
 #if CONFIG_LUA_MODULE_ENVIRONMENTAL_SENSOR_BACKEND_BME690
         return lua_module_bme690_new(L);
-#elif CONFIG_LUA_MODULE_ENVIRONMENTAL_SENSOR_BACKEND_DHT
-        return lua_module_dht_new(L);
 #else
-        return luaL_error(L, "environmental_sensor has no enabled backend");
+        /* 默认走 DHT：只需一个 GPIO 引脚，Lua 侧也可显式传 type="dht" */
+        return lua_module_dht_new(L);
 #endif
     }
 
@@ -989,11 +987,7 @@ static int lua_module_environmental_sensor_new(lua_State *L)
     }
 
     if (strcmp(backend_type, LUA_MODULE_ENVIRONMENTAL_SENSOR_TYPE_DHT) == 0) {
-#if CONFIG_LUA_MODULE_ENVIRONMENTAL_SENSOR_BACKEND_DHT
         return lua_module_dht_new(L);
-#else
-        return luaL_error(L, "environmental_sensor backend '%s' is not enabled in menuconfig", backend_type);
-#endif
     }
 
     return luaL_error(L, "environmental_sensor.new: unsupported type '%s'", backend_type);
@@ -1004,9 +998,7 @@ int luaopen_environmental_sensor(lua_State *L)
 #if CONFIG_LUA_MODULE_ENVIRONMENTAL_SENSOR_BACKEND_BME690
     lua_module_environmental_sensor_create_bme690_metatable(L);
 #endif
-#if CONFIG_LUA_MODULE_ENVIRONMENTAL_SENSOR_BACKEND_DHT
     lua_module_dht_create_metatable(L);
-#endif
 
     lua_newtable(L);
     lua_pushcfunction(L, lua_module_environmental_sensor_new);

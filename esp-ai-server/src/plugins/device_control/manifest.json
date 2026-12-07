@@ -1,18 +1,13 @@
 {
-    "id":  "device_control",
-    "name":  "Lua 脚本",
-    "version":  "1.0.0",
-    "author":  "system",
-    "description":  "运行 Lua 脚本在设备上画图、清屏，以及重启/测试等硬件控制",
-    "api_version":  "1.0",
-    "optional":  true,
-    "requires":  [
-
-                 ],
-    "config_fields":  [
-
-                      ],
-    "permissions":  [
-                        "device"
-                    ]
+  "id": "device_control",
+  "name": "Lua 脚本",
+  "version": "1.0.0",
+  "author": "system",
+  "description": "运行 Lua 脚本在设备上画图、清屏，以及重启/测试等硬件控制",
+  "api_version": "1.0",
+  "requires": [],
+  "config_fields": [],
+  "permissions": [
+    "device"
+  ]
 }

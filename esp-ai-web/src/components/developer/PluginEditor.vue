@@ -24,8 +24,8 @@
           :disabled="codeEditor.loading" @click="runOpen = true">
           ▶ 运行
         </button>
-        <button class="tb-icon-btn" :class="{ active: consoleOpen }" title="运行日志"
-          @click="consoleOpen = true">
+        <button class="tb-icon-btn" :class="{ active: consoleOpen }" :title="consoleOpen ? '收起运行日志' : '展开运行日志'"
+          @click="consoleOpen = !consoleOpen">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
             <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
             <polyline points="14 2 14 8 20 8"/>
@@ -97,6 +97,11 @@
           </div>
         </div>
       </div>
+
+      <!-- 右侧：运行日志固定栏（与 Lua 脚本开发页同款三栏布局） -->
+      <aside v-if="consoleOpen" class="editor-console-col">
+        <EditorConsole :plugin="codeEditor.slug" @close="consoleOpen = false" />
+      </aside>
     </div>
 
     <!-- 状态栏：文件信息 + 保存 -->
@@ -107,15 +112,6 @@
 
     <!-- 运行测试弹窗 -->
     <RunToolModal :plugin="codeEditor.slug" :visible="runOpen" :device="currentDevice" @close="runOpen = false" />
-
-    <!-- 运行日志弹窗 -->
-    <transition name="pop">
-      <div v-if="consoleOpen" class="console-mask" @click.self="consoleOpen = false">
-        <div class="console-panel">
-          <EditorConsole :plugin="codeEditor.slug" @close="consoleOpen = false" />
-        </div>
-      </div>
-    </transition>
 
     <!-- 新建文件/文件夹弹窗 -->
     <transition name="pop">
@@ -184,7 +180,7 @@ const props = defineProps({
 })
 
 const settingsOpen = ref(false)
-const consoleOpen = ref(false)
+const consoleOpen = ref(true)   // 运行日志默认展开为右侧固定栏（与 Lua 脚本页一致）
 const runOpen = ref(false)
 
 // 编辑器主题
@@ -305,6 +301,13 @@ onBeforeUnmount(() => {
 
 /* 三栏主体 */
 .editor-main { display: flex; flex: 1; min-height: 0; }
+/* 右侧运行日志固定栏（与 Lua 脚本开发页同款布局） */
+.editor-console-col {
+  width: 320px; flex-shrink: 0; min-height: 0;
+  display: flex; flex-direction: column;
+  border-left: 1px solid var(--glass-border-soft, rgba(255,255,255,0.45));
+}
+.editor-console-col .ed-console { border-top: none; }
 .editor-center {
   flex: 1; min-width: 0;
   display: flex; flex-direction: column;
@@ -356,20 +359,6 @@ onBeforeUnmount(() => {
 /* 确认/新建文件弹窗复用全局样式（developer.css 的 confirm-*），此处仅弹窗容器层级 */
 .confirm-mask { z-index: 320; }
 
-/* ===== 运行日志弹窗 ===== */
-.console-mask {
-  position: fixed; inset: 0; z-index: 310;
-  background: rgba(15, 23, 42, 0.4); backdrop-filter: blur(8px);
-  display: flex; align-items: center; justify-content: center;
-}
-.console-panel {
-  width: min(920px, 94vw); height: 72vh;
-  border-radius: var(--radius-lg, 18px); overflow: hidden;
-  box-shadow: 0 24px 64px rgba(23, 52, 74, 0.25);
-  border: 1px solid var(--glass-border-soft, rgba(255,255,255,0.45));
-  display: flex; flex-direction: column;
-}
-
 /* 运行测试按钮（主操作） */
 .tb-run-btn {
   display: flex; align-items: center; gap: 5px;
@@ -383,6 +372,9 @@ onBeforeUnmount(() => {
 .tb-run-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 
 /* ===== 响应式 ===== */
+@media (max-width: 1200px) {
+  .editor-console-col { width: 260px; }
+}
 @media (max-width: 768px) {
   .editor-page { height: auto; min-height: 0; }
   .editor-main { flex-direction: column; }
@@ -391,6 +383,8 @@ onBeforeUnmount(() => {
   .editor-title-wrap { flex-wrap: wrap; }
   .editor-slug { max-width: 100%; }
   .editor-page.fullscreen { padding: 8px; }
+  /* 窄屏：日志栏从右栏落到底部横条 */
+  .editor-console-col { width: 100%; height: 220px; border-left: none; border-top: 1px solid var(--glass-border-soft, rgba(255,255,255,0.45)); }
 }
 </style>
 

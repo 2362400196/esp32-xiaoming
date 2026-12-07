@@ -15,6 +15,16 @@ logger = get_logger(__name__)
 class TtsWorkerMixin:
     """TTS Worker：逐句合成音频并下发字幕/时长。"""
 
+    @staticmethod
+    def _audio_duration_ms(gateway, audio: bytes) -> int:
+        """按 TTS 网关输出格式计算音频时长（毫秒）。"""
+        fmt = str(getattr(gateway, "audio_format", "mp3") or "mp3").lower()
+        if fmt == "pcm":
+            rate = int(getattr(gateway, "sample_rate", 16000) or 16000)
+            # PCM16 单声道
+            return int(len(audio) / (rate * 2) * 1000)
+        return mp3_duration_ms(audio)
+
     # 过滤 Markdown 和特殊符号（工具调用结果常带这些）
     MARKDOWN_CLEANER = re.compile(r'(\*\*|__|\*|_|`|#{1,6}\s*|~~)(.*?)\1')
     LINE_CLEANER = re.compile(r'^[-*]\s+|^\d+\.\s+', re.MULTILINE)
@@ -185,9 +195,9 @@ class TtsWorkerMixin:
                 if total_audio_bytes == 0 and _synth is not None and not self.cancel_event.is_set():
                     logger.error(f"[Pipeline] TTS #{seq_id} 重试后仍 0 字节音频，本句跳过（设备端将无本句音频）")
 
-                # TTS 合成完成，解析 MP3 帧头得到该句真实时长；
-                # 用字幕末字 endTime 兜底：音频收集不全或 MP3 解析失败时仍能给出准确时长
-                actual_ms = mp3_duration_ms(bytes(audio_data)) if audio_data else 0
+                # TTS 合成完成，解析音频真实时长；
+                # PCM 直接按采样率换算，MP3 解析帧头；均失败时用字幕末字兜底
+                actual_ms = self._audio_duration_ms(volc_tts, bytes(audio_data)) if audio_data else 0
                 if subtitle_end_ms == 0 and actual_ms > 0 and original_text:
                     # 无字级时间戳的 TTS：按 MP3 真实时长生成估算字级时间戳，
                     # 让设备端所有 TTS 统一走字级渲染路径（同一套滚动/匹配逻辑）

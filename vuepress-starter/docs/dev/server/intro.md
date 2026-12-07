@@ -277,6 +277,8 @@ src/
 │   ├── audio_processor.py #  音频处理
 │   ├── image_sender.py   #   图片发送
 │   ├── wechat_binding.py / wechat_bot.py  # 微信绑定与 Bot
+│   ├── lua_ai_bridge.py  # 设备 Lua 调服务端 AI（ask/tts/call/listen）
+│   ├── lua_trigger.py    # 自动化规则引擎（事件/定时触发 Lua）
 │   ├── web_state_hub.py  #   控制台实时状态推送
 │   ├── sdk/              #   插件 SDK
 │   │   ├── tools.py      #     工具注册
@@ -365,6 +367,9 @@ src/
 │       ├── wechat.py     #     微信配对码
 │       ├── plugins.py    #     插件管理
 │       ├── plugin_frontend.py # 插件前端页面
+│       ├── app_store.py  #     设备 Lua 应用商店（上传/上架/清单）
+│       ├── device_store.py #   设备端商店端点（同步清单/文件下载/远程装卸）
+│       ├── lua_trigger.py #    自动化规则 CRUD 与测试
 │       ├── marketplace.py #    插件市场
 │       ├── admin.py      #     管理员后台（用户/设备/固件/计费/备份）
 │       └── site.py       #     站点设置
@@ -378,7 +383,7 @@ src/
 │   ├── weather/          #   天气
 │   ├── diary/            #   日记
 │   ├── growth/           #   成长系统
-│   ├── games/            #   小游戏 / 电子书
+│   ├── app_factory/      #   应用工厂（含游戏/电子书语音工具）
 │   ├── family_board/     #   家庭留言板
 │   ├── wechat_bot/       #   微信集成
 │   ├── mcp_manager/      #   MCP 管理
@@ -390,7 +395,8 @@ src/
 │
 ├── emos/                 # 表情包资源（packs/ 与设备激活状态）
 ├── firmware/            # OTA 固件文件
-├── data/                 # 运行数据（设备技能、插件 KV、对讲好友与留言、数据库）
+├── data/                 # 运行数据（数据库、设备技能、插件 KV、对讲好友与留言、
+│                         #   应用商店统一应用库 data/apps、微信绑定）
 │
 └── main.py               # 应用入口
 ```

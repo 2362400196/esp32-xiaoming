@@ -11,10 +11,17 @@
  *    "data":"sd_read=path=/sdcard/a.txt;size=123;read=123;truncated=0;content=..."}
  *   超过 SD_READ_MAX 字节会被截断（truncated=1），控制字符替换为 '.'。
  *
+ * sd_delete: data = 要删除的路径（文件或目录，目录递归删除），回复：
+ *   {"type":"instruct","command_id":"device_state_result",
+ *    "data":"sd_delete=ok;path=/sdcard/apps/app_x;type=dir"}
+ *   用于卸载 AI 现场做的应用（桌面注册表摘掉后，脚本和图标一起删）。
+ *   根目录 /sdcard 拒绝删除。
+ *
  * 所有路径都限制在 /sdcard 下，拒绝 ".."。
  */
 #include "command_registry.h"
 #include "sdcard.h"
+#include "esp_spiffs.h"
 #include "esp_log.h"
 #include "esp_http_client.h"
 #include "esp_attr.h"
@@ -60,18 +67,48 @@ static void reply_state(const char *data)
     cJSON_Delete(root);
 }
 
-/** 归一化路径：限制在 /sdcard 下，拒绝 .. 穿越；空串视为根目录 */
+/* 内置 SPIFFS 是否可用（挂载失败时 esp_spiffs_info 返回非 OK） */
+static bool spiffs_ready(void)
+{
+    size_t total = 0, used = 0;
+    return esp_spiffs_info("storage", &total, &used) == ESP_OK;
+}
+
+/* 应用存储根：优先 SD 卡，没插卡时落到内置 SPIFFS。
+   很多板子根本没有卡槽，AI 现场做的应用必须还能装得下，
+   所以 /apps/... 这类"设备路径"按当前根动态解析，服务端不用关心存在哪。 */
+static const char *app_storage_root(void)
+{
+    return sdcard_is_mounted() ? "/sdcard" : "/spiffs";
+}
+
+static bool storage_ready(void)
+{
+    return sdcard_is_mounted() || spiffs_ready();
+}
+
+/** 归一化路径：拒绝 .. 穿越，按当前存储根重写前缀。
+ *  传 "/apps/x/main.lua" → /sdcard/apps/x/main.lua 或 /spiffs/apps/x/main.lua。
+ *  也接受带旧根的绝对路径（/sdcard/... 或 /spiffs/...），一律按当前根重拼，
+ *  这样换卡/拔卡后旧注册表里的绝对路径依然能用。 */
 static bool resolve_sd_path(const char *in, char *out, size_t out_size)
 {
     if (!in || !in[0]) in = "/";
     if (strstr(in, "..")) return false;
 
+    const char *rest = in;
     if (strncmp(in, "/sdcard", 7) == 0) {
-        snprintf(out, out_size, "%s", in);
-    } else if (in[0] == '/') {
-        snprintf(out, out_size, "/sdcard%s", in);
+        rest = in + 7;
+    } else if (strncmp(in, "/spiffs", 7) == 0) {
+        rest = in + 7;
+    }
+    if (rest[0] == '\0') rest = "/";
+
+    const char *root = app_storage_root();
+    if (rest[0] == '/') {
+        snprintf(out, out_size, "%s%s", root, rest);
     } else {
-        snprintf(out, out_size, "/sdcard/%s", in);
+        snprintf(out, out_size, "%s/%s", root, rest);
     }
     return true;
 }
@@ -84,7 +121,7 @@ static const char *cmd_data_string(cJSON *json)
 
 static esp_err_t cmd_sd_list(cJSON *json)
 {
-    if (!sdcard_is_mounted()) {
+    if (!storage_ready()) {
         reply_state("sd_list=unmounted");
         return ESP_OK;
     }
@@ -104,12 +141,39 @@ static esp_err_t cmd_sd_list(cJSON *json)
     }
 
     // 目录项先单独拼，最后再补 count，避免中途截断算错数量
+    // items[0] 必须初始化：空目录时下面 "%s" 会直接读它，未初始化会吐乱码
     char items[2048];
+    items[0] = '\0';
     size_t items_len = 0;
     int count = 0;
     struct dirent *ent;
     while ((ent = readdir(dir)) != NULL) {
         if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
+
+        /* SPIFFS 是扁平命名空间：列 /apps 时 readdir 返回的是 "app_x/main.lua"
+           这种带子路径的名字，而且目录本身不是对象（stat 必然失败）。
+           这里把带 '/' 的条目归并成第一段目录项，让 sd_list 在 FATFS 和
+           SPIFFS 上输出一致（item=app_x|dir|0）。
+           FATFS 的 d_name 不含 '/'，走不到这个分支，行为不变。
+           去重直接查已拼好的 items，省一个几十项的数组（handler 栈不宽裕）。 */
+        const char *sub = strchr(ent->d_name, '/');
+        if (sub != NULL) {
+            size_t seg_len = (size_t)(sub - ent->d_name);
+            if (seg_len == 0 || seg_len > 64) continue;
+
+            char key[80];
+            int klen = snprintf(key, sizeof(key), "item=%.*s|", (int)seg_len, ent->d_name);
+            if (klen <= 0 || (size_t)klen >= sizeof(key)) continue;
+            if (items_len > 0 && strstr(items, key) != NULL) continue;
+
+            if (count >= SD_LIST_MAX) break;
+            int n = snprintf(items + items_len, sizeof(items) - items_len, "%sdir|0;", key);
+            if (n <= 0 || (size_t)n >= sizeof(items) - items_len) break;
+            items_len += (size_t)n;
+            count++;
+            continue;
+        }
+
         if (count >= SD_LIST_MAX) break;
 
         char full[512];
@@ -139,7 +203,7 @@ static esp_err_t cmd_sd_list(cJSON *json)
 
 static esp_err_t cmd_sd_read(cJSON *json)
 {
-    if (!sdcard_is_mounted()) {
+    if (!storage_ready()) {
         reply_state("sd_read=unmounted");
         return ESP_OK;
     }
@@ -192,7 +256,7 @@ static esp_err_t cmd_sd_read(cJSON *json)
  */
 static esp_err_t cmd_sd_write(cJSON *json)
 {
-    if (!sdcard_is_mounted()) {
+    if (!storage_ready()) {
         reply_state("sd_write=unmounted");
         return ESP_OK;
     }
@@ -338,7 +402,7 @@ static void sd_dl_task(void *arg)
 
 static esp_err_t cmd_sd_download(cJSON *json)
 {
-    if (!sdcard_is_mounted()) {
+    if (!storage_ready()) {
         reply_state("sd_download=unmounted");
         return ESP_OK;
     }
@@ -390,7 +454,16 @@ static esp_err_t cmd_sd_download(cJSON *json)
     }
 
     if (xTaskCreate(sd_dl_task, "sd_dl", 6144, job, 4, NULL) != pdPASS) {
-        /* 内部 RAM 紧张时把任务栈放到 PSRAM */
+        /* 内部 RAM 紧张时把任务栈放到 PSRAM —— 但只在 SD 卡上安全：
+           SD 走 SDMMC/SPI 外设，写文件不关 flash cache；而内置 SPIFFS 就在
+           flash 上，写它时 cache 被关闭，PSRAM 栈会让
+           esp_task_stack_is_sane_cache_disabled() 直接断言（rst:0xc 无限重启，
+           memfix31/32 已踩过两次）。没卡时宁可报错，也不能把任务扔进 PSRAM。 */
+        if (!sdcard_is_mounted()) {
+            free(job);
+            reply_state("sd_download=error:no internal ram for spiffs write");
+            return ESP_OK;
+        }
         job->stack_in_psram = true;
         if (xTaskCreateWithCaps(sd_dl_task, "sd_dl", 8192, job, 4, NULL,
                                 MALLOC_CAP_SPIRAM) != pdPASS) {
@@ -398,6 +471,121 @@ static esp_err_t cmd_sd_download(cJSON *json)
             reply_state("sd_download=error:task create failed");
         }
     }
+    return ESP_OK;
+}
+
+/* 递归删除（只服务于卸载应用目录，深度有限）。
+   路径已由 resolve_sd_path 限制在当前存储根下并拒绝 ".."，这里再挡一层根目录。
+
+   不能靠 stat 判断"是不是目录"：SPIFFS 没有目录对象，stat("/spiffs/apps/x")
+   只会返回 ENOENT，而里面其实有文件。所以先试 unlink，失败了再按目录枚举——
+   对 FATFS 是 EISDIR，对 SPIFFS 是 ENOENT，两种都能落到目录分支。
+   同理收尾的 rmdir 在 SPIFFS 上是 ENOTSUP，不能当成失败。 */
+static esp_err_t sd_delete_path(const char *path, int depth)
+{
+    if (depth > 4) return ESP_ERR_INVALID_STATE;
+
+    if (unlink(path) == 0) return ESP_OK;   /* 文件 */
+
+    DIR *dir = opendir(path);
+    if (!dir) return ESP_ERR_NOT_FOUND;
+
+    char child[256];
+    esp_err_t ret = ESP_OK;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
+        int n = snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
+        if (n <= 0 || n >= (int)sizeof(child)) {
+            ret = ESP_ERR_INVALID_SIZE;
+            continue;
+        }
+        esp_err_t r = sd_delete_path(child, depth + 1);
+        if (r != ESP_OK && r != ESP_ERR_NOT_FOUND) ret = r;
+    }
+    closedir(dir);
+
+    if (rmdir(path) != 0 && errno != ENOTSUP) {
+        ESP_LOGW(TAG, "rmdir 失败: %s (%s)", path, strerror(errno));
+        ret = ESP_FAIL;
+    }
+    return ret;
+}
+
+static esp_err_t cmd_sd_delete(cJSON *json)
+{
+    if (!storage_ready()) {
+        reply_state("sd_delete=unmounted");
+        return ESP_OK;
+    }
+
+    char path[192];
+    if (!resolve_sd_path(cmd_data_string(json), path, sizeof(path))) {
+        reply_state("sd_delete=error:invalid path");
+        return ESP_OK;
+    }
+
+    /* 根目录保护：误删整张卡没有恢复手段 */
+    size_t plen = strlen(path);
+    while (plen > 1 && path[plen - 1] == '/') path[--plen] = '\0';
+    if (!strcmp(path, "/sdcard") || !strcmp(path, "/spiffs")) {
+        reply_state("sd_delete=error:refuse root");
+        return ESP_OK;
+    }
+
+    /* 判断存不存在：
+       - FATFS：stat 对文件和目录都成功，直接判类型
+       - SPIFFS：目录不是对象，stat 必然失败；而且 SPIFFS_opendir 完全忽略路径、
+         总是返回成功（按前缀枚举），所以"能 opendir"不代表存在，
+         必须看前缀下有没有实际条目，否则删一个不存在的应用也会报 ok。 */
+    bool is_dir = false;
+    struct stat st;
+    if (stat(path, &st) == 0) {
+        is_dir = S_ISDIR(st.st_mode);
+    } else {
+        if (unlink(path) == 0) {
+            snprintf(s_reply_buf, sizeof(s_reply_buf), "sd_delete=ok;path=%s;type=file", path);
+            ESP_LOGI(TAG, "已删除 %s（文件）", path);
+            reply_state(s_reply_buf);
+            return ESP_OK;
+        }
+        DIR *dir = opendir(path);
+        if (!dir) {
+            reply_state("sd_delete=error:not found");
+            return ESP_OK;
+        }
+        bool any = false;
+        struct dirent *ent;
+        while ((ent = readdir(dir)) != NULL) {
+            if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
+            any = true;
+            break;
+        }
+        closedir(dir);
+        if (!any) {
+            reply_state("sd_delete=error:not found");
+            return ESP_OK;
+        }
+        is_dir = true;
+    }
+
+    esp_err_t del_ret;
+    if (is_dir) {
+        del_ret = sd_delete_path(path, 0);
+    } else {
+        /* stat 命中的普通文件（FATFS 上走这条；SPIFFS 文件已在上面 unlink 掉了） */
+        del_ret = (unlink(path) == 0) ? ESP_OK : ESP_FAIL;
+    }
+
+    if (del_ret == ESP_OK) {
+        snprintf(s_reply_buf, sizeof(s_reply_buf), "sd_delete=ok;path=%s;type=%s",
+                 path, is_dir ? "dir" : "file");
+        ESP_LOGI(TAG, "已删除 %s（%s）", path, is_dir ? "目录" : "文件");
+    } else {
+        snprintf(s_reply_buf, sizeof(s_reply_buf), "sd_delete=error:%s", strerror(errno));
+        ESP_LOGW(TAG, "删除失败 %s: %s", path, strerror(errno));
+    }
+    reply_state(s_reply_buf);
     return ESP_OK;
 }
 
@@ -421,8 +609,13 @@ void register_sd_commands(void)
         .type = "instruct", .command_id = "sd_download",
         .handler = cmd_sd_download, .description = "从服务器下载文件到 SD 卡"
     };
+    static command_entry_t cmd_sd_delete_entry = {
+        .type = "instruct", .command_id = "sd_delete",
+        .handler = cmd_sd_delete, .description = "删除 SD 卡文件或目录（递归）"
+    };
     command_registry_add(&cmd_sd_list_entry);
     command_registry_add(&cmd_sd_read_entry);
     command_registry_add(&cmd_sd_write_entry);
     command_registry_add(&cmd_sd_download_entry);
+    command_registry_add(&cmd_sd_delete_entry);
 }

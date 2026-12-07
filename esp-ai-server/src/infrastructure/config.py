@@ -413,6 +413,21 @@ class Settings(BaseSettings):
     ota_bin_id: str = Field(default="")
     ota_is_official: str = Field(default="0")
 
+    # ============================================================
+    # 小智 AI（xiaozhi-esp32）设备接入
+    # ============================================================
+    xiaozhi_enabled: bool = Field(default=True, description="启用 /xiaozhi/* 接入端点")
+    xiaozhi_token: str = Field(
+        default="",
+        description="小智设备接入令牌；空 = 免鉴权（局域网即插即用），非空 = 强制校验 Authorization",
+    )
+    xiaozhi_firmware_version: str = Field(
+        default="1.0.0", description="OTA 响应中回报的当前固件版本，用于阻止无意义升级"
+    )
+    xiaozhi_websocket_url: str = Field(
+        default="", description="手动指定 OTA 下发的 WebSocket 地址；空 = 按请求 Host 自动生成"
+    )
+
     def model_post_init(self, __context: Any) -> None:
         # 数据库配置映射
         if self.database_url:

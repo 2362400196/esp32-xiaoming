@@ -18,6 +18,10 @@
 
 #include <dirent.h>
 #include <string.h>
+#include <sys/stat.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 #define TAG "sdcard"
 #define MOUNT_POINT "/sdcard"
@@ -33,6 +37,76 @@ bool sdcard_is_mounted(void)
 const char *sdcard_mount_point(void)
 {
     return MOUNT_POINT;
+}
+
+uint64_t sdcard_total_bytes(void)
+{
+    if (!s_mounted || s_card == NULL) return 0;
+    return (uint64_t)s_card->csd.capacity * (uint64_t)s_card->csd.sector_size;
+}
+
+/* ==================== 已用空间（目录扫描）====================
+ * 为什么不用 esp_vfs_fat_info 的"总容量 - 剩余"反推：
+ * FatFs 挂载时把 FAT32 FSINFO 里的空闲簇数直接当成 free_clst，不做任何校验
+ * （ff.c: fs->free_clst = ld_dword(fs->win + FSI_Free_Count)）。卡只要被某个
+ * 工具格式化过一次、FSINFO 里写的是 0，f_getfree 就永远返回 0 可用——
+ * 现场 64G 卡因此显示"62.0 / 62.5 GB 已满"，而卡上其实只有几十 MB 资源。
+ *
+ * 设备上文件很少（表情/壁纸/书/游戏脚本，几百个），递归统计一遍既准确又不依赖
+ * FSINFO。扫描放在独立低优先级任务里，挂载后跑一次，不占 UI 的时间片。
+ * 预算 4000 项：正常卡远用不完，异常目录结构也不会把任务拖死。 */
+static volatile uint64_t s_used_bytes = 0;
+static volatile bool s_used_ready = false;
+
+#define USED_SCAN_BUDGET 4000
+#define USED_SCAN_DEPTH  5
+
+static uint64_t scan_dir_used(const char *path, int depth, int *budget)
+{
+    if (depth > USED_SCAN_DEPTH || *budget <= 0) return 0;
+    DIR *dir = opendir(path);
+    if (!dir) return 0;
+
+    uint64_t total = 0;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL && *budget > 0) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        char full[320];
+        int n = snprintf(full, sizeof(full), "%s/%s", path, ent->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(full)) continue;
+
+        struct stat st;
+        if (stat(full, &st) != 0) continue;
+        (*budget)--;
+        if (S_ISDIR(st.st_mode)) {
+            total += scan_dir_used(full, depth + 1, budget);
+        } else {
+            total += (uint64_t)st.st_size;
+        }
+    }
+    closedir(dir);
+    return total;
+}
+
+static void used_scan_task(void *arg)
+{
+    int budget = USED_SCAN_BUDGET;
+    uint64_t bytes = scan_dir_used(MOUNT_POINT, 0, &budget);
+    s_used_bytes = bytes;
+    s_used_ready = true;
+    ESP_LOGI(TAG, "已用空间（目录扫描）: %llu KB，剩余配额 %d 项",
+             (unsigned long long)(bytes / 1024), budget);
+    vTaskDelete(NULL);
+}
+
+uint64_t sdcard_used_bytes(void)
+{
+    return s_used_bytes;
+}
+
+bool sdcard_used_ready(void)
+{
+    return s_used_ready;
 }
 
 // 列出根目录前 20 项，用于插卡后快速确认可读
@@ -106,5 +180,9 @@ esp_err_t sdcard_init(void)
              s_card->real_freq_khz,
              cfg->sd_clk_gpio, cfg->sd_cmd_gpio, cfg->sd_d0_gpio);
     list_root();
+    /* 已用空间交给后台任务算：目录项可能上千，别卡住调用方（开机流程） */
+    if (xTaskCreate(used_scan_task, "sd_used", 4096, NULL, 1, NULL) != pdPASS) {
+        ESP_LOGW(TAG, "已用空间扫描任务创建失败");
+    }
     return ESP_OK;
 }

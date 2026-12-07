@@ -26,6 +26,11 @@ SITE_SETTING_DEFAULTS = {
     "site_footer": "",
     "site_icp": "",
     "login_welcome": "",
+    # 管理后台背景壁纸：图片地址（/admin-wallpapers/xxx.jpg，空=不铺图）
+    # 与"壁纸"模块（给设备小屏下发 RGB565）是两回事，这里只影响后台网页。
+    "admin_wallpaper": "",
+    # 壁纸不透明度（0-100，越大越清楚）。后台面板本身是半透明玻璃，太重会看不清字
+    "admin_wallpaper_opacity": "30",
 }
 
 # 可编辑字段白名单

@@ -114,6 +114,25 @@ static esp_err_t http_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
+/* ==================== C 层公开清理入口 ==================== */
+
+void lua_module_http_stop_server(void)
+{
+    if (s_server) {
+        httpd_stop(s_server);
+        s_server = NULL;
+
+        /* 释放所有路由内容 */
+        for (int i = 0; i < MAX_HTTP_ROUTES; i++) {
+            if (s_routes[i].used) {
+                free_route(&s_routes[i]);
+            }
+        }
+
+        ESP_LOGI(TAG, "HTTP 服务器已停止");
+    }
+}
+
 /* ==================== Lua API 函数 ==================== */
 
 /**
@@ -144,6 +163,11 @@ static int l_start(lua_State *L)
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = port;
     config.max_uri_handlers = MAX_HTTP_ROUTES + 2;
+    /* 关键：IDF v5+/v6 的 HTTPD_DEFAULT_CONFIG() 把 uri_match_fn 置为 NULL，
+       回退到 httpd_uri_match_simple（精确匹配），注册的通配路由不会生效，
+       任何请求都会 404（"Nothing matches the given URI"）。
+       必须显式启用通配匹配。 */
+    config.uri_match_fn = httpd_uri_match_wildcard;
     config.stack_size = 4096;
     config.task_priority = 1;
     config.core_id = 0;
@@ -191,17 +215,7 @@ static int l_start(lua_State *L)
 static int l_stop(lua_State *L)
 {
     if (s_server) {
-        httpd_stop(s_server);
-        s_server = NULL;
-
-        /* 释放所有路由内容 */
-        for (int i = 0; i < MAX_HTTP_ROUTES; i++) {
-            if (s_routes[i].used) {
-                free_route(&s_routes[i]);
-            }
-        }
-
-        ESP_LOGI(TAG, "HTTP 服务器已停止");
+        lua_module_http_stop_server();
     } else {
         ESP_LOGW(TAG, "HTTP 服务器未运行");
     }

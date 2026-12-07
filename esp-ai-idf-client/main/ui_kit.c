@@ -57,9 +57,12 @@ lv_obj_t *uik_screen(lv_obj_t *parent)
     lv_obj_remove_style_all(scr);
     lv_obj_set_pos(scr, 0, 0);
     lv_obj_set_size(scr, UIK_W, UIK_H);
-    /* 底色走壁纸（"跟随主题"时退化为主题 bg 纯色），渐变由 LVGL 直接绘制，
-       不额外占内存；列表行/卡片仍是主题色，任何壁纸下对比度都成立 */
-    ui_wallpaper_apply(scr);
+    /* 设置各页统一用主题底色，不铺壁纸：壁纸只服务桌面（功能菜单），
+       进到设置里全是白卡 + 文字，底下再垫一张照片只会让对比度失控。
+       不透明底色同时把屏幕层那张壁纸图彻底挡住。 */
+    const ui_palette_t *pal = ui_theme_palette();
+    lv_obj_set_style_bg_color(scr, lv_color_hex(pal->bg), 0);
+    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(scr, 0, 0);
     lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
     return scr;
@@ -84,6 +87,8 @@ lv_obj_t *uik_header(lv_obj_t *parent, const char *title, const char *caption)
 {
     const ui_palette_t *p = ui_theme_palette();
     lv_obj_t *hdr = transparent_box(parent, 0, 0, UIK_W, UIK_HEADER_H);
+    /* UI 3.0：去掉标题左侧那根 4x18 强调竖条。浅色版靠 22px 标题、
+       字色和 1px 分隔线立层级，多一根色条只是杂讯（设计稿点名要拆的旧元素）。 */
     uik_label(hdr, title, p->text_strong, &font_puhui_22_4, UIK_MARGIN, 7, 0,
               LV_TEXT_ALIGN_LEFT);
     if (caption && caption[0]) {
@@ -91,7 +96,8 @@ lv_obj_t *uik_header(lv_obj_t *parent, const char *title, const char *caption)
                                   150, 12, 78, LV_TEXT_ALIGN_RIGHT);
         lv_label_set_long_mode(cap, LV_LABEL_LONG_DOT);
     }
-    raw_box(hdr, UIK_MARGIN, UIK_DIV_Y, UIK_CONTENT_W, 1, p->border, 0);
+    /* 分隔线用 track 而不是 border：低对比，不抢标题的注意力 */
+    raw_box(hdr, UIK_MARGIN, UIK_DIV_Y, UIK_CONTENT_W, 1, p->track, 0);
     return hdr;
 }
 
@@ -258,7 +264,13 @@ void uik_status_update(uik_status_t *st, int wifi_strength, bool srv_online,
 /* "返回"行左侧板里的 ‹ 箭头：用折线画，不依赖字库里有没有 ‹ 这个字形。
    点坐标相对底板（28x28），静态存储——lv_line 只保存指针不拷贝。 */
 static const lv_point_precise_t s_back_arrow_pts[] = {
-    {18, 8}, {11, 14}, {18, 20},
+    {17, 7}, {10, 13}, {17, 19},
+};
+
+/* 行进方向的矢量 chevron（右侧 ›）。原来用 ">" 字符：字号跟正文一样大、
+   笔画粗细不可控，浅底上像一块脏点。三点折线，2px 圆头，和返回箭头同族。 */
+static const lv_point_precise_t s_chev_pts[] = {
+    {0, 0}, {5, 5}, {0, 10},
 };
 
 static void back_arrow_color(lv_obj_t *plate, uint32_t color)
@@ -283,26 +295,29 @@ lv_obj_t *uik_row(lv_obj_t *parent, int x, int y, int w, int h,
     lv_obj_remove_style_all(row);
     lv_obj_set_pos(row, x, y);
     lv_obj_set_size(row, w, h);
-    lv_obj_set_style_radius(row, 12, 0);
+    lv_obj_set_style_radius(row, 12, 0);          /* design: 22px / 2 */
     lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+    /* 白卡 + 1px 描边常驻：浅底上不分层就糊成一片 */
     lv_obj_set_style_border_width(row, 1, 0);
     lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* 0 焦点条 */
+    /* 0 焦点条：UI 3.0 不再用左侧竖条表示焦点（浅色版靠底色调 + 描边）。
+       对象保留但永远隐藏 —— 调用方按固定下标取子对象，不能少这一个。 */
     lv_obj_t *bar = raw_box(row, 0, (h - 20) / 2, 3, 20, p->accent, 2);
     lv_obj_add_flag(bar, LV_OBJ_FLAG_HIDDEN);
 
-    /* 1 字标底板 / 2 字标 */
-    int text_x = 14;
+    /* 1 图标底板 26x26（design: 52px / 2）+ 淡蓝填充，选中态不再翻实心色 */
+    int text_x = 44;
     lv_obj_t *plate = lv_obj_create(row);
     lv_obj_remove_style_all(plate);
-    lv_obj_set_pos(plate, 10, (h - 28) / 2);
-    lv_obj_set_size(plate, 28, 28);
-    lv_obj_set_style_radius(plate, 9, 0);
+    lv_obj_set_pos(plate, 10, (h - 26) / 2);
+    lv_obj_set_size(plate, 26, 26);
+    lv_obj_set_style_radius(plate, 8, 0);
     lv_obj_set_style_bg_opa(plate, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(plate, 1, 0);
     lv_obj_clear_flag(plate, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_t *plate_lbl = uik_label(plate, "", p->accent, &font_puhui_16_4,
-                                    0, 3, 28, LV_TEXT_ALIGN_CENTER);
+                                    0, 3, 26, LV_TEXT_ALIGN_CENTER);
     if (is_back) {
         /* 返回行：底板照旧，内容换成箭头 —— 与其它行同构，风格一致 */
         lv_obj_add_flag(plate_lbl, LV_OBJ_FLAG_HIDDEN);
@@ -311,17 +326,16 @@ lv_obj_t *uik_row(lv_obj_t *parent, int x, int y, int w, int h,
         lv_obj_set_style_line_width(ln, 2, 0);
         lv_obj_set_style_line_rounded(ln, true, 0);
         lv_obj_set_style_line_color(ln, lv_color_hex(p->accent), 0);
-        text_x = 48;
     } else if (mono && mono[0]) {
         lv_label_set_text(plate_lbl, mono);
-        text_x = 48;
     } else {
         lv_obj_add_flag(plate, LV_OBJ_FLAG_HIDDEN);
+        text_x = 14;
     }
 
-    /* 3 主文本 */
-    int tw = w - text_x - 10;
-    if (style == UIK_ROW_ACTION) tw -= 20;
+    /* 2 主文本 */
+    int tw = w - text_x - 30;
+    if (style == UIK_ROW_ACTION) tw -= 4;
     else if (value && value[0]) tw -= 58;
     lv_obj_t *t = uik_label(row, title ? title : "", p->text, &font_puhui_16_4,
                             text_x, (h - 20) / 2, tw, LV_TEXT_ALIGN_LEFT);
@@ -330,15 +344,22 @@ lv_obj_t *uik_row(lv_obj_t *parent, int x, int y, int w, int h,
     lv_obj_set_height(t, 20);
     lv_label_set_long_mode(t, LV_LABEL_LONG_DOT);
 
-    /* 4 右值 */
+    /* 3 右值 */
     lv_obj_t *v = uik_label(row, value ? value : "", p->dim, &font_puhui_16_4,
-                            w - 66, (h - 20) / 2, 56, LV_TEXT_ALIGN_RIGHT);
+                            w - 80, (h - 20) / 2, 56, LV_TEXT_ALIGN_RIGHT);
     lv_obj_set_height(v, 20);
     lv_label_set_long_mode(v, LV_LABEL_LONG_DOT);
 
-    /* 5 箭头 */
-    uik_label(row, style == UIK_ROW_ACTION ? ">" : "", p->dim,
-              &font_puhui_16_4, w - 18, (h - 20) / 2, 0, LV_TEXT_ALIGN_LEFT);
+    /* 4 箭头：矢量 chevron。行值行/返回行不画（opa=0） */
+    lv_obj_t *chev = lv_line_create(row);
+    lv_obj_remove_style_all(chev);
+    lv_line_set_points(chev, s_chev_pts, 3);
+    lv_obj_set_pos(chev, w - 17, (h - 10) / 2);
+    lv_obj_set_style_line_width(chev, 2, 0);
+    lv_obj_set_style_line_rounded(chev, true, 0);
+    lv_obj_set_style_line_color(chev, lv_color_hex(p->dim), 0);
+    lv_obj_set_style_line_opa(chev, style == UIK_ROW_ACTION ? 110 : 0, 0);
+    lv_obj_remove_flag(chev, LV_OBJ_FLAG_CLICKABLE);
 
     uik_row_set(row, title, value, selected, style == UIK_ROW_DANGER);
     return row;
@@ -374,22 +395,29 @@ void uik_row_set(lv_obj_t *row, const char *title, const char *value,
     lv_obj_t *v = lv_obj_get_child(row, 3);
 
     lv_obj_set_style_bg_color(row, lv_color_hex(selected ? p->card_sel : p->card), 0);
+    /* UI 3.0：白卡 + 1px 描边常驻。浅底上 card(FFFFFF) 与 bg 只差几个色阶，
+       不描边就"糊"成一片；选中时描边转强调色，不再靠左侧竖条指位置。 */
     lv_obj_set_style_border_color(row,
         lv_color_hex(selected ? p->accent : p->border), 0);
-    lv_obj_set_style_border_width(row, selected ? 2 : 1, 0);
+    lv_obj_set_style_border_width(row, 1, 0);
 
-    if (bar) {
-        if (selected) lv_obj_clear_flag(bar, LV_OBJ_FLAG_HIDDEN);
-        else lv_obj_add_flag(bar, LV_OBJ_FLAG_HIDDEN);
-    }
+    (void)bar;   /* 焦点条已废弃，保持隐藏 */
+
     if (plate && !lv_obj_has_flag(plate, LV_OBJ_FLAG_HIDDEN)) {
-        uint32_t plate_bg = danger ? p->track
-                                   : (selected ? p->accent : p->accent_bg);
-        uint32_t plate_fg = danger ? p->danger
-                                   : (selected ? p->on_accent : p->accent);
+        /* 图标底永远淡色：选中只换行的底色和描边，图标跟着翻实心会闪 */
+        uint32_t plate_bg = danger ? p->track : p->accent_bg;
+        uint32_t plate_fg = danger ? p->danger : p->accent;
         lv_obj_set_style_bg_color(plate, lv_color_hex(plate_bg), 0);
+        lv_obj_set_style_border_color(plate, lv_color_hex(plate_fg), 0);
+        lv_obj_set_style_border_opa(plate, danger ? 64 : 44, 0);
         if (plate_lbl) lv_obj_set_style_text_color(plate_lbl, lv_color_hex(plate_fg), 0);
         back_arrow_color(plate, plate_fg);   /* 返回行的箭头跟着同一语义色 */
+    }
+
+    /* 4 箭头：选中转强调色（design: on 态 chevron 用主色 70%） */
+    lv_obj_t *chev = lv_obj_get_child(row, 4);
+    if (chev && lv_obj_is_valid(chev)) {
+        lv_obj_set_style_line_color(chev, lv_color_hex(selected ? p->accent : p->dim), 0);
     }
     if (t) {
         if (title) lv_label_set_text(t, title);
@@ -491,7 +519,7 @@ lv_obj_t *uik_modal(lv_obj_t *parent, int w, int h, uint32_t border_color,
     lv_obj_clear_flag(mask, LV_OBJ_FLAG_SCROLLABLE);
 
     lv_obj_t *card = uik_card(mask, (UIK_W - w) / 2, (UIK_H - h) / 2, w, h,
-                              border_color, 16);
+                              border_color, 20);
     if (card_out) *card_out = card;
     return mask;
 }

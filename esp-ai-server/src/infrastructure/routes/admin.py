@@ -2205,6 +2205,84 @@ async def admin_update_site_settings(data: dict, admin: UserModel = Depends(requ
     return {"code": 0, "message": "网站设置已保存", "data": settings}
 
 
+# ==================== 后台壁纸 ====================
+
+# data/admin_wallpapers/（运行时数据，不随源码更新丢失）
+ADMIN_WALLPAPER_DIR = Path(__file__).resolve().parents[3] / "data" / "admin_wallpapers"
+ADMIN_WALLPAPER_MAX_BYTES = 8 * 1024 * 1024      # 8MB：后台背景图，再大就是没压过
+ADMIN_WALLPAPER_MAX_SIDE = 2560                  # 最长边缩到这个尺寸，4K 原图没必要
+ADMIN_WALLPAPER_URL_PREFIX = "/admin-wallpapers"
+
+
+@router.post("/wallpaper")
+async def admin_upload_wallpaper(
+    file: UploadFile = File(...),
+    admin: UserModel = Depends(require_admin),
+):
+    """上传后台管理界面的背景壁纸。
+
+    前端拿到返回的 url 后写进网站设置的 admin_wallpaper 字段（点保存才生效），
+    这样"换图"和"保存设置"是两步，用户可以先预览再决定。
+    """
+    from PIL import Image
+
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(400, "文件为空")
+    if len(raw) > ADMIN_WALLPAPER_MAX_BYTES:
+        raise HTTPException(400, f"图片不能超过 {ADMIN_WALLPAPER_MAX_BYTES // 1024 // 1024}MB")
+
+    try:
+        img = Image.open(io.BytesIO(raw))
+        img.load()
+    except Exception as e:
+        raise HTTPException(400, f"不是有效的图片文件: {e}")
+
+    # 统一转 JPEG：PNG/WebP 的透明区域压到 JPEG 会变黑，先垫白底
+    if img.mode in ("RGBA", "LA", "P"):
+        img = img.convert("RGBA")
+        bg = Image.new("RGB", img.size, (255, 255, 255))
+        bg.paste(img, mask=img.split()[-1])
+        img = bg
+    else:
+        img = img.convert("RGB")
+
+    # 手机拍的图动辄 4000px，缩到 2560 足够铺满 2K 屏，体积能小一个数量级
+    if max(img.size) > ADMIN_WALLPAPER_MAX_SIDE:
+        img.thumbnail((ADMIN_WALLPAPER_MAX_SIDE, ADMIN_WALLPAPER_MAX_SIDE), Image.LANCZOS)
+
+    ADMIN_WALLPAPER_DIR.mkdir(parents=True, exist_ok=True)
+    name = f"{secrets.token_hex(8)}.jpg"
+    out = ADMIN_WALLPAPER_DIR / name
+    img.save(out, "JPEG", quality=88, optimize=True)
+
+    url = f"{ADMIN_WALLPAPER_URL_PREFIX}/{name}"
+    logger.info(f"[Admin] 上传后台壁纸: {name} ({out.stat().st_size // 1024}KB, {img.size[0]}x{img.size[1]})")
+    _add_oplog(admin.email, "upload_admin_wallpaper", f"上传后台壁纸: {name}")
+    return {"code": 0, "message": "上传成功", "data": {"url": url, "width": img.size[0], "height": img.size[1]}}
+
+
+@router.delete("/wallpaper")
+async def admin_delete_wallpaper(
+    url: str = Query(..., description="要删除的壁纸地址"),
+    admin: UserModel = Depends(require_admin),
+):
+    """删除后台壁纸文件（只删文件，字段由前端清空后走 site-settings 保存）。"""
+    name = (url or "").rsplit("/", 1)[-1]
+    # 只允许删自己目录下的文件：挡住 ../../ 之类的路径穿越
+    if not name or not re.fullmatch(r"[0-9a-f]{8,32}\.jpg", name):
+        raise HTTPException(400, "壁纸地址不合法")
+    target = ADMIN_WALLPAPER_DIR / name
+    try:
+        if target.exists():
+            target.unlink()
+    except Exception as e:
+        logger.warning(f"[Admin] 删除后台壁纸失败: {e}")
+        raise HTTPException(500, f"删除失败: {e}")
+    _add_oplog(admin.email, "delete_admin_wallpaper", f"删除后台壁纸: {name}")
+    return {"code": 0, "message": "已删除", "data": {"url": url}}
+
+
 # ==================== 计费系统 ====================
 
 @router.get("/billing/config")

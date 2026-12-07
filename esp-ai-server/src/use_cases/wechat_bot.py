@@ -107,6 +107,9 @@ class QRLoginState:
     started_at: float = 0.0
     refresh_count: int = 0
     stop_requested: bool = False
+    # 本次 QR 登录是由哪台设备发起的（设备设置页绑定流程）。
+    # 非空时：扫码确认后自动激活 token，并把扫码人绑定到该设备。
+    bind_device_key: str = ""
 
 
 @dataclass
@@ -415,8 +418,13 @@ class WeChatBot:
 
     # ── 二维码登录 ──────────────────────────
 
-    async def qr_login_start(self, account_id: str = "", force: bool = False) -> QRLoginState:
-        """启动二维码登录流程"""
+    async def qr_login_start(self, account_id: str = "", force: bool = False,
+                             bind_device_key: str = "") -> QRLoginState:
+        """启动二维码登录流程
+
+        bind_device_key 非空 = 设备端绑定流程（设置页发起）：
+        扫码确认后自动激活 token 并把扫码人绑定到该设备。
+        """
         if self.state.qr.active and not force:
             return self.state.qr
 
@@ -424,6 +432,7 @@ class WeChatBot:
         self.state.qr = QRLoginState()
         self.state.qr.active = True
         self.state.qr.persisted = False
+        self.state.qr.bind_device_key = bind_device_key
         if account_id:
             self.state.qr.account_id = account_id
         self.state.qr.session_key = f"wxqr-{secrets.token_hex(8)}"
@@ -513,6 +522,19 @@ class WeChatBot:
                         logger.info("[WeChat] 自动激活 token 成功，消息轮询已启动")
                     else:
                         logger.warning("[WeChat] 自动激活 token 失败，无 bot_token")
+                    # 设备端绑定流程：扫码人自动绑定到发起设备并通知设备
+                    if ok and self.state.qr.bind_device_key:
+                        try:
+                            from src.use_cases.wechat_binding import (
+                                finish_device_wechat_bind,
+                            )
+                            await finish_device_wechat_bind(
+                                self.state.qr.bind_device_key,
+                                self.state.qr.ilink_user_id,
+                            )
+                        except Exception as bind_err:
+                            logger.warning(
+                                f"[WeChat] 设备绑定收尾失败: {bind_err}")
                     break
             except WeChatAPIError as e:
                 if "expired" in str(e) or "timeout" in str(e):
@@ -563,6 +585,16 @@ class WeChatBot:
         elif status == "scanned":
             self.state.qr.status = QRStatus.SCANNED.value
             self.state.qr.message = "已扫码，请在微信中确认。"
+            # 设备端绑定流程：实时把进度推到设备屏
+            if self.state.qr.bind_device_key:
+                try:
+                    from src.use_cases.wechat_binding import (
+                        _send_instruct_raw, _notify_device_bind_stage,
+                    )
+                    _notify_device_bind_stage(
+                        self.state.qr.bind_device_key, "已扫码，请在微信中确认")
+                except Exception:
+                    pass
         elif status == "scaned_but_redirect":
             if redirect_host:
                 self.state.qr.current_api_base_url = f"https://{redirect_host}"

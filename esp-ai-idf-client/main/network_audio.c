@@ -16,6 +16,7 @@
 #include "eeui_port.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"  /* heap_caps_malloc：HTTP 读缓冲优先放 PSRAM */
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/idf_additions.h"  /* xTaskCreatePinnedToCoreWithCaps / vTaskDeleteWithCaps */
@@ -44,8 +45,9 @@ typedef struct {
 // 由 cmd_play_music 设置为 true，由 network_audio_stop / cmd_stop_music / 唤醒清为 false
 static volatile bool s_auto_continue = false;
 
-// HTTP 读取缓冲区（与 Arduino 一致，增大可提升吞吐）
-#define HTTP_READ_BUF 4096
+// HTTP 读取缓冲区（设备本地拉流）：PSRAM 分配，加大可吸收网络抖动，
+// 降低解码缓冲饥饿导致的卡顿
+#define HTTP_READ_BUF 16384
 
 // HTTP 事件处理器
 static esp_err_t http_event_handler(esp_http_client_event_t *evt)
@@ -124,7 +126,11 @@ static void network_audio_task(void *pvParameters)
     audio_spk_play();
 
     // 流式读取并写入解码器
-    char *buf = malloc(HTTP_READ_BUF);
+    // 读缓冲优先放 PSRAM（16KB 内部 RAM 放不下）；无 PSRAM 的板子回退内部 RAM
+    char *buf = heap_caps_malloc(HTTP_READ_BUF, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) {
+        buf = malloc(HTTP_READ_BUF);
+    }
     if (!buf) {
         ESP_LOGE(TAG, "缓冲区分配失败");
         goto cleanup;
@@ -243,11 +249,22 @@ esp_err_t network_audio_play(const char *url)
     }
 
     // 旧任务退出后，其 cleanup 已释放 s_current_url 并置 NULL。
-    // 若超时未退出，s_current_url 可能仍非空——此时不释放（让旧任务自己清理），
-    // 避免与旧任务 cleanup 产生双重释放/释放后使用竞态。
+    // 若 network_audio_stop 的 1 秒等待超时，旧任务可能仍阻塞在 HTTP 读
+    // （读超时最长 15s）——此时不能直接放弃：停止后立刻重新点播会全部被拒。
+    // 改为有界等待旧任务自行退出并清理（它退出时会释放 s_current_url），
+    // 最多等 16s（15s 读超时 + 余量），正常情况 1s 内即可继续。
     if (s_current_url) {
-        ESP_LOGW(TAG, "旧任务未在超时内退出，s_current_url 仍非空，放弃本次播放");
-        return ESP_FAIL;
+        ESP_LOGW(TAG, "旧任务未退出，等待其清理后继续（最多 16s）...");
+        int waited_ms = 0;
+        while (s_current_url && waited_ms < 16000) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            waited_ms += 100;
+        }
+        if (s_current_url) {
+            ESP_LOGW(TAG, "旧任务 16s 仍未退出，放弃本次播放");
+            return ESP_FAIL;
+        }
+        ESP_LOGI(TAG, "旧任务已退出，继续本次播放");
     }
 
     // 确认旧任务已退出后再分配新 URL。URL 由任务持有并自行释放，
@@ -266,6 +283,11 @@ esp_err_t network_audio_play(const char *url)
     s_current_url = params->url;
 
     s_playing = true;
+
+    // 激活电源管理：退出 WiFi modem sleep。Lua music.play 直通本函数，
+    // 不像服务端 play_audio 路径那样经过 websocket 激活；若不激活，
+    // WiFi 停在待机省电（MIN_MODEM），拉流延迟抖动大导致播放卡顿。
+    power_manager_set_active(true);
 
     // 显示音乐播放器覆盖层
     eeui_port_show_music_player();

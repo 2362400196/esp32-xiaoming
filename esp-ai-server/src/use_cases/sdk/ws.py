@@ -15,6 +15,8 @@ from typing import Any
 
 import websockets
 
+from src.infrastructure.plugin_security import require_permission
+
 logger = logging.getLogger(__name__)
 
 # 全局会话缓存: session_id -> websocket.WebSocketClientProtocol
@@ -24,6 +26,7 @@ _session_counter = 0
 
 async def ws_connect(url: str, headers: dict | None = None) -> str:
     """创建 WebSocket 连接，返回 session_id。"""
+    require_permission("network", f"建立 WebSocket 连接 {url}")
     global _session_counter
     try:
         extra_headers = dict(headers or {})
@@ -40,6 +43,7 @@ async def ws_connect(url: str, headers: dict | None = None) -> str:
 
 async def ws_send(session_id: str, data: bytes) -> None:
     """通过 WebSocket 发送二进制数据。"""
+    require_permission("network", "WebSocket 发送数据")
     ws = _sessions.get(session_id)
     if ws is None:
         raise RuntimeError(f"WebSocket 会话不存在: {session_id}")
@@ -52,6 +56,7 @@ async def ws_send(session_id: str, data: bytes) -> None:
 
 async def ws_recv(session_id: str, timeout: float = 0.1) -> bytes | None:
     """从 WebSocket 接收数据（带超时），返回 bytes 或 None。"""
+    require_permission("network", "WebSocket 接收数据")
     ws = _sessions.get(session_id)
     if ws is None:
         raise RuntimeError(f"WebSocket 会话不存在: {session_id}")
@@ -78,6 +83,7 @@ async def ws_close(session_id: str, discard: bool = False) -> None:
                  （例如合成中途被打断、服务端静默关闭），必须真正关闭、
                  不要归还连接池给下一次请求复用。
     """
+    require_permission("network", "关闭 WebSocket 连接")
     ws = _sessions.pop(session_id, None)
     if ws is None:
         return

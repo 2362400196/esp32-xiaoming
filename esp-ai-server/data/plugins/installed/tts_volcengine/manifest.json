@@ -1,13 +1,16 @@
 {
-    "id": "tts_volcengine",
-    "name": "火山引擎 TTS 提供商",
-    "version": "1.0.0",
-    "author": "system",
-    "description": "通过火山引擎 TTS WebSocket 接口提供语音合成服务",
-    "api_version": "1.0",
-    "optional": true,
-    "permissions": ["network"],
-    "provides": {
-        "tts": ["volcengine"]
-    }
+  "id": "tts_volcengine",
+  "name": "火山引擎 TTS 提供商",
+  "version": "1.0.0",
+  "author": "system",
+  "description": "通过火山引擎 TTS WebSocket 接口提供语音合成服务",
+  "api_version": "1.0",
+  "permissions": [
+    "network"
+  ],
+  "provides": {
+    "tts": [
+      "volcengine"
+    ]
+  }
 }

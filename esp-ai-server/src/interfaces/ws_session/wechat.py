@@ -1,8 +1,12 @@
-"""WS 会话微信回复：把本轮 LLM 回复发回微信用户。"""
+"""WS 会话微信回复：把本轮 LLM 回复发回微信用户。
+
+注意：「收到微信消息」事件（EVENT_WECHAT_MESSAGE）的发布点在
+wechat_bot 插件的 on_wechat_message（收到即发布）；这里只负责回发，
+不再重复发布，避免同一条消息收到+回复双重触发订阅方。
+"""
 from __future__ import annotations
 
 from src.infrastructure.logging import get_logger
-from src.use_cases.sdk.events import EVENT_WECHAT_MESSAGE, publish
 
 logger = get_logger(__name__)
 
@@ -29,8 +33,6 @@ class WechatMixin:
             if bot and hasattr(bot, 'send_text') and reply_text:
                 await bot.send_text(wechat_chat_id, reply_text)
                 logger.info(f"[WeChat] LLM 回复已发送到微信 {wechat_chat_id[:20]}: {reply_text[:60]}")
-                # 微信消息事件 → 发布给订阅插件（publish 内部容错）
-                publish(EVENT_WECHAT_MESSAGE, chat_id=wechat_chat_id, text=reply_text)
         except Exception as e:
             logger.error(f"[WeChat] 发送 LLM 回复到微信失败: {e}", exc_info=True)
 

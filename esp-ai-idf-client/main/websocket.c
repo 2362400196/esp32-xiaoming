@@ -419,9 +419,83 @@ static uint8_t *s_bin_msg_buf = NULL;
 static size_t s_bin_msg_buf_cap = 0;
 static size_t s_bin_msg_expected_len = 0;
 static size_t s_bin_msg_received_len = 0;
+// 文本消息分片重组缓冲。
+// esp_websocket_client 的接收缓冲只有 4KB（见 websocket_cfg.buffer_size），
+// 超过它的帧会被拆成多个 DATA 事件上报，续片 payload_offset > 0。
+// 原来文本分支对**每一片**单独 cJSON_Parse，长报文必然解析失败并被静默丢弃：
+// 例如 make_app 下发整段 Lua 的 sd_write（5~8KB）→ 设备什么都没收到 →
+// 服务端等不到 device_state_result 只能超时重试 → 用户看到"游戏没做出来"。
+static char *s_txt_msg_buf = NULL;
+static size_t s_txt_msg_buf_cap = 0;
+static size_t s_txt_msg_expected_len = 0;
+static size_t s_txt_msg_received_len = 0;
 // 当前分片消息的首片 op（esp_websocket_client 续片上报 op_code=0x00，
 // 须按首片 op 路由到文本/二进制处理，见 WEBSOCKET_EVENT_DATA）
 static uint8_t s_rx_msg_op = 0;
+
+/* 文本分片重组：收全返回 true，并通过 out_ptr/out_len 给出完整报文
+   （单帧小报文直接指回 data->data_ptr，不拷贝）。
+   与 handle_audio_binary_event 的二进制重组同构。 */
+static bool ws_text_reassemble(const esp_websocket_event_data_t *data,
+                               const char **out_ptr, size_t *out_len)
+{
+    if (data->payload_len <= 0 || data->data_len <= 0) {
+        return false;
+    }
+    size_t total  = (size_t)data->payload_len;
+    size_t offset = (size_t)data->payload_offset;
+    size_t len    = (size_t)data->data_len;
+
+    if (offset == 0 && len == total) {
+        // 常见情况：一帧装得下，不需要拼
+        s_txt_msg_expected_len = 0;
+        s_txt_msg_received_len = 0;
+        *out_ptr = data->data_ptr;
+        *out_len = len;
+        return true;
+    }
+
+    if (offset == 0) {
+        s_txt_msg_expected_len = total;
+        s_txt_msg_received_len = 0;
+        // +1 给 '\0'：cJSON_ParseWithLength 不需要，但日志/字符串比较要
+        if (s_txt_msg_buf_cap < total + 1) {
+            char *nb = (char *)realloc(s_txt_msg_buf, total + 1);
+            if (!nb) {
+                ESP_LOGE(TAG, "文本重组缓冲分配失败: %d 字节", (int)(total + 1));
+                free(s_txt_msg_buf);
+                s_txt_msg_buf = NULL;
+                s_txt_msg_buf_cap = 0;
+                s_txt_msg_expected_len = 0;
+                return false;
+            }
+            s_txt_msg_buf = nb;
+            s_txt_msg_buf_cap = total + 1;
+        }
+    }
+
+    if (!s_txt_msg_buf || s_txt_msg_expected_len != total ||
+        offset + len > s_txt_msg_expected_len) {
+        ESP_LOGW(TAG, "丢弃异常文本分片: off=%d len=%d total=%d expected=%d",
+                 (int)offset, (int)len, (int)total, (int)s_txt_msg_expected_len);
+        s_txt_msg_expected_len = 0;
+        s_txt_msg_received_len = 0;
+        return false;
+    }
+
+    memcpy(s_txt_msg_buf + offset, data->data_ptr, len);
+    size_t end = offset + len;
+    if (end > s_txt_msg_received_len) {
+        s_txt_msg_received_len = end;
+    }
+    if (s_txt_msg_received_len < s_txt_msg_expected_len) {
+        return false;   // 还没收全，等续片
+    }
+    s_txt_msg_buf[s_txt_msg_expected_len] = '\0';
+    *out_ptr = s_txt_msg_buf;
+    *out_len = s_txt_msg_expected_len;
+    return true;
+}
 
 // 发送音频播放完成确认（纯发送，不包含显示清理）
 // session_status: "02" = 继续对话, "03" = 会话结束
@@ -1178,12 +1252,22 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
         }
 
         if (msg_op == 0x01) {  // 文本消息
+            // 先按 payload_offset 重组分片：单帧小报文直接用自己的指针，
+            // 超过 4KB 的（整段 Lua 的 sd_write 等）拼完再解析。
+            const char *tptr = NULL;
+            size_t tlen = 0;
+            if (!ws_text_reassemble(data, &tptr, &tlen)) {
+                ESP_LOGD(TAG, "文本分片 %d/%d，等待续片",
+                         (int)(data->payload_offset + data->data_len), (int)data->payload_len);
+                return;
+            }
+
             // 文本消息用 LOGV——内容可能包含用户语音识别结果/LLM 回复，
             // 不能在默认日志级别打进串口
-            ESP_LOGV(TAG, "收到文本消息: %.*s", data->data_len, data->data_ptr);
+            ESP_LOGV(TAG, "收到文本消息: %.*s", (int)tlen, tptr);
 
             // 处理纯文本 "session_end" 消息
-            if (data->data_len == 11 && memcmp(data->data_ptr, "session_end", 11) == 0) {
+            if (tlen == 11 && memcmp(tptr, "session_end", 11) == 0) {
                 ESP_LOGI(TAG, "收到 session_end 纯文本");
                 // 与 Arduino 一致：如果 drain 动作已在等待，跳过
                 if (s_ws_mutex) xSemaphoreTake(s_ws_mutex, portMAX_DELAY);
@@ -1217,8 +1301,8 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
                 return;
             }
 
-            // 解析JSON消息
-            cJSON *json = cJSON_ParseWithLength(data->data_ptr, data->data_len);
+            // 解析JSON消息（分片已重组，统一用 tptr/tlen）
+            cJSON *json = cJSON_ParseWithLength(tptr, tlen);
             if (json) {
                 cJSON *type = cJSON_GetObjectItem(json, "type");
                 if (type && cJSON_IsString(type)) {

@@ -1,0 +1,22 @@
+{
+    "id": "app_factory",
+    "name": "应用工厂",
+    "version": "1.0.0",
+    "author": "system",
+    "description": "用户说想要什么，AI 现场写 Lua 应用、校验后装到设备桌面",
+    "api_version": "1.0",
+    "optional": false,
+    "frontend": true,
+    "frontend_config": {
+        "nav_label": "应用工厂",
+        "nav_icon": "grid",
+        "width": "narrow"
+    },
+    "requires": [],
+    "permissions": [
+        "device",
+        "file_read",
+        "file_write",
+        "subprocess"
+    ]
+}

@@ -177,7 +177,7 @@ asyncio.run(main())
 
 ## 内置工具
 
-内置工具不再集中写在单个 `builtin_tools.py`，而是由 **插件** 提供：每个插件在自己的 `plugin.py` 里用 `@tool()` 注册，插件被启用后工具自动进入该设备的工具列表。当前共 17 个内置插件、82 个工具，完整清单见[全功能总览 · 服务端功能](/guide/features)。
+内置工具不再集中写在单个 `builtin_tools.py`，而是由 **插件** 提供：每个插件在自己的 `plugin.py` 里用 `@tool()` 注册，插件被启用后工具自动进入该设备的工具列表。当前共 17 个内置插件（4 核心 + 13 可选）、86 个工具，完整清单见[全功能总览 · 服务端功能](/guide/features)。
 
 按插件分组：
 
@@ -191,13 +191,48 @@ asyncio.run(main())
 | `weather`（天气） | `get_weather`、`save_config`、`test_weather_query` |
 | `diary`（日记） | `read_diary`、`write_diary`、`search_diary` |
 | `growth`（成长系统） | `get_diary_entries`、`get_user_profile_analysis`、`get_emotion_trend`、`get_diary_summary`、`analyze_conversation_quality`、`get_self_learned_skills` |
-| `games`（小游戏/电子书） | `enter_game_menu`、`exit_game_mode`、`list_games`、`play_game`、`open_ebook`、`install_games`、`install_ebooks` |
+| `app_factory`（应用工厂，追加工具） | 游戏与电子书语音入口：`enter_game_menu`、`exit_game_mode`、`list_games`、`play_game`、`open_ebook`、`install_games`、`install_ebooks`；应用内容统一存于 `data/apps/` |
 | `family_board`（家庭留言板） | `family_board_list_devices`、`family_board_send`、`family_board_read`、`family_board_manage` |
 | `device_config` / `device_control` | `read_device_config`、`write_device_config`；`test_device`、`execute_lua`、`stop_lua` |
 | `mcp_manager` / `http_tool` / `screen` / `dht11_sensor` | `list_mcp_servers`、`add_mcp_server`、`remove_mcp_server`、`toggle_mcp_server_status`；`http_request`；`set_screen_rotation`；`read_dht11` |
 | `wechat_bot`（微信集成） | `send_wechat_message`、`send_wechat_image`、`get_wechat_binding_status`、`list_wechat_bindings`、`get_wechat_qr_login_status` |
 
 > 想给所有设备加固定工具，可以写在 `src/use_cases/custom/`（`@tool()` 自动注册，不依赖插件启用状态）。
+
+## 事件总线（Events）
+
+服务端内置发布/订阅事件总线（`src/use_cases/sdk/events.py`），插件可在运行期感知系统事件并做出反应。自动化规则引擎（`lua_trigger.py`）就建立在它之上——订阅事件、匹配规则、触发设备 Lua 脚本。
+
+### 可用事件
+
+| 事件常量 | 值 | 触发时机 | payload |
+|---------|-----|---------|---------|
+| `EVENT_DEVICE_ONLINE` | `device_online` | 设备 WS 连接就绪 | `device_id` |
+| `EVENT_DEVICE_OFFLINE` | `device_offline` | 设备断连 | `device_id` |
+| `EVENT_SESSION_START` | `session_start` | 语音会话开始 | `device_key` |
+| `EVENT_SESSION_END` | `session_end` | 会话结束/断连 | `device_key` |
+| `EVENT_WECHAT_MESSAGE` | `wechat_message` | 微信 Bot 收到消息（`wechat_bot` 插件发布） | `chat_id`、`text` |
+
+### 订阅与发布
+
+```python
+from src.use_cases.sdk import events
+
+def on_wechat(chat_id="", text="", **_):
+    if "打卡" in text:
+        ...  # 你的逻辑
+
+# 订阅（返回 sub_id，可用于取消）
+sub_id = events.subscribe(events.EVENT_WECHAT_MESSAGE, on_wechat, plugin_name="my_plugin")
+
+# 取消订阅
+events.unsubscribe(sub_id)
+
+# 发布事件（同步分发到所有订阅者，异常被隔离不会影响发布方）
+events.publish(events.EVENT_WECHAT_MESSAGE, chat_id="xxx", text="你好")
+```
+
+> `subscribe` 的回调异常会被捕获并记日志，不影响其他订阅者；`plugin_name` 用于标识来源。
 
 ## 自定义工具开发
 

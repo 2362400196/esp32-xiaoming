@@ -16,6 +16,7 @@
 #include "lua_module_keys.h"
 
 #include "keys.h"
+#include "game_mode.h"
 #include "lauxlib.h"
 
 static int l_keys_poll(lua_State *L)
@@ -44,7 +45,14 @@ static int l_keys_suppressed(lua_State *L)
 
 static int l_keys_game(lua_State *L)
 {
-    lua_pushboolean(L, keys_game_mode_active());
+    /* 必须同时满足"按键处于游戏模式"和"游戏真的还在运行"。
+       只看按键模式会漏掉一个致命时序：长按 BOOT 退出游戏时 game_mode_exit()
+       先把按键模式关掉，但脚本要等到下一次 poll 才会看到；如果这期间用户
+       回到了功能菜单，菜单为了收 A/B 键又会 keys_set_game_mode(true)——
+       脚本的 keys.game() 于是重新变成 true，它以为还在游戏里，继续渲染，
+       结果就是"回到桌面再开 AI 聊天，画面又跳回游戏"，只有重启才停得下来。
+       game_mode_active() 是退出时立刻清掉的，用它兜底就不会被重新点亮。 */
+    lua_pushboolean(L, keys_game_mode_active() && game_mode_active());
     return 1;
 }
 

@@ -2,7 +2,7 @@
 
 ## 概述
 
-系统采用 **SQLite** 作为唯一持久化存储，通过 WAL 模式提升并发读写能力。数据访问层未引入 Alembic 迁移工具，而是依赖 `Base.metadata.create_all` 的幂等特性完成建表。整个持久化体系由基础设施层（`infrastructure/db`）、领域抽象层（`domain/repositories.py`）与仓储实现层（`infrastructure/db/repositories/`）三部分组成，共 20 张表，账号、设备、记忆、本领、成长、计费、市场数据均已入库；微信绑定与对讲好友/留言仍走 `data/*.json`（见文末「非数据库存储」）。
+系统采用 **SQLite** 作为唯一持久化存储，通过 WAL 模式提升并发读写能力。数据访问层未引入 Alembic 迁移工具，而是依赖 `Base.metadata.create_all` 的幂等特性完成建表。整个持久化体系由基础设施层（`infrastructure/db`）、领域抽象层（`domain/repositories.py`）与仓储实现层（`infrastructure/db/repositories/`）三部分组成，共 22 张表，账号、设备、记忆、本领、成长、计费、市场数据、自动化规则均已入库；微信绑定与对讲好友/留言仍走 `data/*.json`（见文末「非数据库存储」）。
 
 ## 引擎配置
 
@@ -32,7 +32,7 @@ PRAGMA 的挂载通过 `event.listens_for(sync_engine, "connect")` 实现，即�
 
 ## 表结构设计
 
-20 张表按职责划分为 9 个 model 文件：user / device / memory / growth（含闹钟）/ skill / emo / billing / marketplace / site_setting。所有继承 `TimestampMixin` 的表都自动获得 `created_at`/`updated_at` 两个 `Float` 类型字段，存储 UNIX 时间戳秒，其中 `updated_at` 通过 `onupdate` 自动刷新。
+22 张表按职责划分为 11 个 model 文件：user / device / memory / growth（含闹钟）/ skill / emo / billing / marketplace / site_setting / user_setting / lua_trigger。所有继承 `TimestampMixin` 的表都自动获得 `created_at`/`updated_at` 两个 `Float` 类型字段，存储 UNIX 时间戳秒，其中 `updated_at` 通过 `onupdate` 自动刷新。
 
 ### users 表
 
@@ -287,6 +287,25 @@ PRAGMA 的挂载通过 `event.listens_for(sync_engine, "connect")` 实现，即�
 
 `SiteSettingModel`（+`TimestampMixin`），固定单行 `id=1`，`settings_json` 存全部网站设置（站点名、公告、注册开关等），管理后台可视化编辑，未登录也可读取公开部分。
 
+### lua_triggers 表
+
+`LuaTriggerModel`（+`TimestampMixin`），自动化规则表：当某事件发生（或定时到达）时，通过 `lua_execute` 在目标设备上执行一段 Lua 脚本。引擎见 `src/use_cases/lua_trigger.py`，用户操作见[自动化](/guide/app/automation)。
+
+| 列名 | 类型 | 说明 |
+|---|---|---|
+| `id` | `String(36)` PK | 规则 UUID |
+| `device_id` | `String(128)` INDEX | 目标设备（device_key 或 MAC）；`wechat_message` 事件可为空 = 从消息绑定关系解析 |
+| `event` | `String(32)` INDEX | 触发事件：`wechat_message` / `device_online` / `session_start` / `timer_interval` / `timer_daily` |
+| `match_text` | `String(256)` | 事件过滤（微信消息包含该子串才触发，空 = 不过滤）|
+| `code` | `Text` | 触发时下发的 Lua 脚本（可访问 `__event` 变量获取事件载荷）|
+| `interval_seconds` | `Integer` | `timer_interval` 事件的间隔秒数 |
+| `daily_time` | `String(5)` | `timer_daily` 事件的每日触发时刻 `HH:MM` |
+| `enabled` | `Boolean` | 规则启用开关 |
+| `timeout` | `Float` | `lua_execute` 等待设备响应的超时秒数（默认 8）|
+| `cooldown_seconds` | `Integer` | 事件防抖（同一规则两次触发最小间隔）|
+| `last_fired_at` / `last_fired_day` | `Float` / `String(10)` | 上次触发时间戳 / 触发日期（daily 当日去重）|
+| `note` | `String(256)` | 备注 |
+
 ### 非数据库存储
 
 部分运行数据仍以 JSON 文件落在 `data/` 下，迁移或备份时需一并处理：
@@ -298,6 +317,8 @@ PRAGMA 的挂载通过 `event.listens_for(sync_engine, "connect")` 实现，即�
 | `data/intercom_messages.json` | 对讲离线留言 |
 | `data/plugins/kv/{device}/` | 插件 KV 存储（按设备隔离，解绑时清除）|
 | `data/devices/{device}/skills/` | 设备级本领文件 |
+| `data/apps/` | 设备端应用商店统一应用库（每个应用一个目录：manifest + store_meta + 脚本 + 封面）|
+| `data/apps/_device_installed.json` | 各设备已装应用登记（固件开机同步时上报）|
 
 ## 迁移机制
 

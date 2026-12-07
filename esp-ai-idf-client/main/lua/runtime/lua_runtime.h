@@ -98,6 +98,19 @@ lua_State *lua_runtime_new_state(void);
 void lua_runtime_set_args(lua_State *L, const char *args_json);
 
 /**
+ * @brief 顺延当前正在执行的脚本的超时预算
+ *
+ * 供阻塞式 Lua C 函数（如 ai.ask 等待服务端响应）在阻塞前调用：
+ * 截止时间与 3 秒硬限制的起始时间同时向后推 extra_ms，
+ * 避免「C 函数里等了几秒 → 返回后钩子立即判定超时」。
+ * 游戏模式（无截止时间）调用无效果。
+ *
+ * @param L         当前 Lua 状态
+ * @param extra_ms  追加的毫秒数
+ */
+void lua_runtime_extend_deadline(lua_State *L, int64_t extra_ms);
+
+/**
  * @brief 检查当前执行是否被请求停止（在钩子中使用）
  */
 bool lua_runtime_stop_requested(lua_State *L);

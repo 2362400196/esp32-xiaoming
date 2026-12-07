@@ -18,8 +18,10 @@ from src.use_cases.pipeline.mp3 import _estimate_word_timestamps, mp3_duration_m
 from src.use_cases.pipeline.prompt_cache import PROMPT_CACHE_TTL, prewarm_prompt_caches
 from src.use_cases.pipeline.signals import (
     DEFAULT_MEMORY_SEARCH_KEYWORDS,
+    LLM_CONNECT_FAILED_REPLY,
     LLM_ERROR_PREFIX,
     LLM_INSUFFICIENT_BALANCE_REPLY,
+    LLM_RETRYABLE_MARKERS,
     STOP_PIPELINE_SENTINEL,
     llm_stream_error_token,
 )
@@ -35,6 +37,8 @@ __all__ = [
     "STOP_PIPELINE_SENTINEL",
     "LLM_ERROR_PREFIX",
     "LLM_INSUFFICIENT_BALANCE_REPLY",
+    "LLM_CONNECT_FAILED_REPLY",
+    "LLM_RETRYABLE_MARKERS",
     "llm_stream_error_token",
     "DEFAULT_MEMORY_SEARCH_KEYWORDS",
     "PROMPT_CACHE_TTL",

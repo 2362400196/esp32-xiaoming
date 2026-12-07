@@ -48,7 +48,7 @@ async def gpio_mode(pin: int, mode: str = "output", tool_manager=None, device_ke
         return "设备未连接"
     mode_upper = mode.upper()
     if mode_upper not in ("OUTPUT", "INPUT", "INPUT_PULLUP", "INPUT_PULLDOWN"):
-        return f"不支持的模式: {mode}（可选: output/input/input_pullup）"
+        return f"不支持的模式: {mode}（可选: output/input/input_pullup/input_pulldown）"
     try:
         await channel.send_json({
             "type": "hardware-fns",
@@ -105,9 +105,20 @@ async def gpio_read(pin: int, tool_manager=None, device_key: str = "") -> int:
         device_key = get_device_key(tool_manager)
     if not device_key:
         return -1
+    # 注意：固件 execute_lua 只回传 print 输出，脚本 return 值会被丢弃，
+    # 因此这里必须用 print 传回结果，且 require/调用都要 pcall 兜底
+    # （模块缺失时 require 会抛错导致整个脚本失败）。
+    lua_code = (
+        "local ok, g = pcall(require, 'gpio')\n"
+        "if ok and g and g.read then\n"
+        "  local ok2, v = pcall(g.read, %d)\n"
+        "  if ok2 and v ~= nil then print(tostring(v)) return end\n"
+        "end\n"
+        "print('-1')"
+    ) % pin
     result, status, detail = await request_device_result(
         tool_manager, "execute_lua", "_pending_lua_future",
-        data=f"local gpio=require('gpio'); return tostring(gpio.read({pin}))",
+        data=lua_code,
         timeout=5.0,
     )
     if status == "ok":
@@ -159,7 +170,7 @@ async def pwm_write(pin: int, duty: int, freq: int = 5000, tool_manager=None, de
 async def adc_read(pin: int, tool_manager=None, device_key: str = "") -> int:
     """读取 ADC 模拟值。
 
-    ESP32-S3 ADC1 通道对应 GPIO1~10，返回 12bit 原始值 0-4095。
+    ESP32-S3 ADC1 通道对应 GPIO1~10。
 
     Args:
         pin: GPIO 引脚编号（1-10，ADC1 通道）
@@ -167,7 +178,8 @@ async def adc_read(pin: int, tool_manager=None, device_key: str = "") -> int:
         device_key: 设备标识，为空时自动推断
 
     Returns:
-        0-4095 的原始 ADC 值，-1 表示读取失败
+        电压值（毫伏，经校准），-1 表示读取失败。
+        注意：固件 adc 模块返回的是校准后的毫伏值而非原始 12bit 值。
     """
     require_permission("device", "读取 ADC 模拟值")
     if not device_key and tool_manager:
@@ -176,15 +188,19 @@ async def adc_read(pin: int, tool_manager=None, device_key: str = "") -> int:
         return -1
     if pin < 1 or pin > 10:
         return -1
+    # 固件 adc 模块的真实 API 是 adc.new(gpio) 返回句柄、句柄:read() 返回毫伏；
+    # 模块表上没有 adc.read(pin)。回执只含 print 输出，故用 print 传回。
     lua_code = (
-        f"local adc = require('adc')\n"
-        f"if adc then\n"
-        f"  local val = adc.read({pin})\n"
-        f"  return tostring(val)\n"
-        f"else\n"
-        f"  return '0'\n"
-        f"end"
-    )
+        "local ok, adc = pcall(require, 'adc')\n"
+        "if ok and adc and adc.new then\n"
+        "  local ok2, ch = pcall(adc.new, %d)\n"
+        "  if ok2 and ch then\n"
+        "    local ok3, mv = pcall(function() return ch:read() end)\n"
+        "    if ok3 and mv ~= nil then print(tostring(mv)) return end\n"
+        "  end\n"
+        "end\n"
+        "print('-1')"
+    ) % pin
     result, status, detail = await request_device_result(
         tool_manager, "execute_lua", "_pending_lua_future",
         data=lua_code,

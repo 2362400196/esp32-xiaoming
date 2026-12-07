@@ -1,5 +1,5 @@
 ﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿<template>
-  <div class="admin-layout">
+  <div class="admin-layout" :style="wallpaperVars">
     <!-- 左侧边栏 -->
     <aside class="admin-sidebar">
       <div class="sidebar-brand">
@@ -1092,6 +1092,37 @@
               </div>
             </div>
           </div>
+
+          <!-- 后台壁纸：只影响这个管理界面，不影响设备小屏 -->
+          <div class="site-form-card" style="margin-top:18px">
+            <div class="site-form-head">
+              <div>
+                <h3 class="table-title">后台壁纸</h3>
+                <p class="table-sub">管理界面铺一张背景图，只影响这个后台页面，不改设备壁纸</p>
+              </div>
+              <div style="display:flex;gap:8px">
+                <input ref="wallpaperInput" type="file" accept="image/*" style="display:none" @change="onWallpaperPicked" />
+                <button class="btn btn-mint" :disabled="uploadingWallpaper" @click="pickWallpaper">
+                  {{ uploadingWallpaper ? '上传中…' : (siteForm.admin_wallpaper ? '更换壁纸' : '上传壁纸') }}
+                </button>
+                <button v-if="siteForm.admin_wallpaper" class="btn btn-ghost" @click="clearWallpaper">移除</button>
+              </div>
+            </div>
+
+            <div class="site-form-body">
+              <div class="wallpaper-preview" :class="{ empty: !siteForm.admin_wallpaper }"
+                   :style="siteForm.admin_wallpaper ? { backgroundImage: `url(${siteForm.admin_wallpaper})` } : {}">
+                <span v-if="!siteForm.admin_wallpaper">还没有设置壁纸 · 支持 JPG / PNG / WebP，单张 8MB 内</span>
+              </div>
+              <div class="form-row" v-if="siteForm.admin_wallpaper">
+                <label class="form-label">壁纸强度 {{ siteForm.admin_wallpaper_opacity }}%</label>
+                <input class="wallpaper-range" type="range" min="0" max="100" step="5"
+                       v-model="siteForm.admin_wallpaper_opacity"
+                       @change="saveSiteSettings" />
+                <p class="form-hint">越大背景越清楚；文字不好认就调小一点</p>
+              </div>
+            </div>
+          </div>
         </section>
 
         <!-- 计费系统 -->
@@ -2021,8 +2052,71 @@ function toggleBackups() {
 const broadcastText = ref('')
 
 // 网站设置
-const siteForm = ref({ site_name: '', site_subtitle: '', site_logo: '', site_footer: '', site_icp: '', login_welcome: '' })
+const siteForm = ref({
+  site_name: '', site_subtitle: '', site_logo: '', site_footer: '', site_icp: '', login_welcome: '',
+  admin_wallpaper: '', admin_wallpaper_opacity: '30',
+})
 const savingSite = ref(false)
+
+// 后台背景壁纸：用 CSS 变量驱动 .admin-layout::before，
+// 这样透明度可调，也不用把整页背景图铺在内容层上（文字会看不清）
+const wallpaperVars = computed(() => {
+  const url = siteForm.value.admin_wallpaper
+  const raw = Number(siteForm.value.admin_wallpaper_opacity)
+  const op = Number.isFinite(raw) ? Math.min(100, Math.max(0, raw)) / 100 : 0.3
+  return {
+    '--admin-wallpaper': url ? `url("${url}")` : 'none',
+    '--admin-wallpaper-opacity': String(op),
+  }
+})
+
+const uploadingWallpaper = ref(false)
+const wallpaperInput = ref(null)
+
+function pickWallpaper() { wallpaperInput.value?.click() }
+
+async function onWallpaperPicked(ev) {
+  const file = ev.target.files?.[0]
+  ev.target.value = ''            // 允许重复选同一个文件
+  if (!file) return
+  if (!file.type.startsWith('image/')) { emit('toast', '请选择图片文件'); return }
+  uploadingWallpaper.value = true
+  try {
+    const res = await api.adminUploadWallpaper(file)
+    if (res.status === 200 && res.data?.code === 0) {
+      const old = siteForm.value.admin_wallpaper
+      siteForm.value.admin_wallpaper = res.data.data.url
+      // 换图后立刻落库，用户不用再点一次"保存设置"
+      const save = await api.adminSaveSiteSettings({
+        admin_wallpaper: siteForm.value.admin_wallpaper,
+        admin_wallpaper_opacity: siteForm.value.admin_wallpaper_opacity,
+      })
+      if (save.status === 200 && save.data?.code === 0) {
+        emit('toast', '壁纸已应用')
+      } else {
+        emit('toast', '壁纸已上传，但保存设置失败')
+      }
+      if (old && old !== siteForm.value.admin_wallpaper) {
+        api.adminDeleteWallpaper(old).catch(() => {})
+      }
+    } else {
+      emit('toast', res.data?.detail || res.data?.message || '上传失败')
+    }
+  } catch { emit('toast', '上传失败') }
+  uploadingWallpaper.value = false
+}
+
+async function clearWallpaper() {
+  const old = siteForm.value.admin_wallpaper
+  siteForm.value.admin_wallpaper = ''
+  const save = await api.adminSaveSiteSettings({ admin_wallpaper: '' })
+  if (save.status === 200 && save.data?.code === 0) {
+    emit('toast', '已恢复默认背景')
+    if (old) api.adminDeleteWallpaper(old).catch(() => {})
+  } else {
+    emit('toast', '清除失败')
+  }
+}
 
 async function loadSiteSettings() {
   const res = await api.adminSiteSettings()
@@ -2250,7 +2344,11 @@ async function loadDevices() {
   loadingDevices.value = false
 }
 
-function loadAll() { loadStats(); loadMetrics(); loadDailyCost(); loadUsers(); loadDevices() }
+function loadAll() {
+  loadStats(); loadMetrics(); loadDailyCost(); loadUsers(); loadDevices()
+  // 后台壁纸挂在根节点上，进后台就要生效；不能等用户点进"网站设置"才拉
+  loadSiteSettings()
+}
 
 function startEditUser(u) { editingUser.value = u.user_id; editForm.value = { role: u.role, max_devices: u.max_devices, is_active: u.is_active, nickname: u.nickname, wallet_delta: null } }
 
@@ -2916,6 +3014,24 @@ watch(section, (val) => {
   inset: 0;
   min-height: 100vh;
   background: var(--bg-body, #f0f4f8);
+  /* 后台壁纸（由 wallpaperVars 注入）：none / url(...)，透明度单独一个变量 */
+  --admin-wallpaper: none;
+  --admin-wallpaper-opacity: .3;
+}
+
+/* 壁纸层：绝对定位铺满，压在所有内容下面（侧边栏 z-index:100，内容 z-index:1） */
+.admin-layout::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background-image: var(--admin-wallpaper);
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+  opacity: var(--admin-wallpaper-opacity);
+  pointer-events: none;
+  z-index: 0;
+  transition: opacity .3s ease;
 }
 
 /* ===== 左侧边栏 ===== */
@@ -3033,6 +3149,9 @@ watch(section, (val) => {
   overflow-x: hidden;
   padding: 32px 36px 60px;
   min-height: 100vh;
+  /* 壁纸层是 .admin-layout::before（z-index:0），内容必须抬到它上面 */
+  position: relative;
+  z-index: 1;
 }
 
 .content-header {
@@ -3674,6 +3793,33 @@ tbody tr:hover { background: var(--mint-softer); }
 .form-row { display: flex; flex-direction: column; }
 .form-row .form-label { margin-top: 16px; }
 .field-disabled { opacity: .45; pointer-events: none; }
+
+/* ===== 后台壁纸 ===== */
+/* 壁纸铺在 .admin-layout::before 上、内容之下：直接给容器设 background 会把
+   半透明玻璃面板后面的图也一起压暗，调不出"背景清楚但文字可读"的效果。 */
+.wallpaper-preview {
+  margin-top: 16px;
+  height: 180px;
+  border-radius: var(--radius-md, 12px);
+  border: 1px dashed var(--glass-border);
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+  background-color: rgba(0, 0, 0, .04);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.wallpaper-preview.empty span {
+  font-size: 13px;
+  color: var(--text-dim);
+}
+.wallpaper-range {
+  width: 100%;
+  margin-top: 10px;
+  accent-color: var(--mint, #34d399);
+  cursor: pointer;
+}
 
 /* ===== 表情包网格 ===== */
 .emo-grid {

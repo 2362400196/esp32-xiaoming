@@ -12,6 +12,7 @@
  */
 #include "command_registry.h"
 #include "eeui_port.h"
+#include "launcher.h"
 #include "gif_downloader.h"
 #include "config.h"
 #include "boards/extras/extras_status_led.h"
@@ -282,6 +283,16 @@ static esp_err_t cmd_show_card(cJSON *json)
     return ESP_OK;
 }
 
+// refresh_launcher: AI 装完/卸载完应用后，让桌面立刻重读注册表并重建格子。
+// 不靠"用户下次打开菜单"这种被动时机——AI 说完"已经卸载了"，屏幕上还留着
+// 旧图标，用户会以为没生效，还得自己按键刷一下（实测反馈就是这个）。
+static esp_err_t cmd_refresh_launcher(cJSON *json)
+{
+    ESP_LOGI(TAG, "收到刷新桌面指令");
+    launcher_apps_refresh_async();
+    return ESP_OK;
+}
+
 // set_rotation: 旋转屏幕方向 0/90/180/270
 void register_display_commands(void)
 {
@@ -317,6 +328,10 @@ void register_display_commands(void)
         .type = "instruct", .command_id = "set_rotation",
         .handler = cmd_set_rotation, .description = "旋转屏幕 0/90/180/270"
     };
+    static command_entry_t cmd_refresh_launcher_entry = {
+        .type = "instruct", .command_id = "refresh_launcher",
+        .handler = cmd_refresh_launcher, .description = "重读应用注册表并重建桌面"
+    };
     command_registry_add(&cmd_brightness);
     command_registry_add(&cmd_get_brightness_entry);
     command_registry_add(&cmd_screen_off_entry);
@@ -325,5 +340,6 @@ void register_display_commands(void)
     command_registry_add(&cmd_show_card_entry);
     command_registry_add(&cmd_refresh);
     command_registry_add(&cmd_rotation);
-    ESP_LOGI(TAG, "显示指令注册完成: set_brightness, get_brightness, screen_off, screen_on, status_led, show_card, refresh_emo, set_rotation");
+    command_registry_add(&cmd_refresh_launcher_entry);
+    ESP_LOGI(TAG, "显示指令注册完成: set_brightness, get_brightness, screen_off, screen_on, status_led, show_card, refresh_emo, set_rotation, refresh_launcher");
 }

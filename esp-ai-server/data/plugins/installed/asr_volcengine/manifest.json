@@ -1,13 +1,16 @@
 {
-    "id": "asr_volcengine",
-    "name": "火山引擎 ASR 提供商",
-    "version": "1.0.0",
-    "author": "system",
-    "description": "通过火山引擎 ASR WebSocket 接口提供实时语音识别服务",
-    "api_version": "1.0",
-    "optional": true,
-    "permissions": ["network"],
-    "provides": {
-        "asr": ["volcengine"]
-    }
+  "id": "asr_volcengine",
+  "name": "火山引擎 ASR 提供商",
+  "version": "1.0.0",
+  "author": "system",
+  "description": "通过火山引擎 ASR WebSocket 接口提供实时语音识别服务",
+  "api_version": "1.0",
+  "permissions": [
+    "network"
+  ],
+  "provides": {
+    "asr": [
+      "volcengine"
+    ]
+  }
 }

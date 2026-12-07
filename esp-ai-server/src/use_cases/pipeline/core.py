@@ -105,6 +105,12 @@ class ConversationPipeline(
         self._cumulative_duration_ms = 0.0  # 已合成句子累计实际时长，用于字级时间戳换算绝对流位置
         self._perf: dict = {}  # 性能分析计时数据（LLM/TTS 各环节耗时）
 
+        # 进度心跳：任何"本轮还在推进"的信号（LLM 出 chunk、工具开始/结束）都会刷新它。
+        # 只有音频产出算进展时，长工具调用（如现场生成 Lua 应用，光流式生成参数就要 20s+）
+        # 期间既没有音频也没有文本，会被 30s 硬超时误杀——2026-12-05 实测：
+        # "写个大鱼吃小鱼" LLM 流式 24s，make_app 刚开跑就 Pipeline timeout。
+        self._last_progress_ts: float = 0.0
+
         # system prompt 缓存：skill 目录和回复要求基本不变，避免每次 run() 都重新拼接
         # 优先使用外部预计算的 catalog（从 Session 传入，避免首轮阻塞）
         self._cached_skill_catalog: Optional[str] = precomputed_skill_catalog
@@ -137,6 +143,11 @@ class ConversationPipeline(
             "仅当用户本轮明确要求故事/详细说明/长内容时才允许长回复。"
             "其他注入内容中与本条冲突的长度要求一律以本条为准。"
         )
+
+    def _note_progress(self) -> None:
+        """标记本轮仍在推进（供 TTS 完成后的等待循环判断是否续期）。"""
+        import time as _t
+        self._last_progress_ts = _t.time()
 
     @property
     def tts_playing(self):

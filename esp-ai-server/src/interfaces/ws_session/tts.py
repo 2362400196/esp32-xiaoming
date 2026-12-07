@@ -33,6 +33,7 @@ class TtsMixin:
             # 一轮已卡死的 pipeline 无限续命。
             _hard_deadline = _started + 300.0
             _last_est_audio_s = 0.0
+            _last_progress_ts = 0.0
             result = None
             try:
                 while True:
@@ -55,15 +56,38 @@ class TtsMixin:
                         )
                         break
                     except asyncio.TimeoutError:
-                        # 每 1s 检查一次：只有"确实又产出了更多音频"才算有进展，才允许延期。
+                        # 每 1s 检查一次：只有"确实有进展"（音频增长或心跳推进）才允许延期。
                         # 旧实现只要 _total_duration_ms > 0 就每秒续一次，pipeline 卡在
                         # TTS 死连接上（音频不再增长）时会永远等不到超时——设备停在
                         # "播放中"，服务端空转（2026-10-26 打断后卡住实测就是这个）。
                         _est_audio_s = 0.0
+                        _progress_ts = 0.0
                         if _pipeline is not None:
                             _est_audio_s = getattr(_pipeline, "_total_duration_ms", 0) / 1000.0
-                        if _est_audio_s > _last_est_audio_s + 0.05:
-                            _last_est_audio_s = _est_audio_s
+                            _progress_ts = getattr(_pipeline, "_last_progress_ts", 0.0) or 0.0
+
+                        # "有进展"包含两类信号：
+                        #   1) 音频总时长在增长（TTS 持续合成）
+                        #   2) 心跳在推进（LLM 还在出 chunk、工具还在跑）
+                        # 只认音频时，长工具调用会整段没有音频：现场生成一个 Lua 应用，
+                        # 光流式生成参数就要 20s+，安装再 3~5s，30s 硬超时必然误杀
+                        # （2026-12-05 实测「写个大鱼吃小鱼」就是这么被取消的）。
+                        _audio_grew = _est_audio_s > _last_est_audio_s + 0.05
+                        _progress_moved = _progress_ts > _last_progress_ts + 0.01
+                        if _progress_moved:
+                            _last_progress_ts = _progress_ts
+                        if _audio_grew or _progress_moved:
+                            if _audio_grew:
+                                _last_est_audio_s = _est_audio_s
+                            # 差点被砍时被心跳/音频救回来的，记一笔——这种日志是
+                            # 排查"改应用等半天然后没下文"的关键证据
+                            # （2026-12-05 05:13 轮：续期一次没发生，30s 整轮被砍）。
+                            if _remaining < 5.0:
+                                logger.info(
+                                    f"[Session:{session.session_id}] Pipeline 临期续命 "
+                                    f"(剩余 {_remaining:.1f}s, 音频={_est_audio_s:.1f}s, "
+                                    f"心跳={'有' if _progress_moved else '无'})"
+                                )
                             _new_deadline = time.time() + max(30.0, _est_audio_s * 1.5 + 15.0)
                             if _new_deadline > _deadline:
                                 _deadline = min(_new_deadline, _hard_deadline)

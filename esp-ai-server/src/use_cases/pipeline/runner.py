@@ -252,12 +252,46 @@ class RunnerMixin:
         self._play_audio_sent = False
 
         volc_tts = self.tts_processor
+
+        # 把进度心跳挂到 LLM 网关：网关在流式循环里每收到一个原始 chunk 就刷新一次
+        # （包括工具调用参数的流式分片——这部分不产出文本，pipeline 外部看不到任何动静）。
+        # 见 core.py 的 _last_progress_ts 说明。
+        self._note_progress()
+        _set_hook = getattr(self.llm_processor, "set_progress_hook", None)
+        if callable(_set_hook):
+            try:
+                _set_hook(self._note_progress)
+                # 插桩：挂载成功也要留痕。13:37 轮心跳全断，需要确认这条
+                # 出现过（若缺失说明 llm_processor 类型/实例不对）。
+                logger.info("[Pipeline] 进度心跳已挂载到 LLM 网关")
+            except Exception as _e:
+                logger.debug(f"[Pipeline] 进度心跳挂载失败: {_e}")
+
         # 并行启动 TTS 建连和 LLM（减少 150-400ms 串行延迟）
         tts_session_fut = asyncio.create_task(volc_tts.create_session(cancel_event=self.cancel_event, tool_manager=self._tool_manager))
         # LLM 可以立即开始，不需要等 TTS 建连
         t_llm = asyncio.create_task(self._llm_task(llm, messages))
         t_splitter = asyncio.create_task(self._splitter_task())
         t_sender = asyncio.create_task(self._sender_task())
+
+        # 独立外部心跳：不管 LLM 流内部卡在哪（思考模型 TTFT 30s+、工具参数
+        # 流式生成、适配器等待循环失灵——2026-12-05 15:47 生产实测等待循环
+        # 整段 30s 没醒过），这个独立任务每 2s 刷新一次进度，30s 死线永远
+        # 不会在 LLM 活动期间到期。pipeline 结束/取消时自动停止。
+        # 真死锁兜底：ws_session 的 300s 硬上限仍然生效。
+        async def _external_heartbeat():
+            try:
+                while not self.cancel_event.is_set():
+                    await asyncio.sleep(2.0)
+                    self._note_progress()
+            except asyncio.CancelledError:
+                pass
+
+        t_heartbeat = asyncio.create_task(_external_heartbeat())
+        self._bg_tasks.add(t_heartbeat)
+        t_heartbeat.add_done_callback(self._bg_tasks.discard)
+        # pipeline 任何退出路径都要停掉心跳，防止任务泄漏
+        self._heartbeat_task = t_heartbeat
 
         # 等待 TTS 建连完成（此时 LLM 可能已经在产出 token）
         tts_session = None
@@ -314,18 +348,27 @@ class RunnerMixin:
             for t in self._tasks:
                 if not t.done():
                     t.cancel()
+            _hb = getattr(self, "_heartbeat_task", None)
+            if _hb and not _hb.done():
+                _hb.cancel()
         except StopPipeline:
             logger.info("[Pipeline] 工具请求停止 Pipeline")
             stop_pipeline = True
             for t in self._tasks:
                 if not t.done():
                     t.cancel()
+            _hb = getattr(self, "_heartbeat_task", None)
+            if _hb and not _hb.done():
+                _hb.cancel()
         except Exception as e:
             _pipeline_track_status = "error"
             logger.error(f"[Pipeline] 异常: {e}")
             for t in self._tasks:
                 if not t.done():
                     t.cancel()
+            _hb = getattr(self, "_heartbeat_task", None)
+            if _hb and not _hb.done():
+                _hb.cancel()
 
         # 注意：不在 Pipeline 结束时设置 tts_playing=False
         # 应该等客户端确认播放完成（client_out_audio_over）后再设置
@@ -348,6 +391,11 @@ class RunnerMixin:
 
         duration = time.time() - start_time
         self.state = PipelineState.STOPPED
+
+        # 停掉外部心跳（正常完成路径；取消/异常路径已在各 except 分支处理）
+        _hb = getattr(self, "_heartbeat_task", None)
+        if _hb and not _hb.done():
+            _hb.cancel()
 
         # 业务指标：Pipeline 执行结束（completed / error）
         try:

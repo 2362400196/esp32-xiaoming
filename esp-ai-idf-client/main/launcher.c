@@ -7,9 +7,11 @@
  *   - wakeup.c 通过 launcher_is_active() 跳过 BOOT 唤醒与长按切换
  */
 #include "launcher.h"
+#include "launcher_apps.h"
 
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "board_compat.h"
 #include "config.h"
@@ -19,6 +21,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "freertos/idf_additions.h"  /* xTaskCreatePinnedToCoreWithCaps */
 #include "keys.h"
 #include "game_mode.h"
@@ -30,16 +33,114 @@ static const char *TAG = "launcher";
 
 #define LAUNCHER_TIMEOUT_US   (12LL * 1000 * 1000)
 #define LAUNCHER_POLL_MS      20
-#define LAUNCHER_CHOICE_COUNT 7
+
+/* ── 注册表读取必须跑在内部 RAM 栈上 ──────────────────────────────
+ * launcher_async_task 的栈在 PSRAM（见 launcher_open_async 的注释：内部 RAM
+ * 最大连续块常不足 4KB，用内部栈菜单根本起不来）。而 fopen 读 SD 卡会走到
+ * flash cache 关闭的临界区，IDF 的 esp_task_stack_is_sane_cache_disabled()
+ * 要求当前任务栈在内部 RAM，否则直接断言 rst:0xc —— 表现就是开机无限重启。
+ * memfix31（设置→WiFi）、memfix32（好友入口）踩过两次，所以入口一律派发到
+ * 内部栈的 launcher_entry_task。这里同样派发，用信号量等结果。
+ */
+static SemaphoreHandle_t s_apps_load_sem = NULL;
+
+static void launcher_apps_load_task(void *arg)
+{
+    launcher_apps_reload();
+    if (s_apps_load_sem != NULL) xSemaphoreGive(s_apps_load_sem);
+    vTaskDelete(NULL);
+}
+
+/* 同步读一次注册表；任何失败都按"没有动态应用"处理，绝不影响菜单显示 */
+static void launcher_apps_load_sync(void)
+{
+    if (s_apps_load_sem == NULL) {
+        s_apps_load_sem = xSemaphoreCreateBinary();
+        if (s_apps_load_sem == NULL) {
+            ESP_LOGW(TAG, "创建注册表信号量失败，按无动态应用处理");
+            return;
+        }
+    }
+    /* 清掉可能残留的脏信号，避免上一次超时后的 give 让这次立刻"假成功" */
+    xSemaphoreTake(s_apps_load_sem, 0);
+
+    /* 6KB：fopen/fread 走 VFS + FATFS，调用链本身就要 1~2KB，再加 cJSON 解析 */
+    if (xTaskCreatePinnedToCore(launcher_apps_load_task, "apps_load", 6144,
+                                NULL, 3, NULL, BOARD_TASK_CORE_0) != pdPASS) {
+        ESP_LOGW(TAG, "创建注册表任务失败（内部 RAM 不足），按无动态应用处理");
+        return;
+    }
+    if (xSemaphoreTake(s_apps_load_sem, pdMS_TO_TICKS(2000)) != pdTRUE) {
+        ESP_LOGW(TAG, "注册表读取超时，按无动态应用处理");
+    }
+}
+
+/* AI 装完/卸载完应用后由服务端 refresh_launcher 指令触发。
+ *
+ * 为什么不能只等"下次打开菜单"：AI 说完"已经卸载了"，屏幕上（桌面还在前台时）
+ * 仍然是旧格子，用户得自己按一下键才消失，看着像没生效。
+ *
+ * 栈必须内部 RAM：launcher_apps_reload() 要 fopen/fread flash 上的注册表，
+ * cache 关闭期间 PSRAM 栈会踩 esp_task_stack_is_sane_cache_disabled() 断言。
+ */
+static void launcher_apps_refresh_task(void *arg)
+{
+    /* reload 会 free 掉上一代图标像素，而菜单任务可能正好因为按键在重建格子
+       （那边持有 LVGL 锁）。重读 + 重建必须在同一把锁下完成，否则会出现
+       "图标内存刚被释放、另一任务还在 memcpy" 的野指针。
+       锁是递归的，refresh_launcher 内部会再拿一次，不会死锁。 */
+    bool locked = eeui_port_lvgl_lock(500);
+    launcher_apps_reload();
+    /* 桌面不在前台就别动界面：下次打开菜单本来就会重读，这里重建反而会
+       在 AI 界面上盖出菜单。 */
+    if (launcher_is_active()) {
+        eeui_port_refresh_launcher();
+    }
+    if (locked) eeui_port_lvgl_unlock();
+    vTaskDelete(NULL);
+}
+
+void launcher_apps_refresh_async(void)
+{
+    if (xTaskCreatePinnedToCore(launcher_apps_refresh_task, "apps_refresh", 6144,
+                                NULL, 3, NULL, BOARD_TASK_CORE_0) != pdPASS) {
+        ESP_LOGW(TAG, "刷新桌面失败（内部 RAM 不足），下次开菜单时会自动重读");
+    }
+}
+
+/* 当前可选择的格子数（内置入口 + 动态应用）。
+ *
+ * 必须每次按键重算，不能进循环前算一次：
+ * 菜单在前台时用户可以直接唤醒 AI（launcher_keep_foreground 让会话在后台跑），
+ * AI 装完应用后 refresh_launcher 会在菜单开着的情况下重建网格。此时
+ * launcher_apps_total_cells() 已经多了 1，而循环里缓存的旧值会让 A/B 只在旧
+ * 范围里循环——图标画出来了，光标却永远移不上去（现场反馈"点不进去"）。
+ * 优先用桌面实际建出来的格子数：那才是屏幕上真正能选的东西。
+ */
+static int launcher_selectable_cells(void)
+{
+    int n = eeui_port_launcher_cell_count();
+    if (n <= 0) n = launcher_apps_total_cells();
+    return n > 0 ? n : 1;
+}
 
 /* 选中项名称（日志/调试用；原先是一串嵌套三元，加第 7 项后没法维护） */
 static const char *launcher_choice_name(int sel)
 {
+    /* 动态应用：日志里显示应用名，否则装完应用后确认日志会误写成「AI 聊天」 */
+    if (sel >= LAUNCHER_CHOICE_COUNT) {
+        const launcher_app_t *app = launcher_apps_at(sel - LAUNCHER_CHOICE_COUNT);
+        if (app != NULL && app->name[0] != '\0') return app->name;
+        return "动态应用";
+    }
     switch (sel) {
     case LAUNCHER_CHOICE_GAMES:    return "游戏";
     case LAUNCHER_CHOICE_STORE:    return "应用商店";
+    case LAUNCHER_CHOICE_CALENDAR: return "日历";
     case LAUNCHER_CHOICE_EBOOK:    return "电子书";
+#ifdef CONFIG_FEATURE_INTERCOM
     case LAUNCHER_CHOICE_INTERCOM: return "好友";
+#endif
     case LAUNCHER_CHOICE_SETTINGS: return "设置";
     case LAUNCHER_CHOICE_WEATHER:  return "天气";
     default:                       return "AI 聊天";
@@ -165,6 +266,11 @@ int launcher_run(void)
     keys_set_game_mode(true);   /* 屏蔽音量键，A/B 只产生事件 */
     eeui_port_set_ui_suspended(true);  /* 菜单期间屏蔽表情/下载进度等后台 UI */
 
+    /* 动态应用入口：每次开菜单重读注册表，AI 装完应用不用重启就出现在桌面上。
+       必须在 eeui_port_show_launcher 之前，格子数是它建 UI 的依据。
+       走内部栈任务：本任务的栈在 PSRAM，直接 fopen 会触发 cache 断言重启。 */
+    launcher_apps_load_sync();
+
     int sel = 0;
     eeui_port_show_launcher(sel);
 
@@ -240,13 +346,17 @@ int launcher_run(void)
         }
 
         if (ev_a == KEYS_EDGE_PRESS) {
-            /* A：下一个 */
-            sel = (sel + 1) % LAUNCHER_CHOICE_COUNT;
+            /* A：下一个（含动态应用格）。范围每次重算，见 launcher_selectable_cells */
+            int total = launcher_selectable_cells();
+            if (sel >= total) sel = total - 1;
+            sel = (sel + 1) % total;
             eeui_port_show_launcher(sel);
         }
         if (ev_b == KEYS_EDGE_PRESS) {
-            /* B：上一个 */
-            sel = (sel + LAUNCHER_CHOICE_COUNT - 1) % LAUNCHER_CHOICE_COUNT;
+            /* B：上一个（含动态应用格） */
+            int total = launcher_selectable_cells();
+            if (sel >= total) sel = total - 1;
+            sel = (sel + total - 1) % total;
             eeui_port_show_launcher(sel);
         }
 
@@ -329,6 +439,34 @@ static void launcher_entry_task(void *arg)
 {
     int choice = (int)(intptr_t)arg;
 
+    /* 动态应用（AI 现做、注册在 /sdcard/apps/registry.json 里的）排在所有内置
+       入口之后，索引不会和枚举撞车，所以放在最前面单独判掉，不动下面的链。 */
+    if (choice >= LAUNCHER_CHOICE_COUNT) {
+        const launcher_app_t *app = launcher_apps_at(choice - LAUNCHER_CHOICE_COUNT);
+        if (app == NULL) {
+            ESP_LOGW(TAG, "动态应用索引越界: %d", choice);
+            s_task_running = false;
+            launcher_open_async();
+            vTaskDelete(NULL);
+            return;
+        }
+        ESP_LOGI(TAG, "功能入口：%s（内部栈）%s", app->name, app->script);
+        struct stat st;
+        if (stat(app->script, &st) != 0) {
+            /* 注册表还在、脚本被删了（用户手动清过卡）：给提示，不要空画布跑 Lua */
+            ESP_LOGW(TAG, "动态应用脚本不存在: %s", app->script);
+            eeui_port_show_hint("应用文件丢失", "让 AI 重新装一次就好", NULL, 2200);
+            s_task_running = false;
+            launcher_open_async();
+            vTaskDelete(NULL);
+            return;
+        }
+        game_mode_enter_file(app->script);
+        s_task_running = false;
+        vTaskDelete(NULL);
+        return;
+    }
+
     if (choice == LAUNCHER_CHOICE_GAMES) {
         ESP_LOGI(TAG, "功能入口：游戏（内部栈）");
         game_mode_enter();
@@ -343,13 +481,41 @@ static void launcher_entry_task(void *arg)
            wakeup 会调 game_mode_exit() + launcher_open_async()，
            与游戏菜单（menu.lua）的退出路径完全一致。 */
         game_mode_enter_store();
-    } else if (choice == LAUNCHER_CHOICE_EBOOK) {
+    } else
+    if (choice == LAUNCHER_CHOICE_CALENDAR) {
+        ESP_LOGI(TAG, "功能入口：日历（内部栈）");
+        /* 日历是商店「软件」类安装的 Lua 脚本，与游戏同一目录：
+           SD 卡优先、内置存储兜底。没装就直接跑 lua 会在空白画布上抛错，
+           这里先给一句人话提示再回菜单。 */
+        const char *path = NULL;
+        struct stat st;
+        if (stat(LAUNCHER_CALENDAR_SD, &st) == 0) {
+            path = LAUNCHER_CALENDAR_SD;
+        } else if (stat(LAUNCHER_CALENDAR_SPIFFS, &st) == 0) {
+            path = LAUNCHER_CALENDAR_SPIFFS;
+        }
+        if (path == NULL) {
+            ESP_LOGW(TAG, "日历未安装：%s 不存在", LAUNCHER_CALENDAR_SD);
+            eeui_port_show_hint("日历还没装", "请到「应用商店 · 软件」下载",
+                                NULL, 2200);
+            s_task_running = false;
+            launcher_open_async();
+            vTaskDelete(NULL);
+            return;
+        }
+        game_mode_enter_file(path);
+    } else
+    if (choice == LAUNCHER_CHOICE_EBOOK) {
         ESP_LOGI(TAG, "功能入口：电子书（内部栈）");
         game_mode_enter_file(LAUNCHER_EBOOK_PATH);
-    } else if (choice == LAUNCHER_CHOICE_INTERCOM) {
+    } else
+#ifdef CONFIG_FEATURE_INTERCOM
+    if (choice == LAUNCHER_CHOICE_INTERCOM) {
         ESP_LOGI(TAG, "功能入口：好友（内部栈）");
         intercom_open();
-    } else if (choice == LAUNCHER_CHOICE_SETTINGS) {
+    } else
+#endif
+    if (choice == LAUNCHER_CHOICE_SETTINGS) {
         ESP_LOGI(TAG, "功能入口：设置（内部栈）");
         settings_mode_enter();      /* 阻塞，长按 BOOT 退出 */
         s_task_running = false;
@@ -403,6 +569,9 @@ static void launcher_async_task(void *arg)
 void launcher_open_async(void)
 {
     if (s_task_running || s_launcher_active) return;
+    /* 从游戏/电子书/设置/天气回到菜单：先冻结重绘，等菜单整个建好再一次性画出来。
+       否则中途那次"只有背景"的刷新会让用户看到白闪 + 整屏从上到下扫描。 */
+    eeui_port_paint_hold(500);
     s_task_running = true;
     /* 栈放 PSRAM：开机时内部 RAM 最大连续块常不足 4KB，用内部栈会创建失败
        导致开机菜单根本不显示（实测 memfix24：创建功能选择任务失败）。

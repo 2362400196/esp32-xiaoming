@@ -10,12 +10,15 @@
 
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 
 #include "cJSON.h"
+#include "command_registry.h"
 #include "config.h"
+#include "device_id.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -153,9 +156,12 @@ int game_sync_run_once(void)
     char url[640];
     char csv[512];
     game_installed_csv(dir, csv, sizeof(csv));
-    /* 带 installed 时服务端只下发菜单 + 已装游戏，开机不再拉整个商店 */
-    snprintf(url, sizeof(url), "%s/api/v1/plugins/games/content/lua/index.json%s%s",
-             base, csv[0] ? "?installed=" : "", csv);
+    /* 带 installed 时服务端只下发菜单 + 已装游戏，开机不再拉整个商店；
+     * device= 让服务端登记本机已装清单（Web 后台展示/远程卸载用） */
+    char dev_id[16];
+    device_id_get_compact(dev_id, sizeof(dev_id));
+    snprintf(url, sizeof(url), "%s/api/v1/apps/device/index.json?device=%s%s%s",
+             base, dev_id, csv[0] ? "&installed=" : "", csv);
     size_t n = 0;
     uint8_t *idx = gif_downloader_fetch_url(url, &n);
     if (idx == NULL || n == 0) {
@@ -196,7 +202,7 @@ int game_sync_run_once(void)
         }
         if (!need) continue;
 
-        snprintf(url, sizeof(url), "%s/api/v1/plugins/games/content/lua/%s",
+        snprintf(url, sizeof(url), "%s/api/v1/apps/device/file/%s",
                  base, name->valuestring);
         int expect = cJSON_IsNumber(size) ? (int)size->valuedouble : -1;
         /* 每个文件重试一次；失败时等 200ms 让服务器喘口气 */
@@ -284,6 +290,247 @@ static void game_sync_wait(void)
     for (int i = 0; i < 450 && s_sync_running; i++) {
         vTaskDelay(pdMS_TO_TICKS(200));
     }
+}
+
+/* ==================== 远程卸载（Web 后台 → instruct uninstall_app） ====================
+ * 与 store.lua 的卸载语义一致：只删主脚本、不删封面（商店页共用资源），
+ * 并从 installed.json 移除该 id（下次开机同步不再把它算作已装）。 */
+
+/* 从 installed.json 的 installed 数组移除一个 id 并写回；文件不存在则跳过 */
+static void game_installed_json_remove(const char *dir, const char *id)
+{
+    char path[96];
+    snprintf(path, sizeof(path), "%s/installed.json", dir);
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) return;
+    char buf[1024];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    cJSON *root = cJSON_Parse(buf);
+    if (root == NULL) return;
+    cJSON *arr = cJSON_GetObjectItem(root, "installed");
+    if (cJSON_IsArray(arr)) {
+        int idx = 0;
+        cJSON *it = NULL;
+        cJSON_ArrayForEach(it, arr) {
+            if (cJSON_IsString(it) && strcmp(it->valuestring, id) == 0) {
+                cJSON_DetachItemFromArray(arr, idx);
+                break;
+            }
+            idx++;
+        }
+        char *out = cJSON_PrintUnformatted(root);
+        if (out) {
+            FILE *w = fopen(path, "wb");
+            if (w) {
+                fwrite(out, 1, strlen(out), w);
+                fclose(w);
+            }
+            free(out);
+        }
+    }
+    cJSON_Delete(root);
+}
+
+/* 卸载一个应用：主脚本 SD/内置存储两处都试（installed.json 只在同步目录） */
+static void game_uninstall(const char *id)
+{
+    const char *dirs[] = { GAME_SD_DIR, GAME_SPIFFS_DIR };
+    int removed = 0;
+    for (int i = 0; i < 2; i++) {
+        char path[96];
+        snprintf(path, sizeof(path), "%s/%s.lua", dirs[i], id);
+        if (remove(path) == 0) removed++;
+    }
+    const char *dir = game_sync_dir();
+    game_installed_json_remove(dir, id);
+    ESP_LOGI(TAG, "远程卸载 %s: 删除脚本 %d 个, 清单目录 %s", id, removed, dir);
+}
+
+/* uninstall_app: data 为应用 id（[a-z0-9_]，服务端 Web 后台下发） */
+static esp_err_t cmd_uninstall_app(cJSON *json)
+{
+    cJSON *data = cJSON_GetObjectItem(json, "data");
+    if (!data || !cJSON_IsString(data) || data->valuestring[0] == '\0') return ESP_OK;
+    const char *id = data->valuestring;
+    for (const char *c = id; *c; c++) {
+        if (!((*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '_')) {
+            ESP_LOGW(TAG, "uninstall_app: 非法 id: %s", id);
+            return ESP_OK;
+        }
+    }
+    game_uninstall(id);
+    return ESP_OK;
+}
+
+/* ==================== 远程安装（Web 后台 → instruct install_app） ====================
+ * 与固件同步同一条下载链路：先拉 index.json?installed=<id> 拿到脚本标称大小
+ * （顺带刷新服务端已装登记），再按大小校验下载到同步目录，成功后把 id
+ * 写进 installed.json —— 设备端商店「已装」页立即能看到。 */
+
+/* 向 installed.json 的 installed 数组追加一个 id（存在则跳过；文件缺失则新建） */
+static void game_installed_json_add(const char *dir, const char *id)
+{
+    char path[96];
+    snprintf(path, sizeof(path), "%s/installed.json", dir);
+    cJSON *root = NULL;
+    FILE *f = fopen(path, "rb");
+    if (f != NULL) {
+        char buf[1024];
+        size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+        buf[n] = '\0';
+        root = cJSON_Parse(buf);
+    }
+    if (root == NULL) {
+        root = cJSON_CreateObject();   /* 老设备没有 installed.json：新建 */
+    }
+    cJSON *arr = cJSON_GetObjectItem(root, "installed");
+    if (!cJSON_IsArray(arr)) {
+        cJSON_DeleteItemFromObject(root, "installed");
+        arr = cJSON_CreateArray();
+        cJSON_AddItemToObject(root, "installed", arr);
+    }
+    bool exists = false;
+    cJSON *it = NULL;
+    cJSON_ArrayForEach(it, arr) {
+        if (cJSON_IsString(it) && strcmp(it->valuestring, id) == 0) {
+            exists = true;
+            break;
+        }
+    }
+    if (!exists) cJSON_AddItemToArray(arr, cJSON_CreateString(id));
+    char *out = cJSON_PrintUnformatted(root);
+    if (out) {
+        FILE *w = fopen(path, "wb");
+        if (w) {
+            fwrite(out, 1, strlen(out), w);
+            fclose(w);
+        }
+        free(out);
+    }
+    cJSON_Delete(root);
+}
+
+/* 安装单个应用到同步目录；返回 0 成功 */
+static int game_install(const char *id)
+{
+    const char *base = websocket_get_http_base();
+    if (base == NULL || base[0] == '\0' || !wifi_is_connected()) {
+        ESP_LOGW(TAG, "install_app: 网络未就绪，跳过 %s", id);
+        return -1;
+    }
+    const char *dir = game_sync_dir();
+    char url[640], path[96];
+
+    /* 先拉清单拿标称大小：既做下载校验，也把服务端登记刷新成已装 */
+    char dev_id[16];
+    device_id_get_compact(dev_id, sizeof(dev_id));
+    snprintf(url, sizeof(url),
+             "%s/api/v1/apps/device/index.json?device=%s&installed=%s",
+             base, dev_id, id);
+    size_t n = 0;
+    uint8_t *idx = gif_downloader_fetch_url(url, &n);
+    if (idx == NULL || n == 0) {
+        if (idx) free(idx);
+        ESP_LOGW(TAG, "install_app: 清单拉取失败 %s", id);
+        return -1;
+    }
+    cJSON *root = cJSON_ParseWithLength((const char *)idx, n);
+    free(idx);
+    if (root == NULL) {
+        ESP_LOGW(TAG, "install_app: 清单解析失败 %s", id);
+        return -1;
+    }
+    int expect = -1;
+    char want[80];
+    snprintf(want, sizeof(want), "%s.lua", id);
+    cJSON *files = cJSON_GetObjectItem(root, "files");
+    if (cJSON_IsArray(files)) {
+        cJSON *it = NULL;
+        cJSON_ArrayForEach(it, files) {
+            cJSON *name = cJSON_GetObjectItem(it, "name");
+            cJSON *size = cJSON_GetObjectItem(it, "size");
+            if (cJSON_IsString(name) && strcmp(name->valuestring, want) == 0 &&
+                cJSON_IsNumber(size)) {
+                expect = (int)size->valuedouble;
+                break;
+            }
+        }
+    }
+    cJSON_Delete(root);
+    if (expect <= 0) {
+        ESP_LOGW(TAG, "install_app: 服务端无此应用或未上架: %s", id);
+        return -1;
+    }
+
+    snprintf(path, sizeof(path), "%s/%s.lua", dir, id);
+    snprintf(url, sizeof(url), "%s/api/v1/apps/device/file/%s.lua", base, id);
+    if (!game_http_fetch_to_file(url, path, expect)) {
+        ESP_LOGW(TAG, "install_app: 脚本下载失败 %s", id);
+        return -1;
+    }
+    game_installed_json_add(dir, id);
+    ESP_LOGI(TAG, "install_app: 已安装 %s (%d 字节) → %s", id, expect, dir);
+    return 0;
+}
+
+/* 安装必须独立任务跑（esp_http_client 栈需求大，指令分发上下文栈小）；
+ * id 复制到静态缓冲区再传（cJSON 在指令分发返回后即被释放） */
+static volatile bool s_install_running = false;
+static char s_install_id[24];
+
+static void game_install_task(void *arg)
+{
+    game_install((const char *)arg);
+    s_install_running = false;
+    vTaskDelete(NULL);
+}
+
+/* install_app: data 为应用 id（[a-z0-9_]，服务端 Web 后台下发） */
+static esp_err_t cmd_install_app(cJSON *json)
+{
+    cJSON *data = cJSON_GetObjectItem(json, "data");
+    if (!data || !cJSON_IsString(data) || data->valuestring[0] == '\0') return ESP_OK;
+    const char *id = data->valuestring;
+    for (const char *c = id; *c; c++) {
+        if (!((*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '_')) {
+            ESP_LOGW(TAG, "install_app: 非法 id: %s", id);
+            return ESP_OK;
+        }
+    }
+    if (s_install_running) {
+        ESP_LOGW(TAG, "install_app: 上一次安装还在进行，忽略 %s", id);
+        return ESP_OK;
+    }
+    snprintf(s_install_id, sizeof(s_install_id), "%s", id);
+    s_install_running = true;
+    if (xTaskCreate(game_install_task, "appinstall", 8192,
+                    s_install_id, 1, NULL) != pdPASS) {
+        s_install_running = false;
+        ESP_LOGW(TAG, "install_app: 创建安装任务失败");
+        return ESP_OK;
+    }
+    return ESP_OK;
+}
+
+void register_game_commands(void)
+{
+    static command_entry_t cmds[] = {
+        {
+            .type = "instruct", .command_id = "uninstall_app",
+            .handler = cmd_uninstall_app, .description = "远程卸载设备应用"
+        },
+        {
+            .type = "instruct", .command_id = "install_app",
+            .handler = cmd_install_app, .description = "远程安装设备应用"
+        },
+    };
+    for (int i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++) {
+        command_registry_add(&cmds[i]);
+    }
+    ESP_LOGI(TAG, "游戏指令注册完成: uninstall_app, install_app");
 }
 
 bool game_mode_active(void)

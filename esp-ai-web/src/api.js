@@ -16,8 +16,7 @@ export function setAuth(token, user) {
 
 export function isLoggedIn() { return !!_token }
 
-export async function request(path, method = 'GET', body = null) {
-  const headers = { 'Content-Type': 'application/json' }
+export async function request(path, method = 'GET', body = null) {  const headers = { 'Content-Type': 'application/json' }
   if (_token) headers['Authorization'] = 'Bearer ' + _token
   try {
     const res = await fetch(BASE + path, {
@@ -31,6 +30,24 @@ export async function request(path, method = 'GET', body = null) {
     return { status: res.status, data }
   } catch (err) {
     console.error('[API] request 失败:', path, err)
+    return { status: 0, data: null, error: String(err) }
+  }
+}
+
+// multipart 上传：不能带 Content-Type，浏览器要自己加 boundary
+export async function uploadFile(path, file, field = 'file') {
+  const headers = {}
+  if (_token) headers['Authorization'] = 'Bearer ' + _token
+  try {
+    const fd = new FormData()
+    fd.append(field, file)
+    const res = await fetch(BASE + path, { method: 'POST', headers, body: fd })
+    let data = null
+    try { data = await res.json() } catch { data = null }
+    if (res.status === 401) setAuth('', null)
+    return { status: res.status, data }
+  } catch (err) {
+    console.error('[API] upload 失败:', path, err)
     return { status: 0, data: null, error: String(err) }
   }
 }
@@ -90,6 +107,26 @@ export const api = {
   marketplaceVersions: (slug) => request('/api/v1/marketplace/plugins/' + encodeURIComponent(slug) + '/versions'),
   marketplaceReviews: (slug) => request('/api/v1/marketplace/plugins/' + encodeURIComponent(slug) + '/reviews'),
   marketplaceCategories: () => request('/api/v1/marketplace/categories'),
+  // 应用商店（设备 Lua APP）
+  appsStore: () => request('/api/v1/apps/store'),
+  appManifest: (id) => request('/api/v1/apps/' + encodeURIComponent(id) + '/manifest'),
+  adminApps: () => request('/api/v1/admin/apps'),
+  adminUploadApp: async (formData) => {
+    const headers = {}
+    if (_token) headers['Authorization'] = 'Bearer ' + _token
+    const res = await fetch(BASE + '/api/v1/admin/apps/upload', { method: 'POST', headers, body: formData })
+    let data = null; try { data = await res.json() } catch { data = null }
+    if (res.status === 401) setAuth('', null)
+    return { status: res.status, data }
+  },
+  adminUpdateApp: (id, data) => request('/api/v1/admin/apps/' + encodeURIComponent(id), 'PUT', data),
+  adminDeleteApp: (id) => request('/api/v1/admin/apps/' + encodeURIComponent(id), 'DELETE'),
+  // 设备已装应用（固件开机同步时上报的快照）与远程安装/卸载
+  appInstalled: (deviceId) => request('/api/v1/apps/installed/' + encodeURIComponent(deviceId)),
+  appInstall: (deviceId, appId) =>
+    request('/api/v1/apps/install/' + encodeURIComponent(deviceId) + '/' + encodeURIComponent(appId), 'POST'),
+  appUninstall: (deviceId, appId) =>
+    request('/api/v1/apps/uninstall/' + encodeURIComponent(deviceId) + '/' + encodeURIComponent(appId), 'POST'),
   ratePlugin: (slug, rating, comment = '') => request('/api/v1/marketplace/plugins/' + encodeURIComponent(slug) + '/reviews', 'POST', { rating, comment }),
   // 开发者（复用用户 JWT，无需单独注册）
   devInfo: () => request('/api/v1/marketplace/developer/info'),
@@ -292,6 +329,14 @@ export const api = {
     siteSettings: () => request('/api/v1/site/settings'),
     adminSiteSettings: () => request('/api/v1/admin/site-settings'),
     adminSaveSiteSettings: (data) => request('/api/v1/admin/site-settings', 'PUT', data),
+    // 后台壁纸：上传走 multipart，不能用 request()（它固定 JSON）
+    adminUploadWallpaper: (file) => uploadFile('/api/v1/admin/wallpaper', file),
+    adminDeleteWallpaper: (url) => request('/api/v1/admin/wallpaper?url=' + encodeURIComponent(url), 'DELETE'),
+    // 用户自己的控制台背景壁纸（每个用户独立，不共享）
+    uiSettings: () => request('/api/v1/user/ui-settings'),
+    saveUiSettings: (data) => request('/api/v1/user/ui-settings', 'PUT', data),
+    uploadUiWallpaper: (file) => uploadFile('/api/v1/user/ui-wallpaper', file),
+    deleteUiWallpaper: (url) => request('/api/v1/user/ui-wallpaper?url=' + encodeURIComponent(url), 'DELETE'),
     // 计费系统
     adminBillingConfig: () => request('/api/v1/admin/billing/config'),
     adminSaveBillingConfig: (data) => request('/api/v1/admin/billing/config', 'PUT', data),
@@ -307,6 +352,20 @@ export const api = {
     wechatUnbind: (deviceKey) => request('/api/v1/wechat/unbind', 'POST', { device_key: deviceKey }),
     wechatBindings: () => request('/api/v1/wechat/bindings'),
     wechatRecentGroups: () => request('/api/v1/wechat/recent-groups'),
+  // Lua 触发规则（事件/定时器自动执行设备 Lua 脚本）
+  luaTriggers: (deviceId = '') =>
+    request('/api/v1/lua_trigger/list' + (deviceId ? '?device_id=' + encodeURIComponent(deviceId) : '')),
+  luaTriggerSave: (data) => request('/api/v1/lua_trigger/save', 'POST', data),
+  luaTriggerRemove: (id) => request('/api/v1/lua_trigger/remove?id=' + encodeURIComponent(id), 'POST'),
+  luaTriggerTest: (id) => request('/api/v1/lua_trigger/test?id=' + encodeURIComponent(id), 'POST'),
+  luaTriggerRun: (data) => request('/api/v1/lua_trigger/run', 'POST', data),
+  luaTriggerStop: (deviceId) => request('/api/v1/lua_trigger/stop?device_id=' + encodeURIComponent(deviceId), 'POST'),
+  // Lua 脚本在线开发（开发者页 · 与应用商店共用 data/apps）
+  luaDevScripts: () => request('/api/v1/lua/dev/scripts'),
+  luaDevScript: (id) => request('/api/v1/lua/dev/scripts/' + encodeURIComponent(id)),
+  luaDevCreate: (data) => request('/api/v1/lua/dev/scripts', 'POST', data),
+  luaDevUpdate: (id, data) => request('/api/v1/lua/dev/scripts/' + encodeURIComponent(id), 'PUT', data),
+  luaDevDelete: (id) => request('/api/v1/lua/dev/scripts/' + encodeURIComponent(id), 'DELETE'),
   // 可选插件（商店安装/卸载）
   optionalPlugins: () => request('/api/v1/plugins/optional'),
   installOptionalPlugin: (name) => request('/api/v1/plugins/optional/' + encodeURIComponent(name) + '/install', 'POST'),

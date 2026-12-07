@@ -62,17 +62,17 @@ export function bumpVersion(ver) {
   return `${parts[0] || '1'}.${parts[1] || '0'}.${patch}`
 }
 
-// 本地插件是否已在应用商店发布（已发布则隐藏发布按钮）
+// 本地插件是否已在插件商店发布（已发布则隐藏发布按钮）
 export function isPublished(name) {
   const slug = String(name || '').trim().toLowerCase()
   return myPlugins.value.some(m => String(m.slug || '').trim().toLowerCase() === slug)
 }
 
-// 发布本地插件到应用商店：发布后本地插件保留，可继续编辑再发布
+// 发布本地插件到插件商店：发布后本地插件保留，可继续编辑再发布
 export async function publishLocalPlugin(p) {
   const ok = await showConfirm({
-    title: '发布到应用商店',
-    message: `确定将「${p.title || p.name}」发布到应用商店吗？发布后本地插件将保留，可在本地继续使用和编辑。`,
+    title: '发布到插件商店',
+    message: `确定将「${p.title || p.name}」发布到插件商店吗？发布后本地插件将保留，可在本地继续使用和编辑。`,
     confirmText: '发布',
     cancelText: '取消',
     danger: false,
@@ -125,7 +125,7 @@ export async function publishLocalPlugin(p) {
       return
     }
 
-    toast(`「${name}」已发布到应用商店，本地插件已保留`)
+    toast(`「${name}」已发布到插件商店，本地插件已保留`)
     await Promise.all([loadLocalInstalled(), loadMyPlugins()])
   } catch (e) {
     toast('发布异常：' + (e.message || ''))

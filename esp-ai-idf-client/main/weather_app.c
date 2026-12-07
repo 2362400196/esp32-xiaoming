@@ -46,6 +46,7 @@
 static const char *TAG = "weather";
 
 extern const lv_font_t font_puhui_16_4;
+extern const lv_font_t font_puhui_22_4;   /* 数据块数值（湿度/风速/气压） */
 extern const lv_font_t font_weather_num_72;
 extern const lv_image_dsc_t weather_bg;
 extern const lv_image_dsc_t weather_icon_moon;
@@ -72,7 +73,7 @@ extern const lv_image_dsc_t weather_icon_moon;
 #define W_APP_H        240
 
 #define CARD_W         68
-#define CARD_H         52
+#define CARD_H         44
 
 typedef struct {
     char city[24];
@@ -118,7 +119,8 @@ static text_t s_city, s_time, s_temp, s_feels;
 static text_t s_hum, s_wind, s_pres;
 static text_t s_p_lbl[3], s_p_val[3];
 static text_t s_titles[3];     /* 湿度/风速/气压 三个列标题，浅底时要跟着转深 */
-static lv_obj_t *s_div[2];     /* 三列之间的竖分隔线，同理 */
+static lv_obj_t *s_div[2];     /* 旧版三列竖分隔线：已废弃，保留指针仅为兼容 */
+static lv_obj_t *s_blocks[3];  /* 湿度/风速/气压 三块白底数据块（新版式） */
 static lv_obj_t *s_cards[3];   /* 底部三张卡：奶白底 + 深字，深浅背景都读得清 */
 
 static volatile bool s_fetching = false;
@@ -965,10 +967,12 @@ static void texts_tone(bool light)
     text_recolor(&s_time,  cm, light);
     text_recolor(&s_temp,  cm, light);
     text_recolor(&s_feels, cd, light);
-    text_recolor(&s_hum,   cm, light);
-    text_recolor(&s_wind,  cm, light);
-    text_recolor(&s_pres,  cm, light);
-    for (int i = 0; i < 3; i++) text_recolor(&s_titles[i], cd, light);
+    /* 三格数据在 85% 白块里，字色固定深色：跟着背景翻面反而会在白块上变成白字 */
+    text_recolor(&s_hum,   C_TEXT_LT,  false);
+    text_recolor(&s_wind,  C_TEXT_LT,  false);
+    text_recolor(&s_pres,  C_TEXT_LT,  false);
+    for (int i = 0; i < 3; i++) text_recolor(&s_titles[i], C_TEXT_LT2, false);
+    (void)cd;
 
     for (int i = 0; i < 2; i++) {
         if (!s_div[i] || !lv_obj_is_valid(s_div[i])) continue;
@@ -980,7 +984,7 @@ static void texts_tone(bool light)
         lv_obj_t *c = s_cards[i];
         if (!c || !lv_obj_is_valid(c)) continue;
         lv_obj_set_style_bg_color(c, lv_color_hex(C_CARD_BG), 0);
-        lv_obj_set_style_bg_opa(c, light ? 150 : 96, 0);
+        lv_obj_set_style_bg_opa(c, light ? 176 : 132, 0);
         lv_obj_set_style_border_color(c, lv_color_hex(light ? C_TEXT_LT : 0xFFFFFF), 0);
         lv_obj_set_style_border_opa(c, light ? 36 : 70, 0);
     }
@@ -1074,6 +1078,7 @@ static void clear_ui(void)
     memset(s_p_val, 0, sizeof(s_p_val));
     memset(s_titles, 0, sizeof(s_titles));
     s_div[0] = s_div[1] = NULL;
+    s_blocks[0] = s_blocks[1] = s_blocks[2] = NULL;
     s_cur_icon[0] = '\0';
 }
 
@@ -1143,27 +1148,33 @@ static void build_ui(void)
     s_feels = mk_text(s_root, "体感 --°", &font_puhui_16_4, C_TEXT_DIM, true,
                       LX(14), LY(92), 0, LV_TEXT_ALIGN_LEFT);
 
-    /* 三列：湿度 / 风速 / 气压（列位置随屏宽，与原版式一致） */
+    /* 湿度 / 风速 / 气压：三块白底数据块。
+       原来是三列无底色文字直接压在云上——云一白、字一浅就读不清，
+       标签和数值还一样大。现在每格 85% 白底 + 亮边，标签 16 dim、数值 22 深字，
+       压在云上、雪上、夜天上都读得清。竖分隔线随旧版式一起去掉。 */
     static const char *const titles[3] = {"湿度", "风速", "气压"};
-    int col_x[3] = {LX(14), sw / 2 - LX(30), sw - LX(74)};
+    static const char *const val0[3] = {"--%", "--", "--"};
+    static const int blk_x[3] = {12, 87, 162};
+    const int blk_w = LX(66);
     for (int i = 0; i < 3; i++) {
-        s_titles[i] = mk_text(s_root, titles[i], &font_puhui_16_4, C_TEXT_DIM, true,
-                              col_x[i], LY(116), LX(60), LV_TEXT_ALIGN_CENTER);
+        lv_obj_t *blk = mk_box(s_root, LX(blk_x[i]), LY(112), blk_w, LY(50));
+        lv_obj_set_style_radius(blk, 12, 0);
+        lv_obj_set_style_bg_color(blk, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_bg_opa(blk, 216, 0);
+        lv_obj_set_style_border_width(blk, 1, 0);
+        lv_obj_set_style_border_color(blk, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_border_opa(blk, 235, 0);
+        s_blocks[i] = blk;
+        s_div[i] = NULL;
+        s_titles[i] = mk_text(blk, titles[i], &font_puhui_16_4, C_TEXT_LT2, false,
+                              0, LY(2), blk_w, LV_TEXT_ALIGN_CENTER);
     }
-    s_hum = mk_text(s_root, "--%", &font_puhui_16_4, C_TEXT, true,
-                    col_x[0], LY(136), LX(60), LV_TEXT_ALIGN_CENTER);
-    s_wind = mk_text(s_root, "--m/s", &font_puhui_16_4, C_TEXT, true,
-                     col_x[1], LY(136), LX(60), LV_TEXT_ALIGN_CENTER);
-    s_pres = mk_text(s_root, "--hPa", &font_puhui_16_4, C_TEXT, true,
-                     col_x[2], LY(136), LX(60), LV_TEXT_ALIGN_CENTER);
-
-    /* 两列之间的竖分隔线 */
-    for (int i = 1; i < 3; i++) {
-        lv_obj_t *ln = mk_box(s_root, col_x[i] - LX(8), LY(118), 1, LY(32));
-        lv_obj_set_style_bg_color(ln, lv_color_hex(C_DIVIDER), 0);
-        lv_obj_set_style_bg_opa(ln, 70, 0);
-        s_div[i - 1] = ln;
-    }
+    s_hum = mk_text(s_blocks[0], val0[0], &font_puhui_22_4, C_TEXT_LT, false,
+                    0, LY(20), blk_w, LV_TEXT_ALIGN_CENTER);
+    s_wind = mk_text(s_blocks[1], val0[1], &font_puhui_22_4, C_TEXT_LT, false,
+                     0, LY(20), blk_w, LV_TEXT_ALIGN_CENTER);
+    s_pres = mk_text(s_blocks[2], val0[2], &font_puhui_22_4, C_TEXT_LT, false,
+                     0, LY(20), blk_w, LV_TEXT_ALIGN_CENTER);
 
     /* 底部三格：午后 / 傍晚 / 夜间
        版式沿用原版：68x52、白色 56 透明度、白字、间距 74。
@@ -1172,7 +1183,7 @@ static void build_ui(void)
     static const char *const labels[3] = {"午后", "傍晚", "夜间"};
     int card_x[3] = {LX(12), LX(86), LX(160)};
     for (int i = 0; i < 3; i++) {
-        lv_obj_t *card = mk_box(s_root, card_x[i], LY(182), LX(CARD_W), LY(CARD_H));
+        lv_obj_t *card = mk_box(s_root, card_x[i], LY(178), LX(CARD_W), LY(CARD_H));
         s_cards[i] = card;
         lv_obj_set_style_radius(card, 12, 0);
         lv_obj_set_style_bg_color(card, lv_color_hex(C_CARD_BG), 0);
@@ -1183,9 +1194,9 @@ static void build_ui(void)
 
         /* 卡片底是奶白，字必须用深色：原来的白字压在奶白卡上等于没有 */
         s_p_lbl[i] = mk_text(card, labels[i], &font_puhui_16_4, C_TEXT_LT2, false,
-                             0, LY(7), LX(CARD_W), LV_TEXT_ALIGN_CENTER);
+                             0, LY(3), LX(CARD_W), LV_TEXT_ALIGN_CENTER);
         s_p_val[i] = mk_text(card, "-- --°", &font_puhui_16_4, C_TEXT_LT, false,
-                             0, LY(27), LX(CARD_W), LV_TEXT_ALIGN_CENTER);
+                             0, LY(22), LX(CARD_W), LV_TEXT_ALIGN_CENTER);
     }
 
     /* 提示行取消：卡片下移到 182 后占 182~234，屏幕剩不下 16px 给底部提示。
@@ -1245,15 +1256,13 @@ static void apply_data(void)
         text_set(&s_hum, buf);
     }
     if (text_ok(&s_wind)) {
-        snprintf(buf, sizeof(buf), "%sm/s", s_data.wind_speed);
+        /* 只留数字：22px 字号下 "4.4m/s" 宽 70px，会顶出 66px 的白块。
+           单位由固定标签承载（风速 / 气压），数值只负责数字本身 */
+        snprintf(buf, sizeof(buf), "%s", s_data.wind_speed[0] ? s_data.wind_speed : "--");
         text_set(&s_wind, buf);
     }
     if (text_ok(&s_pres)) {
-        if (s_data.pressure[0]) {
-            snprintf(buf, sizeof(buf), "%shPa", s_data.pressure);
-        } else {
-            snprintf(buf, sizeof(buf), "--hPa");
-        }
+        snprintf(buf, sizeof(buf), "%s", s_data.pressure[0] ? s_data.pressure : "--");
         text_set(&s_pres, buf);
     }
     for (int i = 0; i < 3; i++) {

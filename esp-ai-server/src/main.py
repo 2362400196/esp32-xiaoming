@@ -76,6 +76,42 @@ def print_banner() -> None:
     print(GREEN + f"  Architecture: Clean Architecture (Domain/Use Cases/Interfaces/Infrastructure)" + RESET)
 
 
+_LOCAL_PROXY_KEYS = (
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+    "http_proxy", "https_proxy", "all_proxy",
+)
+
+
+def _strip_inherited_local_proxy() -> None:
+    """剥掉从宿主进程继承来的「本地回环代理」。
+
+    从 IDE / 终端 / WorkBuddy 里启动服务端时，环境里常带着
+    ``HTTP_PROXY=http://127.0.0.1:<随机端口>`` 这类变量，指向宿主自己的代理。
+    服务端继承后，所有 httpx 出网（LLM 请求）都会被劫持到那个端口：
+
+      - 端口随宿主进程重启而消失或换号 → LLM 立刻 "All connection attempts failed"
+      - 而 TTS/ASR 走 WebSocket（websockets 库不读这些变量）照常工作
+
+    表现出来就是「声音正常、模型突然连不上」，且重启服务端也不一定好。
+    这里默认剥离本地回环代理，出网直连；确实需要代理时用
+    ``ESPAI_KEEP_HOST_PROXY=1`` 保留，或在插件配置里显式指定 base_url。
+    """
+    if os.environ.get("ESPAI_KEEP_HOST_PROXY", "") == "1":
+        print("[Proxy] 保留宿主代理（ESPAI_KEEP_HOST_PROXY=1）")
+        return
+    for key in _LOCAL_PROXY_KEYS:
+        val = os.environ.get(key)
+        if not val:
+            continue
+        low = val.lower()
+        if "127.0.0.1" in low or "localhost" in low or "[::1]" in low:
+            os.environ.pop(key, None)
+            print(
+                f"[Proxy] 已忽略继承的本地代理 {key}={val}"
+                "（出网改直连；如需保留请设 ESPAI_KEEP_HOST_PROXY=1）"
+            )
+
+
 def get_server_ips() -> list[str]:
     """获取服务器IP地址"""
     ips = []
@@ -112,6 +148,9 @@ async def main() -> None:
     """
     # 打印横幅
     print_banner()
+
+    # 必须在任何 HTTP 客户端 / 插件沙箱子进程创建之前执行
+    _strip_inherited_local_proxy()
 
     # 抑制 Windows 关闭时 SSL 传输噪音
     _setup_loop_exception_handler()
