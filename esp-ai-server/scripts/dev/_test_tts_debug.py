@@ -7,7 +7,7 @@ import uuid
 
 import websockets
 
-API_KEY = "REDACTED_API_KEY"
+API_KEY = "REPLACE-WITH-YOUR-TTS-TOKEN"
 RESOURCE_ID = "seed-tts-2.0"
 VOICE_TYPE = "zh_female_vv_uranus_bigtts"
 URL = "wss://openspeech.bytedance.com/api/v3/tts/unidirectional/stream"

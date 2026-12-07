@@ -8,7 +8,7 @@ from pathlib import Path
 sys.path.insert(0, ".")
 
 TTS_CONFIG = {
-    "api_key": "REDACTED_API_KEY",
+    "api_key": "REPLACE-WITH-YOUR-TTS-TOKEN",
     "resource_id": "seed-tts-2.0",
     "voice_type": "zh_female_vv_uranus_bigtts",
     "sample_rate": 24000,

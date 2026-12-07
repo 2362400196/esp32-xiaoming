@@ -45,7 +45,7 @@ SAMPLE_CONFIG: dict = {
     "asr_provider": "volcengine",
     "asr_config": {
         "volcengine": {
-            "api_key": "REDACTED_API_KEY",
+            "api_key": "REPLACE-WITH-YOUR-TTS-TOKEN",
             "resource_id": "volc.bigasr.sauc.duration",
             "model": "bigmodel",
         }
@@ -63,7 +63,7 @@ SAMPLE_CONFIG: dict = {
     },
     "tts_type": "volcengine",
     "tts_config": {
-        "api_key": "REDACTED_API_KEY",
+        "api_key": "REPLACE-WITH-YOUR-TTS-TOKEN",
         "resource_id": "seed-tts-2.0",
         "voice_type": "zh_female_vv_uranus_bigtts",
     },

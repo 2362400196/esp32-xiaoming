@@ -16,7 +16,7 @@ import time
 sys.path.insert(0, ".")
 
 ASR_CONFIG = {
-    "api_key": "REDACTED_API_KEY",
+    "api_key": "REPLACE-WITH-YOUR-TTS-TOKEN",
     "resource_id": "volc.bigasr.sauc.duration",
     "model_name": "bigmodel",
 }

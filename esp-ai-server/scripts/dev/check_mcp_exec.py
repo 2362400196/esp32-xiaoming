@@ -35,7 +35,7 @@ def get(url, token=None):
 BASE = "http://localhost:8088"
 
 # 1. 登录
-status, login = post(f"{BASE}/api/v1/auth/login", {"email": "2362400196", "password": "admin123"})
+status, login = post(f"{BASE}/api/v1/auth/login", {"email": "2362400196", "password": "YOUR-PASSWORD"})
 print("login:", status, json.dumps(login, ensure_ascii=False)[:200])
 token = None
 if status == 200 and login.get("data", {}).get("access_token"):

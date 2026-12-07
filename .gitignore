@@ -8,6 +8,12 @@ Desktop.ini
 *.log
 .idea/
 
+# ========== 本地 AI 工具目录（不入库） ==========
+.agents/
+.trae/
+.workbuddy/
+.claude/
+
 # ========== esp-ai-app（uni-app） ==========
 node_modules/
 unpackage/

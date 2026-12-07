@@ -21,12 +21,12 @@ import time
 sys.path.insert(0, ".")
 
 LLM_CONFIG = {
-    "api_key": "REDACTED_API_KEY",
+    "api_key": "sk-REPLACE-WITH-YOUR-KEY",
     "base_url": "https://api.deepseek.com/v1",
     "model": "deepseek-v4-flash",
 }
 TTS_CONFIG = {
-    "api_key": "REDACTED_API_KEY",
+    "api_key": "REPLACE-WITH-YOUR-TTS-TOKEN",
     "resource_id": "seed-tts-2.0",
     "voice_type": "zh_female_vv_uranus_bigtts",
     "sample_rate": 24000,
@@ -35,7 +35,7 @@ TTS_CONFIG = {
     "pitch_ratio": 1.0,
 }
 ASR_CONFIG = {
-    "api_key": "REDACTED_API_KEY",
+    "api_key": "REPLACE-WITH-YOUR-TTS-TOKEN",
     "resource_id": "volc.bigasr.sauc.duration",
     "model_name": "bigmodel",
 }
