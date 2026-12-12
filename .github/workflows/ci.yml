@@ -38,6 +38,15 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: 失败日志转 error 注解（匿名可读）
+        if: failure()
+        run: |
+          grep -aE "^(FAILED|ERROR) " pytest_out.txt | tail -25 | sed 's/::/\\:\\:/g' > _ann.txt
+          tail -n 12 pytest_out.txt | sed 's/::/\\:\\:/g' >> _ann.txt
+          while IFS= read -r line; do
+            [ -n "$line" ] && echo "::error::${line:0:3800}"
+          done < _ann.txt
+
   web-build:
     name: Web 控制台构建
     runs-on: ubuntu-latest
@@ -70,3 +79,10 @@ jobs:
             tail -80 build_out.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 失败日志转 error 注解（匿名可读）
+        if: failure()
+        run: |
+          tail -n 25 build_out.txt | sed 's/::/\\:\\:/g' | while IFS= read -r line; do
+            [ -n "$line" ] && echo "::error::${line:0:3800}"
+          done
