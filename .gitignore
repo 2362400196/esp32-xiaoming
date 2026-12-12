@@ -107,3 +107,6 @@ vuepress-starter/docs/.vuepress/dist_*/
 .tmp-*
 tmp_shots/
 tmpn8qbdlki/
+# ========== 临时/杂项（2026-12-12） ==========
+esp32-s31-hello/
+*.bak
