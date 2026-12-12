@@ -110,3 +110,8 @@ tmpn8qbdlki/
 # ========== 临时/杂项（2026-12-12） ==========
 esp32-s31-hello/
 *.bak
+
+# sdkconfig 历史残留（板型变体由 sdkconfig.defaults.* 体系管理）
+sdkconfig.old
+sdkconfig.save_*
+sdkconfig.*.bak

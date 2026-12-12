@@ -1,0 +1,20 @@
+name: 固件编译冒烟
+
+# 编译耗时约 15-20 分钟（ESP-IDF 容器约 2GB），仅在手动触发时运行，
+# 避免每次 push 消耗 Actions 分钟数。发布固件前手动跑一次即可。
+on:
+  workflow_dispatch:
+
+jobs:
+  firmware-build:
+    name: ESP-IDF 编译（esp32s31）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 编译固件
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: v6.1.1
+          target: esp32s31
+          path: esp-ai-idf-client

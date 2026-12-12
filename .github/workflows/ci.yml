@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  server-tests:
+    name: 服务端测试（pytest）
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: esp-ai-server
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.11"
+
+      - name: 安装依赖（uv sync，含 dev 组，不含 torch）
+        run: uv sync --extra dev
+
+      - name: 运行测试
+        run: uv run pytest -q
+
+  web-build:
+    name: Web 控制台构建
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: esp-ai-web
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: esp-ai-web/package-lock.json
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 构建
+        run: npm run build
