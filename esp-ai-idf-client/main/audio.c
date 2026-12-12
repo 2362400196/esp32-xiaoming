@@ -14,6 +14,7 @@
 #include "eeui_port.h"
 #include "freertos/semphr.h"
 #include "esp_heap_caps.h"
+#include "bt_speaker.h"
 
 // DMA 配置
 #define SPK_DMA_DESC_NUM     24
@@ -75,6 +76,17 @@ static bool s_mic_running = false;
 // "第 N 个写入的样本 = 第 N 个发出的样本"这条账本对齐，队列一被冲掉账本就作废，
 // 必须让 wakeup.c 重新起账，否则参考会长期错位几百 ms 且互相关搜不回来。
 static volatile uint32_t s_spk_tx_epoch = 0;
+
+/* 扬声器输出分流：蓝牙音箱连接中把 16k mono PCM 推给 A2DP 媒体流，
+ * 否则写本地 I2S。音量缩放已在上游完成（s_vol_q15），两条路径音量一致。 */
+static esp_err_t spk_out_write(const void *buf, size_t size, size_t *bytes_written, TickType_t ticks)
+{
+    if (bt_speaker_route_active()) {
+        *bytes_written = size;
+        return bt_speaker_push_pcm((const int16_t *)buf, size / sizeof(int16_t));
+    }
+    return i2s_channel_write(s_spk_handle, buf, size, bytes_written, ticks);
+}
 
 static esp_err_t spk_tx_on(void)
 {
@@ -378,12 +390,16 @@ static void spk_task(void *arg)
     s_i2s_clock_rate = SPK_SAMPLE_RATE;
 #endif
 
-    short *pcm_buffer = (short *)malloc(SPK_OUT_BUF_SIZE);
-    uint8_t *i2s_buffer = (uint8_t *)malloc(SPK_OUT_BUF_SIZE);
-    uint8_t *read_buf = (uint8_t *)malloc(SPK_READ_BUF_SIZE);
-    uint8_t *residual_buf = (uint8_t *)malloc(SPK_RESIDUAL_BUF_SIZE);
+    // 播放缓冲 PSRAM 优先（board_malloc_audio 失败自动退内部 RAM）：
+    // S31 内部 RAM 运行期仅 ~20KB，蓝牙 ACL 挂着时再被 BT 栈挤压，
+    // WiFi 帧分配（m f null）与 TLS 握手都会失败。这 5 块合计 ~15KB，
+    // 全是 CPU 访问缓冲（i2s_channel_write 会拷入 DMA），放 PSRAM 无副作用
+    short *pcm_buffer = (short *)board_malloc_audio(SPK_OUT_BUF_SIZE);
+    uint8_t *i2s_buffer = (uint8_t *)board_malloc_audio(SPK_OUT_BUF_SIZE);
+    uint8_t *read_buf = (uint8_t *)board_malloc_audio(SPK_READ_BUF_SIZE);
+    uint8_t *residual_buf = (uint8_t *)board_malloc_audio(SPK_RESIDUAL_BUF_SIZE);
 #if defined(AUDIO_SCHEME_ES8311)
-    short *resample_buf = (short *)malloc(SPK_OUT_BUF_SIZE);  // 软件重采样缓冲（非16k音频→16k）
+    short *resample_buf = (short *)board_malloc_audio(SPK_OUT_BUF_SIZE);  // 软件重采样缓冲（非16k音频→16k）
 #endif
     int residual_len = 0;
     int i2s_rate = 0;
@@ -481,8 +497,8 @@ static void spk_task(void *arg)
                 size_t piece = pcm_got - off;
                 if (piece > 768) piece = 768;
                 size_t written = 0;
-                if (i2s_channel_write(s_spk_handle, read_buf + off, piece,
-                                      &written, pdMS_TO_TICKS(200)) != ESP_OK) {
+                if (spk_out_write(read_buf + off, piece,
+                                  &written, pdMS_TO_TICKS(200)) != ESP_OK) {
                     break;
                 }
 #if defined(AUDIO_SCHEME_ES8311)
@@ -918,8 +934,8 @@ static void spk_task(void *arg)
                     while (piece_off < bytes) {
                         size_t piece = bytes - piece_off;
                         if (piece > 768) piece = 768;
-                        esp_err_t wr = i2s_channel_write(s_spk_handle, i2s_buffer + piece_off, piece,
-                                                         &written, pdMS_TO_TICKS(2000));
+                        esp_err_t wr = spk_out_write(i2s_buffer + piece_off, piece,
+                                                     &written, pdMS_TO_TICKS(2000));
                         if (wr != ESP_OK) {
                             ESP_LOGW(TAG, "I2S write timeout/error: %s", esp_err_to_name(wr));
                             wr_failed = true;
@@ -1855,8 +1871,8 @@ esp_err_t audio_play_tone(int freq_hz, int ms, int vol_pct)
     vTaskDelay(pdMS_TO_TICKS(40));                 /* 等 spk_task 让出扬声器 */
 
     size_t written = 0;
-    esp_err_t ret = i2s_channel_write(s_spk_handle, buf, (size_t)n * sizeof(int16_t),
-                                      &written, pdMS_TO_TICKS(ms + 300));
+    esp_err_t ret = spk_out_write(buf, (size_t)n * sizeof(int16_t),
+                                  &written, pdMS_TO_TICKS(ms + 300));
     free(buf);
     vTaskDelay(pdMS_TO_TICKS(ms));                 /* 让 DMA 播完再交还 */
     s_spk_silence_pause = false;

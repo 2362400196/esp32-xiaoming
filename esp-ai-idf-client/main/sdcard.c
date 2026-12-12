@@ -149,7 +149,10 @@ esp_err_t sdcard_init(void)
     }
 
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
-    host.slot = SDMMC_HOST_SLOT_1;
+    // WT9932S31-TINY 卡座走线（CLK=IO24 CMD=IO25 D0=IO20）正是 ESP32-S31
+    // SDMMC slot0 的 IOMUX 专用引脚。S31 不支持 GPIO matrix 任意路由
+    // （与 S3 不同，S3 上才可以用 slot1 + 任意引脚），必须用 slot0。
+    host.slot = SDMMC_HOST_SLOT_0;
     host.max_freq_khz = SDMMC_FREQ_DEFAULT;
 
     // 1-bit 模式：只接 CLK / CMD / DAT0

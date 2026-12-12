@@ -29,4 +29,9 @@ choice BOARD_TYPE
         bool "[ESP32S3] esp32s3_breadboard_2.8_lcd - ESP32-S3 面包板 (2.8寸 LCD 240x320)"
         depends on IDF_TARGET_ESP32S3
 
+    # --- ESP32S31 ---
+    config BOARD_WT9932S31_TINY
+        bool "[ESP32S31] wt9932s31_tiny - WT9932S31-TINY (ESP32-S31 + ES8311 + 1.54寸 LCD)"
+        depends on IDF_TARGET_ESP32S31
+
 endchoice

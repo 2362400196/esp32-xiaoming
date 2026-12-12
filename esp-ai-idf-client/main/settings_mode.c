@@ -538,7 +538,8 @@ static void render_about_page(void)
 
 /* ==================== 存储空间页 ====================
  * 进度条展示内部存储、运行内存、PSRAM、SD 卡四块的占用。
- * 数据在每次进入页面时读取一次；运行内存是动态值，重进即刷新。 */
+ * 数据在每次进入页面时读取一次，并在此后停留期间每秒自动刷新；
+ * 固件/SD 卡两项是准静态值，刷新开销极小（分区头 + 内存缓存）。 */
 static void fmt_capacity(char *buf, size_t len, uint64_t used, uint64_t total)
 {
     if (total >= 1024ULL * 1024 * 1024) {
@@ -614,9 +615,18 @@ static void render_storage_page(void)
         }
     }
 
-    /* 2) 运行内存：内部 RAM 堆 */
+    /* 2) 运行内存：内部 RAM 堆。
+       修正：IDF 的 PSRAM DMA 保留池（CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL，
+       本板 160KB）是用 heap_caps_malloc 从内部堆划出再重新注册成独立 region 的，
+       同一块内存被原 region 和新 region 各计一次 → total/used 双双虚高 160KB
+       （表现为运行内存显示 ~356/396KB、进度条 90% 假红）。free 值是对的，
+       从 total 里扣掉池大小即可还原真实值。 */
     size_t ram_total = heap_caps_get_total_size(MALLOC_CAP_INTERNAL);
     size_t ram_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    size_t dma_pool = CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL;
+    if (dma_pool > 0 && ram_total > dma_pool) {
+        ram_total -= dma_pool;
+    }
     size_t ram_used = ram_total > ram_free ? ram_total - ram_free : 0;
 
     /* 3) PSRAM */
@@ -638,7 +648,7 @@ static void render_storage_page(void)
         sd_used = fs_total - fs_free;
     }
     if (sd_used > sd_total) sd_used = 0;   /* 数据源打架时宁可显示 0，也别报满 */
-    ESP_LOGI(TAG, "存储: 固件 %llu/%llu, csd=%llu, fat total=%llu free=%llu, 扫描已用=%llu(%s)",
+    ESP_LOGD(TAG, "存储: 固件 %llu/%llu, csd=%llu, fat total=%llu free=%llu, 扫描已用=%llu(%s)",
              (unsigned long long)fw_used, (unsigned long long)fw_total,
              (unsigned long long)sdcard_total_bytes(),
              (unsigned long long)fs_total, (unsigned long long)fs_free,
@@ -1246,6 +1256,16 @@ void settings_mode_enter(void)
             static int last_wx_state = -1;
             if (s_wx_bind_state != last_wx_state) {
                 last_wx_state = s_wx_bind_state;
+                render_page();
+            }
+        }
+
+        /* 存储页：运行内存/PSRAM 是动态值，停留页面时每秒自动刷新，
+           不用退出重进才能看到最新水位 */
+        if (s_page == PAGE_STORAGE) {
+            static int64_t last_stor_us = 0;
+            if (now - last_stor_us >= 1000 * 1000) {
+                last_stor_us = now;
                 render_page();
             }
         }

@@ -1,0 +1,14 @@
+﻿# ESP32-S31 专属分区表（16MB Flash，OTA 双槽扩容版）
+# 与 S3 共用表（partitions.csv）的差异：ota_0/ota_1 从 5MB 扩到 6MB，
+# 为 Bluedroid（A2DP 经典蓝牙，+500KB）及后续功能预留空间；storage 相应缩至 3.625MB。
+# 注意：表情/GIF 缓存已有 SD 卡缓存兜底，storage 缩小影响有限。
+# 注意：本表 app 起始地址与 S3 共用表一致（0x60000），但 ota_1/storage 偏移不同，
+#       从旧表固件无法 OTA 跨到本表，首次切换需 USB 整刷（flash-all.bin）。
+# Name,   Type, SubType, Offset,    Size,      Flags
+nvs,      data, nvs,     0x9000,    0x4000,
+otadata,  data, ota,     0xd000,    0x2000,
+phy_init, data, phy,     0xf000,    0x1000,
+model,    data, undefined, 0x10000,   0x50000,
+ota_0,    app,  ota_0,   0x60000,   6M,
+ota_1,    app,  ota_1,   0x660000,  6M,
+storage,  data, spiffs,  0xC60000,  0x3A0000,

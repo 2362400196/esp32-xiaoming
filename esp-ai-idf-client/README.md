@@ -38,15 +38,28 @@
 
 ### 1. 编译环境
 
-安装 [ESP-IDF v6.0](https://docs.espressif.com/projects/esp-idf/zh_CN/v6.0.2/esp32s3/get-started/) 后，打开 **ESP-IDF 6.0 CMD** 命令行。
+安装 [ESP-IDF v6.1](https://docs.espressif.com/projects/esp-idf/zh_CN/v6.1.1/esp32s3/get-started/) 后，打开 **ESP-IDF 6.1 CMD** 命令行。
+
+> 项目已在 ESP-IDF **v6.1.1**（xtensa-esp-elf 15.2.0 / clang 21.1.3）上完成全量编译验证；
+> v6.0.x 亦可，但 6.1 的 C 标准库与组件版本有更新，建议与固件发布版本保持一致。
 
 ### 2. 编译
 
+本机推荐直接用项目自带脚本（已固定 IDF 6.1.1 路径，构建目录放 D 盘）：
+
+```powershell
+.\build.ps1                # 编译
+.\build.ps1 flash          # 编译 + 烧录（默认 COM3）
+.\build.ps1 -p COM5 monitor
+```
+
+手工命令（构建目录务必放 D 盘，C 盘空间紧张）：
+
 ```cmd
 cd 项目目录
-idf.py set-target esp32s3
-idf.py menuconfig
-idf.py build
+idf.py -B D:\esp32-build\build set-target esp32s3
+idf.py -B D:\esp32-build\build menuconfig
+idf.py -B D:\esp32-build\build build
 ```
 
 #### 编译期功能选择（menuconfig）

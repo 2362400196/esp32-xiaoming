@@ -23,7 +23,7 @@ os.makedirs(_TMPDIR, exist_ok=True)
 for _k in ("TEMP", "TMP", "TMPDIR"):
     os.environ[_k] = _TMPDIR
 
-idf_path = os.environ.get("IDF_PATH") or r"D:\idf\.espressif\v6.0.2\esp-idf"
+idf_path = os.environ.get("IDF_PATH") or r"D:\idf\.espressif\v6.1.1\esp-idf"
 sys.path.insert(0, os.path.join(idf_path, "tools"))
 
 sys.argv = ["idf.py"] + sys.argv[1:]

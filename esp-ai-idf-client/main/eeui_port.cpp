@@ -636,8 +636,10 @@ esp_err_t eeui_port_init(void)
     ESP_ERROR_CHECK(esp_timer_create(&sig_args, &s_signal_timer));
     ESP_ERROR_CHECK(esp_timer_start_periodic(s_signal_timer, 1000000));
 
-    // LVGL 任务（双核 Core 1 / 单核 Core 0, 优先级 1, 16384 栈——GIF 渲染 + LVGL 刷新管线需要大栈）
-    BaseType_t ret = xTaskCreatePinnedToCore(lvgl_task, "LVGL", 16384, NULL, 3, NULL, BOARD_TASK_CORE_1);
+    // LVGL 任务（双核 Core 1 / 单核 Core 0, 优先级 1）
+    // memfix30：16384 → 8192。GIF 渲染/解码循环均为迭代实现无深递归，
+    // 实测栈水位远低于 8KB；内部 RAM 枯竭治理最大单项收益（省 8KB）。
+    BaseType_t ret = xTaskCreatePinnedToCore(lvgl_task, "LVGL", 8192, NULL, 3, NULL, BOARD_TASK_CORE_1);
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "创建 LVGL 任务失败");
         // 清理已创建的资源：timers、display buffers、LCD panel、mutex
@@ -3046,10 +3048,12 @@ static void launcher_update_status(void)
         s_launcher_srv_state = srv_state;
     }
 
-    /* 只有电量或充电状态变化才更新：无条件 set_text 会让 LVGL 多做一次局部重绘 */
+    /* 颜色/数字只在电量或充电状态变化时更新（无条件 set_text 会让 LVGL 多做
+       一次局部重绘）；充电中例外——电平条要律动（当前电量 ↔ 55%，500ms 一帧），
+       每次 tick 都得改宽度，所以 chg!=0 时不提前 return */
     int pct = battery_get_percent();
-    int chg = battery_is_charging() ? 1 : 0;
-    if (s_launcher_bat_pct_last == pct && s_launcher_chg_state == chg) return;
+    int chg = (battery_is_charging() && !battery_is_full()) ? 1 : 0;
+    if (s_launcher_bat_pct_last == pct && s_launcher_chg_state == chg && chg == 0) return;
     s_launcher_bat_pct_last = pct;
     s_launcher_chg_state = chg;
 
@@ -3067,6 +3071,15 @@ static void launcher_update_status(void)
         /* 20px 是可用的最大宽度（框内 184..204）；1% 也要看得见，最小 2px */
         int bar_w = (pct > 0) ? (20 * pct / 100) : 0;
         if (pct > 0 && bar_w < 2) bar_w = 2;
+        /* 充电指示：12px 高的胶囊里画不下能认出来的闪电，沿用 AI 界面的做法——
+           电平条横向律动表达"正在充"；满电(100%)不律动，避免误解成没充满 */
+        if (chg && pct < 100) {
+            static bool pulse = false;
+            pulse = !pulse;
+            int low = bar_w * 55 / 100;
+            if (low < 2) low = 2;
+            if (!pulse) bar_w = low;
+        }
         lv_obj_set_style_bg_color(s_launcher_bat_bar, lv_color_hex(cap_fg), 0);
         if (bar_w <= 0) {
             lv_obj_add_flag(s_launcher_bat_bar, LV_OBJ_FLAG_HIDDEN);
@@ -3242,7 +3255,8 @@ extern "C" void eeui_port_show_launcher(int selected)
         launcher_apply_selection(selected, s_launcher_sel);
         s_launcher_sel = selected;
     }
-    launcher_update_status();   /* 每 500ms 刷新 WiFi / 电量（内部已做变化检测） */
+    launcher_update_status();   /* 进菜单/按键时同步刷一次；常态由 launcher 主循环
+                                   每 500ms 调 eeui_port_launcher_status_tick 刷新 */
     /* 仅当菜单不在最前时才提升 z-order：无条件 move_foreground 会整屏失效，
        每 500ms 一次全屏重绘 + 按键切换时叠加动画重绘 = 卡顿的主要来源 */
     {
@@ -3259,6 +3273,18 @@ extern "C" void eeui_port_show_launcher(int selected)
     /* 整个菜单（含页码/选中态/状态栏）都建好了才放行重绘：
        放在函数中段会让选中态和电量条落到下一次刷新，白多画一帧。 */
     eeui_port_paint_release();
+    eeui_port_lvgl_unlock();
+}
+
+extern "C" void eeui_port_launcher_status_tick(void)
+{
+    /* 桌面状态栏轻量刷新：时钟 / WiFi 信号 / 服务状态灯 / 电量（充电律动）。
+       只动小部件、内部全带变化检测，不做整页重建——launcher 主循环每 500ms
+       调一次。不能直接调 show_launcher：整页重绘会干扰麦克风唤醒检测
+       （见 launcher.c 主循环里的注释），这是之前状态栏"冻住"的根源。 */
+    if (s_ui_suspended) return;
+    if (!eeui_port_lvgl_lock(100)) return;
+    launcher_update_status();
     eeui_port_lvgl_unlock();
 }
 

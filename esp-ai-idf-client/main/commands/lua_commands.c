@@ -11,8 +11,8 @@
 #if !defined(CONFIG_ENABLE_LUA) || !CONFIG_ENABLE_LUA
 /* 功能裁剪：Lua 引擎未编译时提供空实现，避免 main.c 调用点报链接错误 */
 void register_lua_commands(void) {}
-void lua_commands_start_file(const char *path, bool game) { (void)path; (void)game; }
 void lua_commands_stop(void) {}
+bool lua_commands_start_file(const char *path, bool game) { (void)path; (void)game; return false; }
 #else
 
 #include "command_registry.h"
@@ -45,6 +45,9 @@ void lua_commands_stop(void) {}
 #include "lua_module_keys.h"
 #include "lua_module_sound.h"
 #include "game_mode.h"
+#include "keys.h"
+#include "eeui_port.h"
+#include "launcher.h"
 #include "lua_driver_uart.h"
 #include "lua_driver_pcnt.h"
 #include "lua_driver_touch.h"
@@ -82,24 +85,29 @@ static volatile bool s_lua_running;
 
 /** 入队一个 Lua 文件执行请求（游戏模式由 game_mode.c 调用）
  *  注意：lua_exec_req_t 含 4KB 路径缓冲，必须堆分配——
- *  调用方可能是 btn_wakeup 任务（栈仅 4KB），栈上分配会直接溢出重启。 */
-void lua_commands_start_file(const char *path, bool game)
+ *  调用方可能是 btn_wakeup 任务（栈仅 4KB），栈上分配会直接溢出重启。
+ *  返回 true = 已入队；false = 队列不存在/内存不足/队列满。
+ *  调用方必须处理 false：游戏模式此时已经清屏挂起后台 UI，
+ *  静默丢弃会让设备停在空白画布上（现场表现：进应用一片空白，只能重启）。 */
+bool lua_commands_start_file(const char *path, bool game)
 {
     if (!path || !s_lua_queue) {
-        return;
+        return false;
     }
     lua_exec_req_t *req = (lua_exec_req_t *)calloc(1, sizeof(lua_exec_req_t));
     if (!req) {
         ESP_LOGW(TAG, "内存不足，无法启动 Lua 文件: %s", path);
-        return;
+        return false;
     }
     strncpy(req->code, path, sizeof(req->code) - 1);
     req->is_file = true;
     req->game = game;
-    if (xQueueSend(s_lua_queue, req, pdMS_TO_TICKS(100)) != pdTRUE) {
+    bool ok = xQueueSend(s_lua_queue, req, pdMS_TO_TICKS(100)) == pdTRUE;
+    if (!ok) {
         ESP_LOGW(TAG, "Lua 队列已满，丢弃文件执行请求: %s", path);
     }
     free(req);
+    return ok;
 }
 
 /** 中断当前 Lua 脚本（游戏模式退出 / stop_lua 指令调用） */
@@ -110,6 +118,12 @@ void lua_commands_stop(void)
      *  - 长按 BOOT 的调用方（btn_wakeup）栈只有 4KB，批量删对象容易卡住/溢出
      *  - 删对象会触发整屏重绘，按键任务会被阻塞数秒（表现为"退不出去"） */
     lua_runtime_request_stop();
+
+    /* 兜底复位 keys.set_in_game 标志：这个标志只有 Lua 脚本会置位，
+       且只有脚本自己会清。脚本中途出错/被停掉时它就永远停在 true，
+       之后 wakeup 长按 BOOT 只会把 'L' 事件推进游戏按键队列——
+       没有脚本在消费，用户看到永久空白屏且退不出去，只能重启。 */
+    keys_set_in_game(false);
 
     /* 清理脚本留下的 C 层后台资源：http 服务器在脚本结束后不会自动停止，
        端口与内部 RAM 持续被占（httpd_stop 内部处理关闭流程，栈占用很小） */
@@ -156,6 +170,29 @@ static void lua_exec_task(void *arg)
             if (req.game) {
                 // 游戏结束/退出后清掉游戏画面，恢复正常界面
                 lua_lvgl_reset();
+                /* 自愈：脚本"自己结束"（成功返回或中途出错）而游戏模式还挂着时，
+                   设备会停在「游戏模式 + 空白画布」。此时 keys_in_game() 仍为
+                   true，长按/短按 BOOT 只是把事件推进游戏按键队列——没有脚本
+                   在消费，用户看到的就是永久空白屏，只能重启。
+                   （正常退出路径是长按 BOOT：wakeup 会先 game_mode_exit() 再让
+                   脚本停掉，走到这里时 game_mode_active() 已经是 false，不会
+                   重复退出。） */
+                if (game_mode_active()) {
+                    if (err != ESP_OK && output[0] != '\0') {
+                        /* 取错误第一行，屏上给人话提示，别让用户对着白屏猜 */
+                        char first_line[96];
+                        size_t k = 0;
+                        for (; output[k] && output[k] != '\n' && k < sizeof(first_line) - 1; k++) {
+                            first_line[k] = (output[k] == '\r') ? ' ' : output[k];
+                        }
+                        first_line[k] = '\0';
+                        ESP_LOGE(TAG, "应用异常退出，屏上提示: %s", first_line);
+                        eeui_port_show_hint("应用出错了", first_line, NULL, 2200);
+                    }
+                    ESP_LOGW(TAG, "游戏脚本自行结束，自动退出游戏模式并回功能菜单");
+                    game_mode_exit();
+                    launcher_open_async();
+                }
             }
             if (err != ESP_OK) {
                 ESP_LOGE(TAG, "Lua 执行失败: %s", output);
@@ -360,14 +397,24 @@ void register_lua_commands(void)
         BaseType_t ok = xTaskCreatePinnedToCore(lua_exec_task, "lua_exec",
                                                 LUA_TASK_STACK_SIZE, NULL, 3,
                                                 &s_lua_task, BOARD_TASK_CORE_0);
+        bool internal_stack = (ok == pdPASS);
         if (ok != pdPASS) {
             ESP_LOGW(TAG, "内部栈不足，lua_exec 回退 PSRAM 栈（Lua 写 flash 有风险）");
-            xTaskCreatePinnedToCoreWithCaps(lua_exec_task, "lua_exec",
-                                            LUA_TASK_STACK_SIZE, NULL, 3,
-                                            &s_lua_task, BOARD_TASK_CORE_0,
-                                            BOARD_STACK_CAPS_AUDIO);
+            ok = xTaskCreatePinnedToCoreWithCaps(lua_exec_task, "lua_exec",
+                                                 LUA_TASK_STACK_SIZE, NULL, 3,
+                                                 &s_lua_task, BOARD_TASK_CORE_0,
+                                                 BOARD_STACK_CAPS_AUDIO);
+        }
+        if (ok != pdPASS) {
+            /* 两条路都失败：绝不能留着队列空转——请求会入队但永远没人消费，
+               表现为进应用后一片空白且 BOOT 退不出去。直接废掉队列，
+               让 lua_commands_start_file 立刻失败、调用方给屏上提示。 */
+            ESP_LOGE(TAG, "lua_exec 任务创建失败（内部/PSRAM 均不足），禁用 Lua 队列");
+            vQueueDelete(s_lua_queue);
+            s_lua_queue = NULL;
         } else {
-            ESP_LOGI(TAG, "Lua 执行任务已创建（内部栈 %d 字节）", LUA_TASK_STACK_SIZE);
+            ESP_LOGI(TAG, "Lua 执行任务已创建（%s栈 %d 字节）",
+                     internal_stack ? "内部" : "PSRAM", LUA_TASK_STACK_SIZE);
         }
     }
 

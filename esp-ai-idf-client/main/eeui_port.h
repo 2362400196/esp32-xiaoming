@@ -262,6 +262,8 @@ bool eeui_port_is_robot_mode(void);
  * @param selected 0=AI 聊天，1=游戏，2=电子书，3=对讲
  */
 void eeui_port_show_launcher(int selected);
+/* 桌面状态栏轻量刷新（时钟/WiFi/服务状态灯/电量/充电律动），只动小部件不重建菜单 */
+void eeui_port_launcher_status_tick(void);
 
 /**
  * 关闭开机选择菜单并销毁其控件

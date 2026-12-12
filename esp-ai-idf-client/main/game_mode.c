@@ -33,7 +33,7 @@
 #define GAME_SPIFFS_DIR "/spiffs/games"
 
 /* 由 lua_commands.c 提供（Lua 关闭时为空实现） */
-extern void lua_commands_start_file(const char *path, bool game);
+extern bool lua_commands_start_file(const char *path, bool game);
 extern void lua_commands_stop(void);
 
 static volatile bool s_active;
@@ -606,7 +606,16 @@ void game_mode_enter_file(const char *path)
     /* 游戏期间跳过屏保/省电，这里刷新一次空闲计时，避免退出后立刻黑屏 */
     power_manager_notify_user_activity();
     ESP_LOGI(TAG, "进入游戏模式，运行: %s", path);
-    lua_commands_start_file(path, true);
+    if (!lua_commands_start_file(path, true)) {
+        /* 启动失败（Lua 未就绪/内存不足/队列满）绝不能静默返回：
+           此刻功能菜单已被隐藏、后台 UI 已挂起，静默 = 用户面对一片空白屏，
+           而且 keys_in_game() 还在，BOOT 事件推进游戏队列没人消费，
+           长按也退不出去（现场表现：进应用一片空白，只能重启）。 */
+        ESP_LOGE(TAG, "Lua 脚本启动失败: %s", path);
+        eeui_port_show_hint("应用没能启动", "内存不足或系统忙，稍后再试", NULL, 2000);
+        game_mode_exit();
+        return;
+    }
 }
 
 void game_mode_exit(void)

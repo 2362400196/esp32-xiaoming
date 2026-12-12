@@ -413,8 +413,17 @@ int launcher_run(void)
             start_us = esp_timer_get_time();
         }
 
-        /* 不再每 500ms 重绘菜单：实测频繁重绘会干扰麦克风（唤醒检测失效）。
-           菜单只在按键切换时刷新，另由 eeui_port_show_launcher 内部做"被覆盖才置顶"。 */
+        /* 每 500ms 轻量刷新状态栏（时钟/WiFi 信号/服务状态灯/电量/充电律动）：
+           不能整页重绘——实测频繁全屏重绘会干扰麦克风（唤醒检测失效），
+           所以只走 eeui_port_launcher_status_tick（只动小部件，内部带变化检测）。
+           这是状态栏之前"冻住不更新"的修复：充电图标、状态灯、电量数字现在
+           都能实时变化，不需要再按一下按键才刷新。 */
+        static int64_t last_status_us = 0;
+        int64_t now_us = esp_timer_get_time();
+        if (now_us - last_status_us >= 500 * 1000) {
+            last_status_us = now_us;
+            eeui_port_launcher_status_tick();
+        }
 
         vTaskDelay(pdMS_TO_TICKS(LAUNCHER_POLL_MS));
     }
@@ -540,11 +549,28 @@ static void launcher_async_task(void *arg)
     if (choice != LAUNCHER_CHOICE_AI) {
         /* s_task_running 保持 true：入口运行期间不允许重开菜单。
            游戏/电子书/好友入口自行接管界面；设置页退出后由入口任务回菜单。 */
+        TaskHandle_t entry_handle = NULL;
         if (xTaskCreatePinnedToCore(launcher_entry_task, "entry", 8192,
-                                    (void *)(intptr_t)choice, 3, NULL,
+                                    (void *)(intptr_t)choice, 3, &entry_handle,
                                     BOARD_TASK_CORE_0) != pdPASS) {
-            ESP_LOGE(TAG, "创建功能入口任务失败");
-            s_task_running = false;
+            /* 内部 RAM 紧张（开机常态只剩几 KB 且最大块 <2KB）时 8KB 内部栈
+               创建必然失败。回退 PSRAM 栈：入口任务只做转发/等待（游戏/设置
+               的实际工作在各自子任务里），PSRAM 栈足够。 */
+            ESP_LOGW(TAG, "内部栈不足，入口任务回退 PSRAM 栈");
+            if (xTaskCreatePinnedToCoreWithCaps(launcher_entry_task, "entry",
+                                                8192, (void *)(intptr_t)choice, 3,
+                                                &entry_handle, BOARD_TASK_CORE_0,
+                                                MALLOC_CAP_SPIRAM) != pdPASS) {
+                /* 两条路都失败：绝不能停在挂起状态——菜单对象已被 UI-SUSPEND
+                   隐藏，什么都不做就是"一片白屏"。恢复界面回菜单。 */
+                ESP_LOGE(TAG, "创建功能入口任务失败（内部/PSRAM 均不足），恢复菜单");
+                keys_set_game_mode(false);
+                eeui_port_set_ui_suspended(false);
+                websocket_trigger_ota_check();  /* 补做全屏应用期间跳过的 OTA 检查 */
+                s_task_running = false;
+                vTaskDelete(NULL);
+                return;
+            }
         }
         vTaskDelete(NULL);
         return;

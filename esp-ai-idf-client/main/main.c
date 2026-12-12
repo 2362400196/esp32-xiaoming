@@ -18,6 +18,7 @@
 #include "battery.h"
 #include "keys.h"
 #include "sdcard.h"
+#include "bt_speaker.h"
 #if defined(AUDIO_SCHEME_ES8311)
 #include "audio_codec/es8311.h"
 #endif
@@ -270,6 +271,11 @@ void app_main(void)
     esp_log_level_set("gif_downloader", ESP_LOG_INFO); // 表情包下载耗时诊断
     esp_log_level_set("game_mode", ESP_LOG_INFO);  // 游戏同步/菜单（无 SD 卡内置存储同步）
     esp_log_level_set("sdcard", ESP_LOG_INFO);     // SD 卡挂载/目录
+    esp_log_level_set("bt_spk", ESP_LOG_INFO);     // 蓝牙音箱 A2DP（扫描/连接/重采样诊断）
+    esp_log_level_set("cmd_btspk", ESP_LOG_INFO);  // 蓝牙音箱指令收发
+    esp_log_level_set("BTDM_INIT", ESP_LOG_INFO);  // 经典蓝牙控制器初始化（版本/init OK/各阶段失败）
+    esp_log_level_set("BTC_MAIN", ESP_LOG_INFO);   // Bluedroid 主控状态机（enable/deinit 流程）
+    esp_log_level_set("BTA_DM", ESP_LOG_INFO);     // 设备管理器（使能链、扫描启动）
     esp_log_level_set("settings", ESP_LOG_INFO);   // 设置页进入/退出、WiFi 列表（排查设置页重启）
     esp_log_level_set("wallpaper", ESP_LOG_INFO);  // 壁纸配置恢复/缓存命中/图片尺寸（排查开机无壁纸）
     // 天气页：外观切换（天光色/太阳月亮坐标/遮罩浓度）与取数结果。
@@ -433,6 +439,15 @@ void app_main(void)
                  (int)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     }
 
+    // 无按键板型的开机自动配网：跳过唤醒/WebSocket/音频初始化（既省内部 RAM，
+    // 也避免后续 UI 状态字覆盖配网引导屏），屏幕停留在"连接热点进行配置"。
+    // 手机在配网页保存后设备会自动重启，下次开机凭据已存在走正常流程。
+    // app_main 返回是安全的：AP 热点/httpd 由 WiFi/事件服务任务维持运行。
+    if (wifi_is_provisioning()) {
+        ESP_LOGI(TAG, "开机配网模式：跳过唤醒/WS/音频初始化，等待手机配网（重启后生效）");
+        return;
+    }
+
     // 初始化语音唤醒（在音频之前，创建共享的 I2S 麦克风通道）
     // ES8311 方案：先初始化编解码器（I2C 配 ADC/DAC/时钟），再启动 I2S
     // 注意：实测调整为先启动 I2S(MCLK) 再初始化 ES8311 会导致无法唤醒/收音/播放，
@@ -527,6 +542,11 @@ void app_main(void)
 
     // SD 卡（板型配置了 SDMMC 引脚才挂载，未配置/未插卡不影响启动）
     sdcard_init();
+
+    // 蓝牙音箱（S31 经典蓝牙；仅准备队列/配对记录，蓝牙栈首次连接时懒初始化）
+    if (bt_speaker_init() != ESP_OK) {
+        ESP_LOGE(TAG, "蓝牙音箱模块初始化失败");
+    }
 
     // 从 NVS 恢复屏保配置（重启后保持之前设置的屏保开关和超时）
     {

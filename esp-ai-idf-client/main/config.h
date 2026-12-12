@@ -156,6 +156,7 @@ void wifi_provisioning_begin(void);      // 设置页进入 AP 配网：置配�
 esp_err_t wifi_reinit_for_ap(void);      // 配网专用：停止并重建 WiFi 驱动，改用极小缓冲，挤出内部 RAM
 esp_err_t wifi_reinit_normal(void);      // 退出配网：重建为正常缓冲配置并恢复 STA 模式
 void wifi_provisioning_end(void);        // 取消 AP 配网：清标志+恢复 STA 连接（WS 由 on_network_up 重建）
+bool wifi_is_provisioning(void);         // 当前是否处于配网模式（开机自动配网/设置页配网均置位）
 esp_err_t wifi_switch_to(const char *ssid, const char *password);  // 切换到指定 WiFi（设置页）
 bool wifi_get_ip_str(char *buf, size_t buf_len);  // 当前 IPv4 地址（未连接返回 false）
 int wifi_get_rssi(void);                 // 信号强度 dBm（-127 = 未连接）
@@ -170,6 +171,8 @@ esp_err_t websocket_send_text(const char *text);
 esp_err_t websocket_send_text_nb(const char *text);
 esp_err_t websocket_send_binary(const uint8_t *data, size_t len);
 bool websocket_is_connected(void);
+// WS"真活着"：在线且最近 20 秒收到过服务端数据（区分蓝牙挤瘫 WiFi 的黑洞死链）
+bool websocket_link_fresh(void);
 // 当前是否处于"ASR 已结束、会话还没结束"的思考窗（iat_end → session_end）。
 // 这段没有 TTS 在播，设备端可以只用 VAD 判打断（无回声）。
 // 不能用 wakeup_is_paused() 代替：S3 在 iat_end 就 wakeup_resume() 了，

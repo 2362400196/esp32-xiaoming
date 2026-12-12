@@ -20,7 +20,7 @@ if(IDF_TARGET MATCHES "^(esp32|esp32s2|esp32s3|esp32c6|esp32p4)$")
 endif()
 set(LUA_PCNT_SRCS "lua/modules/lua_driver_pcnt.c")
 set(LUA_PCNT_REQS esp_driver_pcnt)
-if(NOT IDF_TARGET MATCHES "^(esp32|esp32s2|esp32s3|esp32p4)$")
+if(NOT IDF_TARGET MATCHES "^(esp32|esp32s2|esp32s3|esp32s31|esp32p4)$")
     set(LUA_PCNT_SRCS)
     set(LUA_PCNT_REQS)
 endif()
@@ -49,7 +49,12 @@ elseif(SDKCONFIG AND EXISTS "${PROJECT_DIR}/${SDKCONFIG}")
 else()
     set(_SDKCONFIG_FILE "${PROJECT_DIR}/sdkconfig")
 endif()
-file(STRINGS "${_SDKCONFIG_FILE}" _LUA_ENABLED REGEX "^CONFIG_ENABLE_LUA=y$")
+# set-target 首次配置时 sdkconfig 尚未生成，file(STRINGS) 会直接报错；
+# 此时按默认（Lua 关闭）处理即可。
+set(_LUA_ENABLED)
+if(EXISTS "${_SDKCONFIG_FILE}")
+    file(STRINGS "${_SDKCONFIG_FILE}" _LUA_ENABLED REGEX "^CONFIG_ENABLE_LUA=y$")
+endif()
 set(LUA_SRCS)
 if(_LUA_ENABLED)
     set(DHT_REQUIRES dht)
@@ -94,7 +99,10 @@ else()
 endif()
 
 # 蓝牙配网（NimBLE）仅在 BLE 版固件中链接；AP 版不引入 bt 组件，省 Flash/RAM
-file(STRINGS "${_SDKCONFIG_FILE}" _PROV_BLE_ENABLED REGEX "^CONFIG_PROV_TYPE_BLE=y$")
+set(_PROV_BLE_ENABLED)
+if(EXISTS "${_SDKCONFIG_FILE}")
+    file(STRINGS "${_SDKCONFIG_FILE}" _PROV_BLE_ENABLED REGEX "^CONFIG_PROV_TYPE_BLE=y$")
+endif()
 set(PROV_REQUIRES)
 if(_PROV_BLE_ENABLED)
     list(APPEND PROV_REQUIRES bt)
@@ -104,7 +112,10 @@ endif()
 # 与 Lua 一样，这里直接读 sdkconfig，兼容 component_get_requirements 的 script 模式。
 # 注意：游戏中心/应用商店/电子书已不是编译选项，game_mode.c 与对应桌面入口
 # 始终编译（游戏与电子书本体是 Lua 应用，由应用商店安装/卸载）。
-file(STRINGS "${_SDKCONFIG_FILE}" _FEATURE_INTERCOM_ENABLED REGEX "^CONFIG_FEATURE_INTERCOM=y$")
+set(_FEATURE_INTERCOM_ENABLED)
+if(EXISTS "${_SDKCONFIG_FILE}")
+    file(STRINGS "${_SDKCONFIG_FILE}" _FEATURE_INTERCOM_ENABLED REGEX "^CONFIG_FEATURE_INTERCOM=y$")
+endif()
 
 # 好友/对讲关闭时用空实现替代，并移除对应指令注册
 set(INTERCOM_SRC "intercom.c")
@@ -126,6 +137,7 @@ idf_component_register(
          "hardware_io.c" "network_audio.c" "ota_update.c"
          "power_manager.c"
          "battery.c" "keys.c" "sdcard.c" "game_mode.c" "launcher.c" "launcher_apps.c" ${INTERCOM_SRC}
+         "bt_speaker.c"   # 蓝牙音箱 A2DP 输出（S31 经典蓝牙，其他目标编译为空壳）
          # 板级包核心（board_select.h 自动选择板型，无需手动添加板型源文件）
          "boards/board.c"
          # 板级扩展组件（extras，各板型按需挂载到 BOARD_CONFIG.extras）
@@ -186,13 +198,15 @@ idf_component_register(
     INCLUDE_DIRS "." "helix_mp3" "boards" "boards/extras" "emos" "fonts" "commands" "displays"
                  "audio_codec"
                  "lua" "lua/include" "lua/runtime" "lua/modules"
-    REQUIRES esp_wifi esp_event nvs_flash esp_netif esp_http_client
+    REQUIRES esp_wifi esp_event nvs_flash esp_netif esp_http_client esp_coex
              esp_websocket_client esp_lcd esp_timer cjson esp-sr esp_http_server
+             bt
              ${PROV_REQUIRES}
              esp_adc app_update spiffs
              fatfs sdmmc esp_driver_sdmmc
              esp_driver_gpio esp_driver_i2s esp_driver_spi esp_driver_ledc esp_driver_rmt esp_driver_uart
              esp_driver_usb_serial_jtag
+             esp_ringbuf
              ${EXTRA_LUA_DRIVER_REQS} ${LUA_PCNT_REQS} ${DHT_REQUIRES} esp_driver_i2c
             )
 

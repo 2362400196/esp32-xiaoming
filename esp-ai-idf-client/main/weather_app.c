@@ -40,6 +40,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"  /* xTaskCreatePinnedToCoreWithCaps */
 #include "keys.h"
 #include "lvgl.h"
 
@@ -1414,12 +1415,21 @@ static void start_fetch(void)
 {
     if (s_fetching) return;
     s_fetching = true;
-    /* 栈必须放内部 RAM：网络 + cJSON 递归解析会关 cache，
-       PSRAM 栈在 flash 关 cache 期间会触发 IDF 断言（见 launcher.c 的说明） */
-    if (xTaskCreatePinnedToCore(fetch_task, "wx_fetch", 8192, NULL, 3, NULL,
+    /* 栈优先放内部 RAM：网络 + cJSON 递归解析在 flash 关 cache 期间
+       访问 PSRAM 栈会触发 IDF 断言（见 launcher.c 的说明） */
+    TaskHandle_t h = NULL;
+    if (xTaskCreatePinnedToCore(fetch_task, "wx_fetch", 8192, NULL, 3, &h,
                                 BOARD_TASK_CORE_0) != pdPASS) {
-        ESP_LOGE(TAG, "创建天气取数任务失败");
-        s_fetching = false;
+        /* 内部 RAM 紧张时的兜底：PSRAM 栈。取数是纯 HTTP 读 + cJSON 解析，
+           不写 flash（无 NVS/文件写入），PSRAM 栈安全。 */
+        ESP_LOGW(TAG, "内部栈不足，取数任务回退 PSRAM 栈");
+        if (xTaskCreatePinnedToCoreWithCaps(fetch_task, "wx_fetch", 8192, NULL, 3,
+                                            &h, BOARD_TASK_CORE_0,
+                                            MALLOC_CAP_SPIRAM) != pdPASS) {
+            ESP_LOGE(TAG, "创建天气取数任务失败（内部/PSRAM 均不足）");
+            s_fetching = false;
+            set_status("内存不足，短按重试");
+        }
     }
 }
 

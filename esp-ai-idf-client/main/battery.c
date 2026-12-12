@@ -67,6 +67,9 @@ static bool s_has_state;
 static float s_ema_mv;
 static float s_peak_mv;
 static int s_no_rise_count;
+static int s_rise_count;        // 连续上涨轮数（≥2 才认定充电，防负载释放误报）
+static int s_sessions;          // 开机以来完成的采样轮数（前 3 轮只让 EMA 收敛）
+static int s_dev_count;         // 电压估算与显示电量偏差 ≥10% 的连续轮数
 
 // 显示电量状态机
 static int s_pct = -1;          // 当前显示电量（-1 = 尚未初始化）
@@ -132,6 +135,14 @@ static int read_adc_mv(void)
     int min_mv = 0x7FFFFFFF;
     int max_mv = -1;
 
+    // 高阻分压网络（数百 kΩ）在两次调用的 2s 间隔里会把 ADC 采样电容的电荷
+    // 漏光，开头几笔读数明显偏低——开机第一轮尤其严重，会把 EMA 起点和
+    // 初始电量一起带低（表现为"开机突然显示没电"）。先丢弃几笔转换。
+    for (int i = 0; i < 3; i++) {
+        int dummy = 0;
+        (void)adc_oneshot_read(s_adc, s_chan, &dummy);
+        vTaskDelay(pdMS_TO_TICKS(BAT_SAMPLE_GAP_MS * 2));
+    }
     for (int i = 0; i < BAT_AVG_SAMPLES; i++) {
         // 分压网络阻值高（数百 kΩ 级），连续采样会把采样电容抽空导致读数偏低，
         // 每次转换前留出建立时间
@@ -210,10 +221,15 @@ static void battery_task(void *arg)
                 s_ema_mv += (bat_mv - s_ema_mv) * BAT_EMA_ALPHA;
 
                 if (s_ema_mv > s_peak_mv + BAT_RISE_MV) {
-                    // 电压持续上涨：正在充电
+                    // 电压上涨：连续两轮才算充电——负载释放（WiFi 停发、音频停播）
+                    // 的单轮反弹能涨上百 mV，单轮直接判定会把"放电中"误报成"充电中"，
+                    // 电量跟着进入只涨不跌的爬升模式（"20% 多突然变 40% 多"的来源之一）
                     s_peak_mv = s_ema_mv;
-                    s_trend_charging = true;
-                    s_no_rise_count = 0;
+                    s_rise_count++;
+                    if (s_rise_count >= 2) {
+                        s_trend_charging = true;
+                        s_no_rise_count = 0;
+                    }
                 } else if (s_trend_charging) {
                     // 不再上涨：充满转恒压或充电器已拔出，超时/明显跌落则取消
                     if (++s_no_rise_count >= BAT_NO_RISE_LIMIT ||
@@ -221,10 +237,12 @@ static void battery_task(void *arg)
                         s_trend_charging = false;
                         s_no_rise_count = 0;
                         s_peak_mv = s_ema_mv;
+                        s_rise_count = 0;
                     }
                 } else if (s_ema_mv < s_peak_mv - BAT_DROP_MV) {
                     // 放电中：峰值跟随下降，便于下次充电重新触发
                     s_peak_mv = s_ema_mv;
+                    s_rise_count = 0;
                 }
             }
 
@@ -233,13 +251,29 @@ static void battery_task(void *arg)
             int target = voltage_to_percent(s_ema_mv);
 
             if (s_pct < 0) {
-                // 首次采样：充电时端电压被充电器抬高，优先用上次记录的电量
-                s_pct = (charging && s_boot_pct >= 0) ? s_boot_pct : target;
-                s_step_ms = now_ms;
-                s_was_charging = charging;
+                /* 前 3 轮（6s）只让 EMA 收敛、不初始化显示电量：开机瞬间 WiFi+音频
+                   同时拉载、ADC 采样电容尚未建立，端电压被压低，直接采用会
+                   "开机就显示没电"，之后以 1%/30s 的限速要几十分钟才爬回真实值 */
+                if (s_sessions >= 3) {
+                    if (charging) {
+                        // 充电时端电压被充电器抬高，只能用上次记录的电量
+                        s_pct = (s_boot_pct >= 0) ? s_boot_pct : target;
+                    } else if (s_boot_pct >= 0 && abs(s_boot_pct - target) <= 12) {
+                        // 与当前电压估算接近：沿用记录，抹掉开机瞬间的负载压降偏差
+                        // （也覆盖了随机重启场景：重启前后显示不会跳变）
+                        s_pct = s_boot_pct;
+                    } else {
+                        s_pct = target;
+                    }
+                    s_step_ms = now_ms;
+                    s_was_charging = charging;
+                } else {
+                    s_sessions++;
+                }
             }
 
             if (charging) {
+                s_dev_count = 0;
                 if (!s_was_charging) {
                     // 刚插上充电器：电压会被充电器抬高，冻结当前电量重新计时
                     s_step_ms = now_ms;
@@ -274,8 +308,13 @@ static void battery_task(void *arg)
                     s_full = false;
                 }
 
-                // 放电中：每 30 秒最多变化 1%，避免电压波动造成数字剧烈跳动
-                if (now_ms >= s_hold_until_ms && now_ms - s_step_ms >= BAT_PCT_STEP_MS) {
+                // 放电中：每 30 秒最多变化 1%，避免电压波动造成数字剧烈跳动。
+                // 但偏差 ≥10% 持续 60 秒（EMA 已稳定，不是瞬时抖动）时按 1%/10s
+                // 快速收敛——否则真实电量变化要几十分钟才反映到屏幕上
+                s_dev_count = (s_pct >= 0 && abs(target - s_pct) >= 10)
+                              ? s_dev_count + 1 : 0;
+                int64_t step_interval = (s_dev_count >= 30) ? 10000 : BAT_PCT_STEP_MS;
+                if (now_ms >= s_hold_until_ms && now_ms - s_step_ms >= step_interval) {
                     if (target < s_pct) {
                         s_pct--;
                         s_step_ms = now_ms;
@@ -294,7 +333,7 @@ static void battery_task(void *arg)
             bool show_charging = s_charging && !s_full;
             eeui_port_set_charging(show_charging);
 
-            if (s_pct != last_pct) {
+            if (s_pct >= 0 && s_pct != last_pct) {
                 // LVGL 可能正忙（GIF 解码等），拿不到锁时本次不生效；
                 // 只有真正画上去了才推进 last_pct，否则下一轮继续重试，避免屏幕电量长期滞后
                 save_pct(s_pct);
@@ -302,11 +341,13 @@ static void battery_task(void *arg)
                     last_pct = s_pct;
                 }
             }
-            ESP_LOGI(TAG, "电池 %d mV (%d%%), %s%s%s",
-                     (int)s_ema_mv, s_pct,
-                     s_full ? "已充满" : (s_charging ? "充电中" : "放电"),
-                     usb ? " (USB 在位)" : "",
-                     s_pct != target ? " [电压估算差]" : "");
+            if (s_pct >= 0) {
+                ESP_LOGI(TAG, "电池 %d mV (%d%%), %s%s%s",
+                         (int)s_ema_mv, s_pct,
+                         s_full ? "已充满" : (s_charging ? "充电中" : "放电"),
+                         usb ? " (USB 在位)" : "",
+                         s_pct != target ? " [电压估算差]" : "");
+            }
         }
         vTaskDelay(pdMS_TO_TICKS(BAT_SAMPLE_PERIOD_MS));
     }
@@ -351,6 +392,8 @@ void battery_init(void)
         return;
     }
 
+#if ADC_CALI_SCHEME_CURVE_FITTING_SUPPORTED
+    /* 曲线拟合校准方案（S3 等芯片） */
     adc_cali_curve_fitting_config_t cali_cfg = {
         .unit_id = unit,
         .chan = chan,
@@ -361,14 +404,29 @@ void battery_init(void)
         ESP_LOGW(TAG, "ADC 校准不可用，使用线性换算");
         s_cali = NULL;
     }
+#elif ADC_CALI_SCHEME_LINE_FITTING_SUPPORTED
+    /* 线性拟合校准方案（C3/C5/C6/S31 等芯片，按 unit 级别校准、无 chan 字段） */
+    adc_cali_line_fitting_config_t cali_cfg = {
+        .unit_id = unit,
+        .atten = ADC_ATTEN_DB_12,
+        .bitwidth = ADC_BITWIDTH_DEFAULT,
+    };
+    if (adc_cali_create_scheme_line_fitting(&cali_cfg, &s_cali) != ESP_OK) {
+        ESP_LOGW(TAG, "ADC 校准不可用，使用线性换算");
+        s_cali = NULL;
+    }
+#else
+    s_cali = NULL;
+#endif
 
     s_chan = chan;
     s_ratio = cfg->battery_divider_ratio > 0 ? cfg->battery_divider_ratio : 2.0f;
     s_usb_present = usb_serial_jtag_is_connected();
     load_boot_pct();
 
-    xTaskCreate(battery_usb_task, "bat_usb", 3072, NULL, 3, NULL);
-    xTaskCreate(battery_task, "battery", 4096, NULL, 2, NULL);
+    /* memfix30：内部 RAM 枯竭治理——两任务只做 ADC 轮询+日志，原 3072/4096 严重超配 */
+    xTaskCreate(battery_usb_task, "bat_usb", 1536, NULL, 3, NULL);
+    xTaskCreate(battery_task, "battery", 2048, NULL, 2, NULL);
     ESP_LOGI(TAG, "电池检测已启动: GPIO%d, 分压比 %.1f", cfg->battery_adc_gpio, s_ratio);
 }
 

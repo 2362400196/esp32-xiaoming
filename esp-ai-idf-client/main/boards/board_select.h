@@ -37,6 +37,11 @@
 #define ACTIVE_BOARD_CONFIG (&BOARD_CONFIG)
 #endif
 
+#ifdef CONFIG_BOARD_WT9932S31_TINY
+#include "boards/defs/wt9932s31_tiny.h"
+#define ACTIVE_BOARD_CONFIG (&BOARD_CONFIG)
+#endif
+
 #ifndef ACTIVE_BOARD_CONFIG
 #error "未选择板型，请在 menuconfig → 选择开发板型号 中设置"
 #endif

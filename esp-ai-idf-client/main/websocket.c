@@ -42,6 +42,8 @@ static const char *TAG = "websocket";
  * 设备再也连不上"。 */
 static int s_disconnect_count = 0;
 static int64_t s_last_success_ms = 0;   /* 上次成功连接的时刻（esp_timer 时基） */
+static int s_dead_link_retries = 0;     /* WiFi 名义在线但 WS 握手连续失败计数（射频假死检测） */
+static int64_t s_last_wifi_force_ms = 0; /* 上次强制 WiFi 重连时刻（60 秒冷却防抖动） */
 #define WS_RESTART_AFTER_MS  (5 * 60 * 1000)   /* 断联 5 分钟仍连不上才整机重启兜底 */
 
 /* 重连上限：连续失败 WS_MAX_RECONNECT_FAILS 次后停止自动重连（不再刷日志/耗电），
@@ -74,6 +76,10 @@ static SemaphoreHandle_t s_ws_mutex = NULL;  // websocket 互斥锁（保护重�
 static void reconnect_task(void *arg)
 {
     vTaskDelay(pdMS_TO_TICKS(500));
+    // 重连握手需要连续收发：蓝牙 ACL 链路存在时，MIN_MODEM 省电会让 TLS
+    // 握手反复超时（实测 errno=119 死循环），重连期间强制不省电。
+    // 成功后无需恢复——power_manager 下次 set_active 会按会话状态重新设置。
+    esp_wifi_set_ps(WIFI_PS_NONE);
     if (s_client) {
         esp_websocket_client_stop(s_client);
         vTaskDelay(pdMS_TO_TICKS(100));  // 等状态稳定
@@ -1086,6 +1092,7 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
         websocket_cache_clear();
         // 连接成功，重置断线自愈计数与时间基线
         s_disconnect_count = 0;
+        s_dead_link_retries = 0;
         s_last_success_ms = esp_timer_get_time() / 1000;
         if (s_ws_mutex) xSemaphoreTake(s_ws_mutex, portMAX_DELAY);
         s_is_connected = true;
@@ -1140,7 +1147,11 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
         /* 上电阶段 DHCP 未完成时的连接失败不计入"服务端不可达"上限：
            那是开机时序，WiFi 侧本身已有 10 次重试上限 */
         if (net_has_ip()) s_disconnect_count++;
-        ESP_LOGW(TAG, "EVENT_DISCONNECTED (连续第 %d 次)", s_disconnect_count);
+        ESP_LOGW(TAG, "EVENT_DISCONNECTED (连续第 %d 次) 内部堆: free=%u min=%u largest=%u",
+                 s_disconnect_count,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
         if (s_gave_up) {
             // 已停止自动重连：只做本地状态清理，不再刷日志/拉起重连
         } else if (s_disconnect_count >= WS_MAX_RECONNECT_FAILS) {
@@ -1150,6 +1161,21 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
             // WiFi 真实掉线（查 AP 记录而非事件位），自动重连救不了 WiFi，需主动重连
             ESP_LOGW(TAG, "检测到 WiFi 已掉线，触发 WiFi 重连");
             wifi_force_reconnect();
+        } else if (net_has_ip()) {
+            // WiFi 驱动名义在线但 WS 反复失败：射频层假死的典型症状
+            // （S31 蓝牙 ACL 挂过之后 WiFi 驱动可能瘫死，实测 ARP 都不通，
+            // 但驱动不报断连事件，wifi_is_connected() 一直是 true）。
+            // 不区分握手失败/运行中断开——蓝牙挤瘫造成的死链两种都出现。
+            // 连续 2 次失败即判定假死，强制断开重连 WiFi 重新关联（60 秒冷却防频繁抖动）。
+            if (++s_dead_link_retries >= 2) {
+                s_dead_link_retries = 0;
+                int64_t tnow = esp_timer_get_time() / 1000;
+                if (s_last_wifi_force_ms == 0 || tnow - s_last_wifi_force_ms > 60000) {
+                    s_last_wifi_force_ms = tnow;
+                    ESP_LOGE(TAG, "WiFi 名义在线但 WS 连续失败，判定射频假死，强制 WiFi 重连");
+                    wifi_force_reconnect();
+                }
+            }
         } else if (s_last_success_ms != 0 && now_ms - s_last_success_ms > WS_RESTART_AFTER_MS) {
             ESP_LOGE(TAG, "断联超过 %d 分钟仍无法恢复，整机重启兜底", (int)(WS_RESTART_AFTER_MS / 60000));
             vTaskDelay(pdMS_TO_TICKS(200));
@@ -1948,6 +1974,19 @@ bool websocket_is_connected(void)
     return s_is_connected;
 }
 
+// WS 是否"真活着"：连接建立且最近 20 秒收到过服务端数据。
+// S31 蓝牙挤瘫 WiFi 时连接名义在线但数据黑洞（心跳也收不到），
+// 关键补发（如 bt_speaker 结果）要用本函数区分死链，避免把重试次数烧在黑洞里。
+bool websocket_link_fresh(void)
+{
+    if (!s_is_connected) return false;
+    if (s_ws_mutex) xSemaphoreTake(s_ws_mutex, portMAX_DELAY);
+    int64_t last = s_last_keepalive_ms;
+    if (s_ws_mutex) xSemaphoreGive(s_ws_mutex);
+    if (last == 0) return false;   // 重连后还没收到过任何服务端数据
+    return (esp_timer_get_time() / 1000 - last) < 20000;
+}
+
 // 是否处于音乐推流模式（play_audio + tts_task_id="play_music"）
 // 音乐音频经 WS 大流量下发，audio_spk_write 需快速写入不阻塞 WebSocket 回调，
 // 否则服务端后续文本指令(停止/切歌/音量等)会被音乐帧阻塞而延迟执行
@@ -2057,6 +2096,18 @@ void websocket_check_keepalive(void)
                     if (s_ws_mutex) xSemaphoreGive(s_ws_mutex);
                     ESP_LOGW(TAG, "创建重连任务失败（内存不足），稍后重试");
                 }
+            }
+            // 射频假死升级：WiFi 名义在线且有 IP，但断联 90 秒都连不回——
+            // 库的重建循环里连接失败可能是静默的（不产生 DISCONNECTED 事件，
+            // 事件驱动的假死计数不涨），这里按时间兜底强制 WiFi 重新关联
+            // （60 秒冷却防抖）。蓝牙音箱侧自动回连会把 WiFi 重新挤瘫，
+            // 只有重新关联才能救回来。
+            if (wifi_is_connected() && net_has_ip() &&
+                now_ms - s_last_success_ms > 90000 &&
+                (s_last_wifi_force_ms == 0 || now_ms - s_last_wifi_force_ms > 60000)) {
+                s_last_wifi_force_ms = now_ms;
+                ESP_LOGE(TAG, "断联超 90s 且 WiFi 名义在线，判定射频假死，强制 WiFi 重连");
+                wifi_force_reconnect();
             }
         }
         // 整机重启兜底：库自动重连 + 复活保障都失效时，断联超 5 分钟整机重启

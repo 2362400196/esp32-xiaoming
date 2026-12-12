@@ -418,7 +418,8 @@ void keys_init(void)
     if (!s_event_q) {
         s_event_q = xQueueCreate(8, sizeof(char));
     }
-    xTaskCreate(keys_task, "keys", 3072, NULL, 3, NULL);
+    /* memfix30：按键轮询任务原 3072 超配，2048 足够（内部 RAM 枯竭治理） */
+    xTaskCreate(keys_task, "keys", 2048, NULL, 3, NULL);
     ESP_LOGI(TAG, "音量按键已启动: A=GPIO%d(+), B=GPIO%d(-)",
              s_keys[0].gpio, s_key_count > 1 ? s_keys[1].gpio : -1);
 }

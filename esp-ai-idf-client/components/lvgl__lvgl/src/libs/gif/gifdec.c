@@ -125,11 +125,13 @@ static gd_GIF * gif_open(gd_GIF * gif_base)
      * Layout: [RGB565 plane: 2*w*h bytes][A8 plane: 1*w*h bytes][frame index: 1*w*h bytes]
      * 与 LVGL 8 的 TRUE_COLOR_ALPHA(16bit) 等效，消除 ARGB8888→RGB565 转换开销
      * 优先内部 RAM（1周期访问），PSRAM 有 cache miss 延迟导致卡顿/花屏 */
-    /* 关键修复：将 gd_GIF 结构体分配在内部 RAM，画布数据分配在 PSRAM。
-     * 结构体包含 palette/width/height/canvas 指针等关键字段，放在内部 RAM
-     * 可避免被 WebSocket/音频/WiFi 等任务的 PSRAM 缓冲区溢出篡改，
-     * 从根本上消除 GIF 渲染崩溃问题。
-     * 结构体约 1.7KB（含两个 768B 调色板），内部 RAM 有 ~36KB 可用。 */
+    /* 关键策略：gd_GIF 结构体（约 1.7KB，含两个 768B 调色板）分配在 PSRAM，
+     * 画布数据（约 4*w*h 字节）也分配在 PSRAM，内部 RAM 一字不占。
+     * 机器常驻组件（WiFi/WakeNet/音频/LVGL）把内部 RAM 吃到只剩几 KB 且
+     * 最大连续块 <2KB，任何内部 RAM 分配都在与系统命脉抢内存。
+     * 历史上曾在内部 RAM 分配结构体以求「防 PSRAM 越界篡改」，但内部 RAM
+     * 枯竭导致的任务创建失败/白屏比渲染花屏代价大得多，故改回 PSRAM 优先。
+     * render_frame_rect/dispose 已有 palette 指针合法性校验兜底。 */
     #if LV_GIF_CACHE_DECODE_DATA
     if(0 == (INT_MAX - LZW_CACHE_SIZE) / width / height / 4){
         LV_LOG_WARN("Image dimensions are too large");
@@ -141,9 +143,9 @@ static gd_GIF * gif_open(gd_GIF * gif_base)
         goto fail;
     }
     #endif
-    /* 1. 结构体分配在内部 RAM（优先），不足时回退 PSRAM */
-    gif = heap_caps_malloc(sizeof(gd_GIF), MALLOC_CAP_INTERNAL);
-    if(!gif) gif = heap_caps_malloc(sizeof(gd_GIF), MALLOC_CAP_SPIRAM);
+    /* 1. 结构体分配在 PSRAM（优先），不足时回退内部 RAM */
+    gif = heap_caps_malloc(sizeof(gd_GIF), MALLOC_CAP_SPIRAM);
+    if(!gif) gif = heap_caps_malloc(sizeof(gd_GIF), MALLOC_CAP_INTERNAL);
     if(!gif) goto fail;
     /* 2. 画布数据分配在 PSRAM（大块数据，约 4*w*h 字节） */
     #if LV_GIF_CACHE_DECODE_DATA
@@ -714,12 +716,12 @@ render_frame_rect(gd_GIF * gif, uint8_t * buffer)
 {
     LV_UNUSED(buffer);
     if(gif == NULL) return;
-    /* gd_GIF 结构体现在分配在内部 RAM，所有字段（palette/width/height/canvas/frame）
-     * 均不会被 PSRAM 缓冲区溢出篡改。可直接使用，无需 &gif[1] 技巧或指针验证。 */
+    /* gd_GIF 结构体分配在 PSRAM（省内部 RAM），字段可能受堆损坏影响，
+     * 因此这里对关键字段做合法性校验后再使用。 */
     if(gif->width == 0 || gif->height == 0 || gif->width > 4096 || gif->height > 4096) return;
     if(gif->canvas == NULL || gif->frame == NULL) return;
     if(gif->palette == NULL) return;
-    /* palette 只可能指向 &gif->gct 或 &gif->lct，均在内部 RAM 中 */
+    /* palette 只可能指向 &gif->gct 或 &gif->lct（结构体内），越界则强制回落 GCT */
     if(gif->palette != &gif->gct && gif->palette != &gif->lct) {
         gif->palette = &gif->gct;
     }
@@ -759,7 +761,7 @@ dispose(gd_GIF * gif)
 {
     int i;
     uint8_t * bgcolor;
-    /* gd_GIF 结构体在内部 RAM，canvas/frame/palette 指针均安全，无需验证 */
+    /* 结构体与 canvas/frame 指针可能受堆损坏影响，先做基本校验 */
     if(gif == NULL || gif->width == 0 || gif->height == 0 || gif->canvas == NULL) return;
     int total = (int)gif->width * gif->height;
 
@@ -861,7 +863,7 @@ gd_close_gif(gd_GIF * gif)
 {
     if(gif == NULL) return;
     f_gif_close(gif);
-    /* 先释放 PSRAM 画布，再释放内部 RAM 结构体 */
+    /* 先释放文件句柄，再释放画布与结构体（均可能来自 PSRAM 或内部 RAM） */
     if(gif->canvas_alloc) {
         heap_caps_free(gif->canvas_alloc);
         gif->canvas_alloc = NULL;

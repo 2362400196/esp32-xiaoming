@@ -1,13 +1,15 @@
 {
   "mcpServers": {
     "esp-idf-mcp": {
-      "command": "D:\\idf\\.espressif\\v6.0.2\\tools\\python\\v6.0.2\\venv\\Scripts\\python.exe",
+      "command": "D:\\idf\\.espressif\\v6.1.1\\tools\\python\\v6.1.1\\venv\\Scripts\\python.exe",
       "args": [
-        "D:\\idf\\.espressif\\v6.0.2\\esp-idf\\tools\\idf.py",
+        "D:\\idf\\.espressif\\v6.1.1\\esp-idf\\tools\\idf.py",
         "mcp-server"
       ],
       "env": {
-        "IDF_PATH": "D:\\idf\\.espressif\\v6.0.2\\esp-idf",
+        "IDF_PATH": "D:\\idf\\.espressif\\v6.1.1\\esp-idf",
+        "IDF_TOOLS_PATH": "D:\\idf\\.espressif\\v6.1.1",
+        "IDF_PYTHON_ENV_PATH": "D:\\idf\\.espressif\\v6.1.1\\tools\\python\\v6.1.1\\venv",
         "IDF_MCP_WORKSPACE_FOLDER": "C:\\Users\\23624\\Desktop\\esp-ai\\esp-ai-idf-client"
       }
     }

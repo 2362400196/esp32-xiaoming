@@ -3,6 +3,8 @@
 #include "provisioning.h"
 #include "wifi_store.h"
 #include "esp_wifi.h"
+#include "esp_coexist.h"
+#include "bt_speaker.h"
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "nvs_flash.h"
@@ -16,7 +18,11 @@
 #define ESP_AI_WIFI_MGMT    16
 #define ESP_AI_WIFI_STATIC_RX 4
 #else
-#define ESP_AI_WIFI_DYN  32
+// memfix21：动态 RX/TX 缓冲 32→16。每个缓冲 1.6KB（必须内部 RAM），
+// 32 个在对话/下载高峰能吃掉 ~50KB 内部 RAM。16 个（26KB 上限）远高于
+// C3 分支的 8，对 240x240 设备的 WS 音频流 + HTTP 下载依然充裕。
+// 注意：这里硬编码的值会覆盖 sdkconfig，改 WiFi 缓冲必须改这里。
+#define ESP_AI_WIFI_DYN  16
 // memfix20：cache tx 8→4。ai-vox3 内部 RAM 常驻只剩 ~6KB，每个 cache 缓冲
 // ~1.6KB，减半可腾出 ~6.4KB 给表情下载/OTA（与 C3 取值一致，实测不影响
 // 语音上行：上行帧 ~1.6KB，4 个 cache 足够轮转）。
@@ -215,6 +221,10 @@ esp_err_t wifi_init(void)
                 cfg.static_tx_buf_num = 0;
                 cfg.beacon_max_len = 256;  // 减小 AP beacon 分配，避免内存紧张时崩溃
                 ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+                // 共存调度偏向 WiFi：蓝牙 A2DP ACL 存在时给 WiFi 留出
+                // 信标/ARP/响应窗口，否则经典蓝牙会把 WiFi 完全挤瘫
+                ESP_LOGI(TAG, "共存偏好 PREFER_WIFI(早期): %s",
+                         esp_err_to_name(esp_coex_preference_set(ESP_COEX_PREFER_WIFI)));
                 // 凭据只存 esp-ai-kv（provisioning），WiFi 驱动不落 NVS：
                 // 避免驱动恢复旧 SSID 后在"无凭据"开机时自行连接刷屏
                 esp_wifi_set_storage(WIFI_STORAGE_RAM);
@@ -274,6 +284,10 @@ esp_err_t wifi_init(void)
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
     ESP_ERROR_CHECK(wifi_err);
+    // 共存调度偏向 WiFi：蓝牙 A2DP ACL 存在时给 WiFi 留出
+    // 信标/ARP/响应窗口，否则经典蓝牙会把 WiFi 完全挤瘫
+    ESP_LOGI(TAG, "共存偏好 PREFER_WIFI(正常路径): %s",
+             esp_err_to_name(esp_coex_preference_set(ESP_COEX_PREFER_WIFI)));
     // 凭据只存 esp-ai-kv（provisioning），WiFi 驱动不落 NVS：
     // 避免驱动恢复旧 SSID 后在"无凭据"开机时自行连接刷屏
     esp_wifi_set_storage(WIFI_STORAGE_RAM);
@@ -332,9 +346,41 @@ esp_err_t wifi_init(void)
         }
     }
 
-    // 未配置 WiFi：开机不自动开热点（用户要求：配网一律从 设置→连接新WiFi
-    // 手动进入，用户在配网页填好 WiFi 和服务端保存后重启才连接）。
-    // 这里只把 WiFi 驱动以 STA 空转方式启动，保持后续 esp_wifi_* API 有效。
+    // 未配置 WiFi：分两种情况——
+    // ① 板型无完整按键（音量+/音量-/BOOT 任一缺失）：用户无法进入开机菜单，
+    //    也无法从 设置→连接新WiFi 手动配网 → 开机直接进入 AP 配网模式，
+    //    否则设备永远无法完成首次配网（纯砖）。配网页保存后设备自动重启，
+    //    下次开机凭据已存在，走正常 STA 路径。
+    // ② 有完整按键：开机不自动开热点（用户要求：配网一律从 设置→连接新WiFi
+    //    手动进入，用户在配网页填好 WiFi 和服务端保存后重启才连接）。
+    //    这里只把 WiFi 驱动以 STA 空转方式启动，保持后续 esp_wifi_* API 有效。
+    {
+        const board_config_t *bcfg = board_get_config();
+        bool has_menu_keys = bcfg && bcfg->volume_up_gpio >= 0
+                          && bcfg->volume_down_gpio >= 0
+                          && bcfg->wake_button_gpio >= 0;
+        if (!has_menu_keys) {
+            ESP_LOGW(TAG, "板型无完整菜单按键（A=%d B=%d BOOT=%d），开机直接进入 AP 配网",
+                     bcfg ? bcfg->volume_up_gpio : -1,
+                     bcfg ? bcfg->volume_down_gpio : -1,
+                     bcfg ? bcfg->wake_button_gpio : -1);
+            taskENTER_CRITICAL(&s_wifi_lock);
+            s_provisioning_mode = true;
+            s_retry_num = 0;
+            taskEXIT_CRITICAL(&s_wifi_lock);
+            // 开机时唤醒/WS/音频尚未初始化，内部 RAM 最充裕，AP 热点必然起得来；
+            // ap_prov_start 自己完成 STA→AP 模式切换、热点、DHCP、httpd 与配网页
+            esp_err_t perr = provisioning_start();
+            if (perr == ESP_OK) {
+                ESP_LOGI(TAG, "开机配网已启动：热点 xiaoming（免密），http://192.168.4.1，等待手机配置");
+                return ESP_OK;
+            }
+            ESP_LOGE(TAG, "开机自动配网启动失败: %s（按无凭据空转路径继续）", esp_err_to_name(perr));
+            taskENTER_CRITICAL(&s_wifi_lock);
+            s_provisioning_mode = false;
+            taskEXIT_CRITICAL(&s_wifi_lock);
+        }
+    }
     ESP_LOGI(TAG, "未配置WiFi凭据，跳过开机自动配网（请从 设置 → 连接新WiFi 进入配网）");
     wifi_config_t unused_cfg = {0};
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
@@ -404,6 +450,15 @@ void wifi_provisioning_end(void)
         }
         esp_wifi_connect();
     }
+}
+
+bool wifi_is_provisioning(void)
+{
+    bool prov_mode;
+    taskENTER_CRITICAL(&s_wifi_lock);
+    prov_mode = s_provisioning_mode;
+    taskEXIT_CRITICAL(&s_wifi_lock);
+    return prov_mode;
 }
 
 /* 配网专用：停止并 deinit WiFi 驱动，用极小缓冲重新 init。
@@ -495,6 +550,20 @@ bool wifi_is_connected(void)
  * 由 power_manager_set_active() 在会话开始/结束时调用。 */
 void wifi_set_power_save(bool enable)
 {
+    // WebSocket 断联期间禁止进入 modem sleep：蓝牙 ACL 链路挂着时（哪怕 A2DP
+    // 流已挂起），MIN_MODEM 的唤醒间隔会让 TLS 握手反复超时（实测 errno=119
+    // 死循环），设备永远重连不回来。等 WS 恢复后由下次 set_active 正常切换。
+    if (enable && !websocket_is_connected()) {
+        ESP_LOGI(TAG, "WiFi 省电模式: 跳过（WS 断联中，保持 NONE 便于重连）");
+        return;
+    }
+    // 蓝牙 ACL 挂着时禁止 modem sleep：MIN_MODEM 的窄唤醒窗口 + 经典蓝牙
+    // 抢射频 = WiFi 必瘫（实测 A2DP 连上 1.2 秒后 m f null 刷屏）。WiFi 常醒
+    // （NONE）+ 共存偏好 PREFER_WIFI 才可能让共存调度器给 WiFi 排出时间片
+    if (enable && bt_speaker_is_connected()) {
+        ESP_LOGI(TAG, "WiFi 省电模式: 跳过（蓝牙音箱链路挂着，保持 NONE 防挤瘫）");
+        return;
+    }
     wifi_ps_type_t ps = enable ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE;
     esp_err_t err = esp_wifi_set_ps(ps);
     if (err == ESP_OK) {

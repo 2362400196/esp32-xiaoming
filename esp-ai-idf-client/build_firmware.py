@@ -18,7 +18,7 @@ esp-ai-idf-client 固件构建脚本
   python build_firmware.py --out dist
 
 说明：
-  - 环境与 build.ps1 保持一致（ESP-IDF 6.0.2，D:\\idf\\.espressif\\v6.0.2）。
+  - 环境与 build.ps1 保持一致（ESP-IDF 6.1.1，D:\\idf\\.espressif\\v6.1.1）。
   - OTA 分区为 5MB，app 固件超过该大小会写失败，脚本会做大小检查。
 """
 
@@ -37,14 +37,17 @@ from pathlib import Path
 # ──────────────────────────────────────────────
 PROJECT_DIR = Path(__file__).resolve().parent
 
-# ESP-IDF 6.0.2 环境（与 build.ps1 保持一致）
-IDF6_ROOT = Path(r"D:\idf\.espressif\v6.0.2")
+# ESP-IDF 6.1.1 环境（与 build.ps1 保持一致）
+IDF6_ROOT = Path(r"D:\idf\.espressif\v6.1.1")
 IDF6_PATH = IDF6_ROOT / "esp-idf"
-IDF6_VENV = IDF6_ROOT / "tools" / "python" / "v6.0.2" / "venv"
+IDF6_VENV = IDF6_ROOT / "tools" / "python" / "v6.1.1" / "venv"
 IDF6_XTENSA = IDF6_ROOT / "tools" / "xtensa-esp-elf" / "esp-15.2.0_20251204" / "xtensa-esp-elf" / "bin"
 IDF6_CMAKE = IDF6_ROOT / "tools" / "cmake" / "4.0.3" / "bin"
-NINJA = Path(r"C:\Espressif\tools\ninja\1.12.1")
-CCACHE = Path(r"C:\Espressif\tools\ccache\4.12.1\ccache-4.12.1-windows-x86_64")
+NINJA = IDF6_ROOT / "tools" / "ninja" / "1.12.1"
+CCACHE = IDF6_ROOT / "tools" / "ccache" / "4.12.1" / "ccache-4.12.1-windows-x86_64"
+
+# 构建目录放 D 盘：C 盘只剩 1GB 出头，工程内 ./build 会写爆系统盘
+BUILD_DIR = Path(r"D:\esp32-build\build")
 
 # 需要从 PATH 中剔除的旧工具链片段（避免混入 5.5.4 环境）
 _PATH_BLOCK_RE = re.compile(
@@ -80,7 +83,7 @@ MERGE_LAYOUT = {
 # 环境
 # ──────────────────────────────────────────────
 def build_env() -> dict:
-    """构造 ESP-IDF 6.0.2 编译环境（与 build.ps1 一致）。"""
+    """构造 ESP-IDF 6.1.1 编译环境（与 build.ps1 一致）。"""
     for p in (IDF6_PATH, IDF6_VENV, IDF6_XTENSA, IDF6_CMAKE, NINJA):
         if not p.exists():
             raise FileNotFoundError(f"ESP-IDF 路径不存在: {p}")
@@ -90,7 +93,10 @@ def build_env() -> dict:
     env["IDF_TOOLS_PATH"] = str(IDF6_ROOT)
     env["IDF_PYTHON_ENV_PATH"] = str(IDF6_VENV)
     env["IDF_CCACHE_ENABLE"] = "0"
-    # 关键：idf.py 6.0.2 检测到 MSYSTEM（Git Bash/MSYS 环境必有）时只打印
+    # ccache 默认落在 C 盘 AppData，一次全量编译约 0.8GB，C 盘扛不住
+    env["CCACHE_DIR"] = r"D:\esp32-build\ccache"
+    env["CCACHE_MAXSIZE"] = "5G"
+    # 关键：idf.py 检测到 MSYSTEM（Git Bash/MSYS 环境必有）时只打印
     # "MSys/Mingw is no longer supported ... continue at your own risk" 警告，
     # 然后什么都不做、以退出码 0 结束——build 步骤静默空转，打包的是旧产物。
     # 从 PowerShell/cmd 构建不受影响；这里直接把该变量从子进程环境里去掉。
@@ -147,7 +153,7 @@ def run_build(env: dict) -> None:
     """执行 idf.py build。"""
     python_exe = IDF6_VENV / "Scripts" / "python.exe"
     idf_py = IDF6_PATH / "tools" / "idf.py"
-    cmd = [str(python_exe), str(idf_py), "build"]
+    cmd = [str(python_exe), str(idf_py), "-B", str(BUILD_DIR), "build"]
     print(f"[build] {' '.join(cmd)}")
     subprocess.run(cmd, cwd=PROJECT_DIR, env=env, check=True)
 
@@ -157,7 +163,7 @@ def run_build(env: dict) -> None:
 # ──────────────────────────────────────────────
 def package(target: str, name: str, out_dir: Path, env: dict) -> tuple[Path, Path]:
     """生成 OTA 固件与全量固件，返回 (ota_path, full_path)。"""
-    build_dir = PROJECT_DIR / "build"
+    build_dir = BUILD_DIR
     app_bin = build_dir / APP_BIN
     if not app_bin.exists():
         raise FileNotFoundError(f"未找到 app 固件: {app_bin}，请先编译（或去掉 --no-build）")
