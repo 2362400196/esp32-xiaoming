@@ -289,6 +289,18 @@
 .dev-view .log-plugin-select:focus, .dev-view .log-level-select:focus { border-color: var(--mint); box-shadow: 0 0 0 3px var(--mint-softer); }
 .dev-view .log-plugin-select { min-width: 160px; }
 .dev-view .log-auto-btn.active { color: var(--mint-deep); border-color: var(--mint-border); background: var(--mint-soft); }
+/* 本次窗口 / 全部历史 切换 */
+.dev-view .log-scope-switch {
+  display: flex; gap: 2px; padding: 2px;
+  background: var(--glass-bg-strong); border: 1px solid var(--glass-border);
+  border-radius: var(--radius-sm);
+}
+.dev-view .log-scope-switch button {
+  padding: 4px 10px; font-size: 12px; border: none; border-radius: calc(var(--radius-sm) - 2px);
+  background: none; color: var(--text-sub); cursor: pointer; transition: all 0.2s var(--ease);
+}
+.dev-view .log-scope-switch button:hover { color: var(--text-main); }
+.dev-view .log-scope-switch button.active { background: var(--mint-soft); color: var(--mint-deep); font-weight: 600; }
 .dev-view .log-loading { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 48px 20px; color: var(--text-sub); }
 .dev-view .log-hint { font-size: 12px; color: var(--text-dim); margin-top: 4px; }
 

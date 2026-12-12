@@ -15,6 +15,10 @@
           <option value="debug">Debug</option>
           <option value="stderr">Stderr</option>
         </select>
+        <div class="log-scope-switch" title="「本次窗口」= 打开此页面之后新产生的日志；「全部历史」= 含上次运行与重启前">
+          <button :class="{ active: logView.scope === 'session' }" @click="setLogScope('session')">本次窗口</button>
+          <button :class="{ active: logView.scope === 'all' }" @click="setLogScope('all')">全部历史</button>
+        </div>
         <button class="btn-ghost btn-sm" @click="loadLogs" :disabled="!logView.plugin">刷新</button>
         <button class="btn-ghost btn-sm log-auto-btn" :class="{ active: logView.autoRefresh }"
           @click="toggleAutoRefresh">{{ logView.autoRefresh ? '自动 ✓' : '自动' }}</button>
@@ -48,7 +52,10 @@
         </svg>
       </div>
       <p>暂无日志记录</p>
-      <p class="log-hint">插件运行时的错误、SDK 调用异常和 plugin_log() 输出会显示在这里</p>
+      <p class="log-hint" v-if="logView.scope === 'session'">
+        只显示打开本页之后新产生的日志。想看上次运行 / 重启前的日志，切到「全部历史」。
+      </p>
+      <p class="log-hint" v-else>插件运行时的错误、SDK 调用异常和 plugin_log() 输出会显示在这里</p>
     </div>
 
     <div v-else class="terminal">
@@ -65,6 +72,6 @@
 <script setup>
 import {
   logView, pluginLogTerminalRef, allPluginNames,
-  loadLogs, copyLogs, clearLogs, toggleAutoRefresh, formatLogTime,
+  loadLogs, copyLogs, clearLogs, toggleAutoRefresh, formatLogTime, setLogScope,
 } from '../../composables/usePluginLogs'
 </script>

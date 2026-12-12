@@ -7,9 +7,11 @@
 | 方案一 | ESP32-S3 + ES8311 | S3 开发板、ES8311 模块、NS4150B 功放 + 喇叭、模拟麦克风 | 8 根 | ✅ **推荐（默认）** |
 | 方案二 | ESP32-S3 + I2S 直连 | S3 开发板、INMP441 数字麦、MAX98357A 功放 | 6 根（两个模块） | 可选 |
 | 方案三 | ESP32-C3 + ES8311 | C3 SuperMini、ES8311 模块、NS4150B 功放 + 喇叭、模拟麦克风 | 8 根 | 精简 |
+| 方案四 | ESP32-S31（WT9932S31-TINY 整机） | WT9932S31-TINY 开发板、ES8311 模块、喇叭、1.54 寸屏（可选） | 12 根 | ✅ **开发板整机** |
 
 ::: tip 我该选哪个
 - **不知道选哪个 → 方案一**。功能最全：有屏、全双工（唤醒与播放同时在线）、支持亮度调节，也是固件的默认板型配置。
+- **手上是 WT9932S31-TINY → 方案四**。整机开发板自带 SD 卡座（表情缓存秒加载）、WS2812 氛围灯、BOOT 键，不用杜邦线接任何板载外设；只需外接 ES8311 模块、喇叭和屏幕。
 - **想省掉编解码器、链路全数字 → 方案二**。代价是要接两个模块、两路 I2S，且 GPIO16 与屏幕背光抢脚。
 - **手上只有 C3 / 要最小体积 → 方案三**。C3 只有这一种音频方案可选，并且没有屏幕。
 :::
@@ -331,6 +333,151 @@ C3 只有 `I2S_NUM_0`，音频必须走 ES8311 全双工；方案二的 `I2S_NUM
 无 PSRAM，固件已做针对性优化（唤醒词引擎会话期间销毁/重建、MP3 解码器按需分配、WebSocket 提前初始化、WiFi/LWIP 缓冲收紧），正常对话流程可稳定运行。无屏幕（headless），状态/表情/字幕以 `[状态] [表情] [字幕]` 文本输出到串口。
 :::
 
+## 方案四：ESP32-S31（WT9932S31-TINY 整机）
+
+**适用场景**：手上是 Wireless-Tag WT9932S31-TINY 开发板（模组 WT0132S31-S1，ESP32-S31，16MB Flash + 32MB PSRAM）。板载外设齐全，只需外接音频与屏幕模块。
+
+| 配置项 | 取值 |
+|--------|------|
+| 板型配置 | `main/boards/defs/wt9932s31_tiny.h` |
+| target / 板型选择 | `idf.py set-target esp32s31` → `menuconfig` 选 **wt9932s31_tiny** |
+| 音频方案 | **ES8311**（引脚已由板型定义写死，无需单独配置） |
+| 屏幕 | 1.54 寸 ST7789 · 240×240（接线见下表） |
+
+板载资源（**无需接线**）：
+
+- **SD 卡座**（CLK=IO24 / CMD=IO25 / D0=IO20）：插一张 FAT32 卡即可启用表情缓存——首次联网下载后写卡，之后每次开机约 1 秒直接出表情，不插卡自动退回每次联网下载模式
+- **WS2812 氛围灯**（IO19）：等待唤醒灭、聆听中蓝、说话中绿
+- **BOOT 键**（IO61）：单击唤醒对话，长按进入配网 / 清除 WiFi 配置
+- **双 Type-C**：FUSB 口（USB Serial/JTAG）用于烧录与串口日志，HUSB 口为 USB 2.0 OTG
+
+引脚分配原则：全部外设走左侧排针 IO2–IO14，避开摄像头 FPC 走线（IO46-57，留作以后扩展）、SD 卡（IO20-25）、WS2812（IO19）、UART0（IO58/59）。
+
+### 接线图
+
+<svg class="wiring" viewBox="0 0 760 600" width="100%" height="auto" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="ESP32-S31 与 ES8311、ST7789 接线图">
+  <defs>
+    <marker id="wmk-s31" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" markerUnits="userSpaceOnUse" orient="auto"><path class="mk" d="M0.5,1 L7,4 L0.5,7 Z"/></marker>
+    <marker id="wmk-s31b" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" markerUnits="userSpaceOnUse" orient="auto"><path class="mk-b" d="M0.5,1 L7,4 L0.5,7 Z"/></marker>
+  </defs>
+  <rect class="bg" x="0.5" y="0.5" width="759" height="599" rx="14"/>
+  <text class="cap" x="26" y="31">ESP32-S31 → ES8311 + ST7789 · 排针 IO2-IO14</text>
+  <text class="cap" x="734" y="31" text-anchor="end">方案四 · WT9932S31-TINY</text>
+
+  <rect class="box-b" x="24" y="56" width="196" height="524" rx="12"/>
+  <text class="t f-b" x="122" y="86" text-anchor="middle">ESP32-S31</text>
+  <text class="s" x="122" y="104" text-anchor="middle">WT0132S31-S1 · I2S/I2C/SPI 主机</text>
+  <text class="lg" x="40" y="130">音频 / I2C 组</text>
+  <text class="pin" x="40" y="148">IO7</text>
+  <text class="sig" x="204" y="148" text-anchor="end">SDA</text>
+  <text class="pin" x="40" y="174">IO8</text>
+  <text class="sig" x="204" y="174" text-anchor="end">SCL</text>
+  <text class="pin" x="40" y="200">IO2</text>
+  <text class="sig" x="204" y="200" text-anchor="end">MCLK</text>
+  <text class="pin" x="40" y="226">IO3</text>
+  <text class="sig" x="204" y="226" text-anchor="end">BCLK</text>
+  <text class="pin" x="40" y="252">IO4</text>
+  <text class="sig" x="204" y="252" text-anchor="end">LRCK</text>
+  <text class="pin" x="40" y="278">IO5</text>
+  <text class="sig" x="204" y="278" text-anchor="end">SDIN (TX)</text>
+  <text class="pin" x="40" y="304">IO6</text>
+  <text class="sig" x="204" y="304" text-anchor="end">SDOUT (RX)</text>
+  <text class="pin" x="40" y="330">3V3</text>
+  <text class="sig" x="204" y="330" text-anchor="end">电源</text>
+  <text class="lg" x="40" y="390">屏幕 SPI 组</text>
+  <text class="pin" x="40" y="414">IO9</text>
+  <text class="sig" x="204" y="414" text-anchor="end">SCLK</text>
+  <text class="pin" x="40" y="440">IO10</text>
+  <text class="sig" x="204" y="440" text-anchor="end">MOSI</text>
+  <text class="pin" x="40" y="466">IO11</text>
+  <text class="sig" x="204" y="466" text-anchor="end">CS</text>
+  <text class="pin" x="40" y="492">IO12</text>
+  <text class="sig" x="204" y="492" text-anchor="end">DC</text>
+  <text class="pin" x="40" y="518">IO14</text>
+  <text class="sig" x="204" y="518" text-anchor="end">BL</text>
+  <text class="pin" x="40" y="544">3V3</text>
+  <text class="sig" x="204" y="544" text-anchor="end">RES</text>
+
+  <rect class="box-b" x="430" y="56" width="200" height="300" rx="12"/>
+  <text class="t f-b" x="530" y="86" text-anchor="middle">ES8311</text>
+  <text class="s" x="530" y="104" text-anchor="middle">编解码器 · I2C 0x18</text>
+  <text class="pin" x="446" y="148">SDA</text>
+  <text class="pin" x="446" y="174">SCL</text>
+  <text class="pin" x="446" y="200">MCLK</text>
+  <text class="pin" x="446" y="226">BCLK</text>
+  <text class="pin" x="446" y="252">LRCK</text>
+  <text class="pin" x="446" y="278">DSDIN</text>
+  <text class="pin" x="446" y="304">ASDOUT</text>
+  <text class="pin" x="446" y="330">VIN</text>
+
+  <rect class="box-a" x="430" y="386" width="200" height="194" rx="12"/>
+  <text class="t f-a" x="530" y="414" text-anchor="middle">ST7789 LCD</text>
+  <text class="s" x="530" y="430" text-anchor="middle">1.54 寸 · 240×240 · SPI</text>
+  <text class="pin" x="446" y="462">SCL</text>
+  <text class="pin" x="446" y="488">SDA</text>
+  <text class="pin" x="446" y="514">SC</text>
+  <text class="pin" x="446" y="540">DC</text>
+  <text class="pin" x="446" y="566">BCLK</text>
+
+  <line class="ln" x1="220" y1="144" x2="428" y2="144"/>
+  <line class="ln" x1="220" y1="170" x2="428" y2="170"/>
+  <line class="ln-b" x1="220" y1="196" x2="428" y2="196" marker-end="url(#wmk-s31b)"/>
+  <line class="ln-b" x1="220" y1="222" x2="428" y2="222" marker-end="url(#wmk-s31b)"/>
+  <line class="ln-b" x1="220" y1="248" x2="428" y2="248" marker-end="url(#wmk-s31b)"/>
+  <line class="ln-b" x1="220" y1="274" x2="428" y2="274" marker-end="url(#wmk-s31b)"/>
+  <line class="ln-b" x1="428" y1="300" x2="222" y2="300" marker-end="url(#wmk-s31b)"/>
+  <line class="ln-p" x1="220" y1="326" x2="428" y2="326" marker-end="url(#wmk-s31)"/>
+
+  <line class="ln-b" x1="220" y1="410" x2="428" y2="410" marker-end="url(#wmk-s31b)"/>
+  <line class="ln-b" x1="220" y1="436" x2="428" y2="436" marker-end="url(#wmk-s31b)"/>
+  <line class="ln-b" x1="220" y1="462" x2="428" y2="462" marker-end="url(#wmk-s31b)"/>
+  <line class="ln-b" x1="220" y1="488" x2="428" y2="488" marker-end="url(#wmk-s31b)"/>
+  <line class="ln-b" x1="220" y1="514" x2="428" y2="514" marker-end="url(#wmk-s31b)"/>
+  <line class="ln-p" x1="220" y1="540" x2="428" y2="540"/>
+
+  <text class="lg" x="26" y="588">板载资源无需接线：SD 卡座（IO24/25/20 · FAT32）· WS2812 氛围灯 IO19 · BOOT 键 IO61 · FUSB 口烧录/日志 · RES 接 3V3（实测必接）</text>
+</svg>
+
+### 接线表
+
+**音频（ES8311 模块 → 排针）**
+
+| ES8311 引脚 | 信号 | 接到 ESP32-S31 | 说明 |
+|-------------|------|----------------|------|
+| SDA | I2C 数据 | IO7 | 编解码器地址 0x18，摄像头扩展可共享此 I2C |
+| SCL | I2C 时钟 | IO8 | 与 SDA 同一路 I2C |
+| MCLK | 主时钟 | IO2 | 4.096MHz，由 ESP32 输出 |
+| BCLK / SCLK | 位时钟 | IO3 | 播放与录音共用 |
+| LRCK | 帧时钟（WS） | IO4 | 播放与录音共用 |
+| DSDIN | DAC 数据输入 | IO5 | ESP32 → ES8311 → 喇叭 |
+| ASDOUT | ADC 数据输出 | IO6 | 麦克风 → ES8311 → ESP32 |
+| VIN | 电源 | 3V3 或 5V | 模块板载 LDO；整机负载 < 60mA 时可共用板上唯一 3V3 脚 |
+
+**屏幕（1.54 寸 ST7789 → 排针）**
+
+| 屏幕丝印 | 引脚 | GPIO | 说明 |
+|----------|------|------|------|
+| SCL | SCLK | IO9 | SPI 时钟 |
+| SDA | MOSI | IO10 | SPI 数据输出 |
+| SC | CS | IO11 | 片选 |
+| DC | DC | IO12 | 数据 / 命令选择 |
+| RES | RST | **接 3V3** | 固件不驱动硬件复位脚，悬空会黑屏（同方案一注意事项） |
+| BCLK | BL | IO14 | 背光，LEDC PWM 调亮度（服务端 `set_brightness`，0–100） |
+
+### 注意点
+
+::: warning 与方案一的共同坑：屏幕 RES 必须接 3V3
+`RES` 悬空时多数 ST7789 模块卡在复位状态、黑屏无响应。固件会补发软件复位（0x01），配合 RES=3V3 即可正常驱动。屏幕的 `SCL / SDA` 是 SPI 的 `SCLK / MOSI`，**不是** I2C，别与 ES8311 的 SDA/SCL 混淆。
+:::
+
+::: tip 烧录与日志口
+烧录用 **FUSB 口**（USB Serial/JTAG，Windows 设备管理器显示 PID `1001`），`idf.py -p COM6 flash` 可直接自动复位进下载模式，无需手动按 BOOT。HUSB（OTG）口平时仅枚举于下载模式（PID `0020`），属正常现象。
+:::
+
+- 引脚分配避开了摄像头 FPC 走线（IO46-57 一带），以后接摄像头无需改动现有接线。
+- SD 卡必须是 **FAT32** 格式（exFAT 挂载失败）；卡座 4 线走线，固件当前用 1-bit 模式（CLK=IO24 / CMD=IO25 / D0=IO20），IO21-23 留作 4 线扩展。
+- 没有 A/B 按键的 S31 板型可在开机瞬间自动进入配网模式（热点配网），本板有 BOOT 键不受影响。
+
 ## 屏幕（方案一、二共用）
 
 **ST7789**：1.54 寸 TFT 彩色液晶，240×240，SPI 接口，由 ESP-IDF `esp_lcd` 组件 + LVGL 驱动渲染表情动画。方案三（C3）不支持屏幕。
@@ -370,6 +517,9 @@ C3 只有 `I2S_NUM_0`，音频必须走 ES8311 全双工；方案二的 `I2S_NUM
 | 方案一 · S3 + ES8311 | 4 / 5 / 6 / 15 / 17 / 41 / 42 | 9 / 13 / 16（背光）/ 38 / 39 | 0 |
 | 方案二 · S3 + I2S 直连 | 麦克风 4 / 5 / 6，喇叭 15 / 16 / 17 | 9 / 13 / 38 / 39（背光需另选） | 0 |
 | 方案三 · C3 + ES8311 | 1 / 3 / 4 / 5 / 6 / 7 / 10 | — | 9（板载） |
+| 方案四 · S31 + ES8311（TINY 整机） | 2 / 3 / 4 / 5 / 6 / 7 / 8 | 9 / 10 / 11 / 12 / 14（背光）/ RES=3V3 | 61（板载 BOOT） |
+
+方案四板载附加：SD 卡座 IO24/25/20（1-bit，可扩展 4 线 IO21-23）、WS2812 IO19、摄像头 FPC（IO46-57，预留）。
 
 <style>
 .wiring {

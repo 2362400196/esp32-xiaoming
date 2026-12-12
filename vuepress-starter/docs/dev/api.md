@@ -314,7 +314,7 @@ POST `/api/v1/skills` 请求体：
 | `/api/v1/plugins/reload` | POST | 热重载全部插件（管理员）|
 | `/api/v1/plugins/create-local` | POST | 后台新建本地插件 |
 | `/api/v1/plugins/{name}/source` | GET / PUT | 读取 / 写入插件源码 |
-| `/api/v1/plugins/{name}/logs` | GET / DELETE | 插件运行日志 / 清空 |
+| `/api/v1/plugins/{name}/logs` | GET / DELETE | 插件运行日志 / 清空。查询参数：`limit`、`level`、`since_seq`；响应额外带 `seq` 游标（见下）|
 | `/api/v1/plugins/optional/{name}/install` | POST | 启用可选插件 |
 | `/api/v1/plugins/optional/{name}/uninstall` | POST | 停用可选插件 |
 
@@ -326,6 +326,23 @@ POST `/api/v1/skills` 请求体：
 | `/api/v1/devices/{device_id}/plugins` | PUT | 设置启用列表（body：`{"enabled_plugins":["memory","weather"]}`，空列表 = 全部启用）|
 | `/api/v1/devices/{device_id}/plugins/{plugin_name}/config` | PUT | 写入插件配置（body：`{"config":{...}}`，仅接受 manifest 声明过的字段）|
 | `/api/v1/plugins/{plugin_name}/tool/{tool_name}` | POST | 直接调用插件工具（body：`{"args":{...},"device_id":"..."}`）|
+
+#### 插件日志的「本次窗口」游标
+
+每条插件日志带一个全局单调递增的 `seq`。查询接口除了返回 `data`（最新在前），还会返回
+当前游标 `seq`；带上 `since_seq=<游标>` 就只返回该游标之后的日志。
+
+```jsonc
+// GET /api/v1/plugins/bilibili/logs?limit=100
+{ "code": 0, "message": "ok", "data": [ { "seq": 128, "time": "2026-12-09T19:40:12",
+                                         "level": "info", "message": "..." } ], "seq": 128 }
+
+// GET /api/v1/plugins/bilibili/logs?limit=100&since_seq=128   → 只返回 129 之后的新日志
+```
+
+前端就是这么做到「关掉窗口再打开，日志从零开始」的：第一次只取 `seq` 当基线、丢弃历史
+（基线只存内存，不落 localStorage），之后每次带基线增量拉取。从 `plugin.log` 恢复的历史
+条目 `seq` 恒为 0，所以任何基线都能把它们过滤掉；想回看历史就用不带 `since_seq` 的请求。
 
 ### 插件前端
 

@@ -15,7 +15,7 @@
           <span v-if="opt.value === modelValue" class="check">✓</span>
         </div>
         <template v-if="allowCustom">
-          <div v-if="!customMode" class="select-option custom" @mousedown.prevent="customMode = true">
+          <div v-if="!customMode" class="select-option custom" @mousedown.prevent="startCustom">
             <span>✎ 自定义…</span>
           </div>
           <input v-else class="custom-input" v-model="customValue" placeholder="输入自定义值"

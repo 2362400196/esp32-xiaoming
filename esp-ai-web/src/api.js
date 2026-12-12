@@ -152,9 +152,11 @@ export const api = {
     request('/api/v1/plugins/' + encodeURIComponent(name) + '/source', 'PUT', files ? { files } : { plugin_code: pluginCode }),
   createLocalPlugin: (data) => request('/api/v1/plugins/create-local', 'POST', data),
   // 插件运行日志（开发者调试用）
-  pluginLogs: (name, limit = 100, level = null) => {
+  // sinceSeq：只拉游标之后的日志（配合 usePluginLogCursor 做「只看本次窗口」）
+  pluginLogs: (name, limit = 100, level = null, sinceSeq = null) => {
     const params = new URLSearchParams({ limit: String(limit) })
     if (level) params.set('level', level)
+    if (sinceSeq !== null && sinceSeq !== undefined) params.set('since_seq', String(sinceSeq))
     return request('/api/v1/plugins/' + encodeURIComponent(name) + '/logs?' + params)
   },
   clearPluginLogs: (name) => request('/api/v1/plugins/' + encodeURIComponent(name) + '/logs', 'DELETE'),
@@ -370,6 +372,14 @@ export const api = {
   optionalPlugins: () => request('/api/v1/plugins/optional'),
   installOptionalPlugin: (name) => request('/api/v1/plugins/optional/' + encodeURIComponent(name) + '/install', 'POST'),
   uninstallOptionalPlugin: (name) => request('/api/v1/plugins/optional/' + encodeURIComponent(name) + '/uninstall', 'POST'),
+  // 可用的服务提供商（asr/llm/tts，按插件安装状态过滤）
+  serviceProviders: (kind = '', deviceId = '') => {
+    const qs = new URLSearchParams()
+    if (kind) qs.set('kind', kind)
+    if (deviceId) qs.set('device_id', deviceId)
+    const q = qs.toString()
+    return request('/api/v1/plugins/providers' + (q ? '?' + q : ''))
+  },
   // 插件前端页面
   pluginFrontendPages: () => request('/api/v1/plugins/frontend-pages'),
   // MCP 服务器管理

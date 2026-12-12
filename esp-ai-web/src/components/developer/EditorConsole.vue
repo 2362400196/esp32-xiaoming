@@ -18,7 +18,7 @@
     </div>
     <div class="ec-body" ref="bodyRef">
       <div v-if="loading && !entries.length" class="ec-loading">加载中…</div>
-      <div v-else-if="!entries.length" class="ec-empty">暂无日志。插件运行时的错误与 plugin_log() 输出会显示在这里</div>
+      <div v-else-if="!entries.length" class="ec-empty">本次窗口暂无日志。只显示打开此窗口之后产生的日志（历史日志已隐藏）</div>
       <div v-else>
         <div v-for="(e, i) in entries" :key="i" class="ec-line" :class="'log-' + e.level">
           <span class="ec-time">{{ fmtTime(e.time) }}</span>
@@ -31,7 +31,7 @@
 
 <script setup>
 import { ref, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
-import { api } from '../../api'
+import { loadSessionLogs } from '../../composables/usePluginLogCursor'
 
 const props = defineProps({
   plugin: { type: String, default: '' },
@@ -53,20 +53,14 @@ function fmtTime(ts) {
 async function refresh() {
   if (!props.plugin) return
   loading.value = true
-  try {
-    const res = await api.pluginLogs(props.plugin, 100, level.value || null)
-    if (res.status === 200 && res.data?.code === 0) {
-      // 最新在前 → 反转成终端风格（最新在底部）
-      entries.value = (res.data.data || []).reverse()
-      nextTick(() => {
-        const el = bodyRef.value
-        if (el) el.scrollTop = el.scrollHeight
-      })
-    } else {
-      entries.value = []
-    }
-  } catch {
-    entries.value = []
+  // 只显示本次窗口（打开此页面之后）的日志，见 usePluginLogCursor
+  const r = await loadSessionLogs(props.plugin, { limit: 100, level: level.value || null })
+  entries.value = r.entries
+  if (r.ok) {
+    nextTick(() => {
+      const el = bodyRef.value
+      if (el) el.scrollTop = el.scrollHeight
+    })
   }
   loading.value = false
 }

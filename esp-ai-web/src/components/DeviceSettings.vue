@@ -27,20 +27,22 @@
             <p class="block-label">引擎</p>
             <div class="engine-row">
               <button v-for="e in asrEngines" :key="e.id" class="engine-chip"
-                :class="{ active: asrEngine === e.id }" @click="asrEngine = e.id">{{ e.name }}</button>
+                :class="{ active: asrEngine === e.id, 'engine-chip-dim': e.installed === false }"
+                :title="e.installed === false ? '对应插件未安装，请在插件商店安装' : ''"
+                @click="asrEngine = e.id">{{ e.name }}</button>
             </div>
           </div>
-          <div class="block" v-if="asrEngine === 'bytedance'">
+          <div class="block" v-if="asrEngine === 'volcengine'">
             <p class="block-label">API Key</p>
             <div class="input-wrap">
-              <input class="input input-inner" :type="showKey.bytedance ? 'text' : 'password'"
+              <input class="input input-inner" :type="showKey.volcengine ? 'text' : 'password'"
                 placeholder="请输入字节跳动 API Key" v-model="form.asr_api_key" />
-              <button class="eye-btn" @click="showKey.bytedance = !showKey.bytedance">
-                <span class="eye-icon" :class="{ off: !showKey.bytedance }"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></span>
+              <button class="eye-btn" @click="showKey.volcengine = !showKey.volcengine">
+                <span class="eye-icon" :class="{ off: !showKey.volcengine }"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></span>
               </button>
             </div>
           </div>
-          <div class="block" v-if="asrEngine === 'bytedance'">
+          <div class="block" v-if="asrEngine === 'volcengine'">
             <div class="collapse-head" @click="asrPoolOpen = !asrPoolOpen">
               <span class="collapse-title">超时与连接池</span>
               <span class="collapse-arrow" :class="{ open: asrPoolOpen }">▾</span>
@@ -115,6 +117,15 @@
               </div>
             </div>
           </template>
+          <!-- 非内置引擎：按插件声明的 config_schema 渲染。
+               注意用 v-if 而不是 v-else：上一个兄弟是 tencent 的 v-if，
+               v-else 会在"选火山"时也成立，导致表单和内置 UI 重复渲染 -->
+          <div v-if="!['volcengine', 'tencent'].includes(asrEngine)">
+            <SchemaConfigForm v-model="asrExtra" :fields="asrSchemas[asrEngine] || []" />
+            <p v-if="!(asrSchemas[asrEngine] || []).length" class="form-tip">
+              该引擎未声明配置项，可直接使用；如需专有参数请升级对应插件。
+            </p>
+          </div>
         </section>
 
         <!-- ============ LLM ============ -->
@@ -179,8 +190,16 @@
         <section v-else-if="activeTab === 'tts'" key="tts" class="tab-pane">
           <div class="block">
             <p class="block-label">引擎</p>
-            <div class="engine-row"><button class="engine-chip active">字节跳动</button></div>
+            <div class="engine-row">
+              <button v-for="e in ttsEngines" :key="e.id" class="engine-chip"
+                :class="{ active: ttsEngine === e.id, 'engine-chip-dim': e.installed === false }"
+                :title="e.installed === false ? '对应插件未安装，请在插件商店安装' : ''"
+                @click="ttsEngine = e.id">{{ e.name }}</button>
+            </div>
           </div>
+          <!-- 火山专属参数（模型/音色/方言/连接池）只对火山有意义，
+               其他 provider 的参数完全由插件声明的 schema 驱动 -->
+          <template v-if="ttsEngine === 'volcengine'">
           <div class="block">
             <p class="block-label">API Key</p>
             <div class="input-wrap">
@@ -205,10 +224,18 @@
             <p class="block-label">音色</p>
             <template v-if="ttsModel === 'seed-icl-2.0'">
               <AppSelect v-model="form.voice_type" :options="cloneVoices" placeholder="选择复刻音色" allow-custom />
-              <p class="form-tip">声音复刻：从列表选择或自定义音色 ID</p>
+              <p class="form-tip">声音复刻：从列表选择，或直接输入音色 ID（S_ / icl_ 开头）</p>
+              <p v-if="cloneVoiceError" class="form-tip">
+                未能自动列出复刻音色（{{ cloneVoiceError }}）。合成复刻音色只需要 TTS API Key，
+                下方「火山 OpenAPI 密钥」仅用于拉取复刻音色列表，可以不填。
+              </p>
             </template>
             <template v-else>
               <AppSelect v-model="form.voice_type" :options="voiceOptions" placeholder="选择音色" allow-custom />
+              <p v-if="ttsModel === 'seed-tts-3.0'" class="form-tip">
+                3.0 走 HTTP 单向流式接口，支持 100+ 语种/方言、情感标签，按字符计费（1.5 元/万字）；3.0 音色不能与 1.0/2.0 混用。
+                需先在火山引擎控制台开通「语音合成大模型 3.0」并给 API Key 授权，否则会自动回退到 2.0 音色（声音会变）。
+              </p>
             </template>
           </div>
           <div class="block">
@@ -301,9 +328,20 @@
                 <p class="block-label">项目名</p>
                 <input class="input" type="text" placeholder="默认 default" v-model="form.volc_project" />
               </div>
-              <p class="form-tip">留空则使用服务器 .env 的环境变量配置</p>
+              <p class="form-tip">
+                仅用于自动拉取「声音复刻」音色列表：不填也能用复刻音色，直接在音色框手填 ID（S_ 开头）即可；
+                留空则使用服务器 .env 的环境变量配置
+              </p>
             </div>
           </div>
+          </template>
+          <!-- 非火山引擎：按插件声明的 config_schema 渲染，字段由插件自己决定 -->
+          <template v-else>
+            <SchemaConfigForm v-model="ttsExtra" :fields="ttsSchemas[ttsEngine] || []" />
+            <p v-if="!(ttsSchemas[ttsEngine] || []).length" class="form-tip">
+              该引擎未声明配置项，可直接使用；如需专有参数请升级对应插件。
+            </p>
+          </template>
         </section>
 
         <!-- ============ Wakeup ============ -->
@@ -520,8 +558,9 @@
 <script setup>
 import { ref, computed, watch } from 'vue'
 import AppSelect from './AppSelect.vue'
+import SchemaConfigForm from './SchemaConfigForm.vue'
 import { api } from '../api'
-import { ttsVoices1, ttsVoices2 } from '../data/ttsVoices'
+import { ttsVoices1, ttsVoices2, ttsVoices3 } from '../data/ttsVoices'
 
 const props = defineProps({ device: Object })
 const emit = defineEmits(['close', 'toast'])
@@ -534,10 +573,15 @@ const ttsPoolOpen = ref(false)
 const customPrompt = ref(false)
 const memoryOn = ref(false)
 const activeTab = ref('asr')
-const showKey = ref({ bytedance: false, tencent: false, deepseek: false, tts: false, volcAk: false, volcSk: false })
-const asrEngine = ref('bytedance')
+const showKey = ref({ volcengine: false, tencent: false, deepseek: false, tts: false, volcAk: false, volcSk: false })
+const asrEngine = ref('volcengine')
+// 当前生效的 TTS 引擎：决定读写 tts_config 里的哪一块（默认火山）
+const ttsEngine = ref('volcengine')
+// 当前生效的 LLM 引擎：决定读取 llm_config 里的哪一块
+const llmEngine = ref('openai')
 const ttsModel = ref('seed-tts-2.0')
 const cloneVoices = ref([])
+const cloneVoiceError = ref('')
 const robotMode = ref(false)
 const screensaverEnabled = ref(true)
 const screensaverTimeout = ref(30)
@@ -567,10 +611,90 @@ const tabs = [
   { id: 'display', label: '显示' },
   { id: 'connection', label: '连接' },
 ]
-const asrEngines = [
-  { id: 'bytedance', name: '字节跳动' },
-  { id: 'tencent', name: '腾讯云' },
-]
+// ASR 引擎列表由服务端按"插件是否安装"下发，默认只有内置的火山引擎
+const asrEngines = ref([
+  { id: 'volcengine', name: '字节跳动', installed: true },
+])
+// TTS 引擎列表同样来自服务端（新插件装上就会出现在这里）
+const ttsEngines = ref([
+  { id: 'volcengine', name: '字节跳动', installed: true },
+])
+// provider → 该 provider 要填的配置字段（插件 manifest 声明 / 内置兜底）
+const asrSchemas = ref({})
+const ttsSchemas = ref({})
+// 非内置 provider 的配置值：字段名由插件自己决定，前端不预设任何键
+const asrExtra = ref({})
+const ttsExtra = ref({})
+// 设备已保存的完整分块配置：切换引擎时用来回填该引擎自己的字段
+const savedAsrBlocks = ref({})
+const savedTtsBlocks = ref({})
+const BUILTIN_ASR = ['volcengine', 'tencent']
+
+// 切换引擎时回填该引擎的配置（否则切到另一家会看到上一家的残留值）
+watch(asrEngine, (p) => {
+  asrExtra.value = BUILTIN_ASR.includes(p) ? {} : { ...(savedAsrBlocks.value[p] || {}) }
+})
+watch(ttsEngine, (p) => {
+  ttsExtra.value = p === 'volcengine' ? {} : { ...(savedTtsBlocks.value[p] || {}) }
+})
+
+/** 拉取某类服务的可用提供商，以及每个 provider 的配置字段声明（schema） */
+async function loadProviders(kind) {
+  let list = []
+  const res = await api.serviceProviders(kind, props.device?.mac || '')
+  if (res.status === 200 && res.data?.code === 0) {
+    list = res.data.data?.[kind] || []
+  } else {
+    // 兼容未升级的服务端（无 /plugins/providers）：内置引擎 + 商店里已安装的插件
+    const opt = await api.optionalPlugins()
+    const installed = (opt.data?.data || []).filter(p => p.installed && (p.provides?.[kind] || []).length)
+    list = [{ provider: 'volcengine', label: '字节跳动', installed: true }]
+    for (const p of installed) {
+      const provider = (p.provides[kind] || [])[0]
+      const label = String(p.title || p.name || provider).replace(/\s*(ASR|TTS|LLM)\s*提供商\s*$/, '')
+      if (!list.some(e => e.provider === provider)) list.push({ provider, label, installed: true })
+    }
+  }
+  return {
+    engines: list.map(p => ({
+      id: p.provider,
+      name: p.label || p.provider,
+      installed: p.installed !== false,
+    })),
+    // provider → 字段声明；插件没声明时服务端会回落到内置声明
+    schemas: Object.fromEntries(list.map(p => [p.provider, p.config_schema || []])),
+  }
+}
+
+/** 拉取当前设备可用的 ASR 提供商（未安装的插件不会出现在列表里） */
+async function loadAsrProviders() {
+  const r = await loadProviders('asr')
+  if (!r.engines.length) return
+  asrEngines.value = r.engines
+  asrSchemas.value = r.schemas
+}
+
+/** 拉取当前设备可用的 TTS 提供商 */
+async function loadTtsProviders() {
+  const r = await loadProviders('tts')
+  if (!r.engines.length) return
+  ttsEngines.value = r.engines
+  ttsSchemas.value = r.schemas
+}
+
+/** 设备已保存的引擎若不在可用列表（插件被卸载），仍保留芯片但标注未安装 */
+function ensureEngineChip(provider) {
+  if (!provider || asrEngines.value.some(e => e.id === provider)) return
+  const label = provider === 'tencent' ? '腾讯云' : provider
+  asrEngines.value = [...asrEngines.value, { id: provider, name: `${label}（未安装）`, installed: false }]
+}
+
+/** TTS 侧的同上：设备存了某引擎但插件已卸载时，别让它的配置凭空消失 */
+function ensureTtsEngineChip(provider) {
+  if (!provider || ttsEngines.value.some(e => e.id === provider)) return
+  const label = provider === 'tencent' ? '腾讯云' : provider
+  ttsEngines.value = [...ttsEngines.value, { id: provider, name: `${label}（未安装）`, installed: false }]
+}
 const llmModels = [
   { name: 'deepseek-v4-flash', type: 'deepseek-v4-flash', desc: '快速响应' },
   { name: 'deepseek-v4-pro', type: 'deepseek-v4-pro', desc: '深度推理' },
@@ -578,11 +702,17 @@ const llmModels = [
 const ttsModels = [
   { name: 'Seed TTS 1.0', type: 'seed-tts-1.0', desc: '基础模型，支持标准音色' },
   { name: 'Seed TTS 2.0', type: 'seed-tts-2.0', desc: '高级模型，支持更多音色' },
+  { name: 'Seed TTS 3.0', type: 'seed-tts-3.0', desc: '最新模型，100+ 语种、情感标签' },
   { name: '声音复刻', type: 'seed-icl-2.0', desc: '复刻音色，自定义音色 ID' },
 ]
 
+// 3.0 音色命名形如 multi_*_v3_uranus_bigtts，只能用于 3.0 接口
+const isVoice3 = (voice) => String(voice || '').toLowerCase().includes('_v3_')
+
 const voiceOptions = computed(() => {
-  const list = ttsModel.value === 'seed-tts-2.0' ? ttsVoices2 : ttsVoices1
+  let list = ttsVoices1
+  if (ttsModel.value === 'seed-tts-2.0') list = ttsVoices2
+  else if (ttsModel.value === 'seed-tts-3.0') list = ttsVoices3
   return list.map(v => ({ label: v.name, value: v.type, tag: v.tag }))
 })
 const dialectOptions = [
@@ -601,13 +731,22 @@ watch(() => props.device, () => { if (props.device) load() }, { immediate: true 
 async function load() {
   if (!props.device?.mac) return
   loading.value = true
-  const res = await api.getConfig(props.device.mac)
+  // 引擎列表与配置并行拉取：引擎可见性取决于该设备的插件安装状态
+  const [res] = await Promise.all([api.getConfig(props.device.mac), loadAsrProviders(), loadTtsProviders()])
   if (res.status === 200 && res.data?.code === 0) {
     const cfg = res.data.data || {}
     const asrCfg = cfg.asr_config || {}
     const volcAsr = asrCfg.volcengine || {}
     const tencentCfg = asrCfg.tencent || {}
-    const vo = cfg.tts_config?.volc_openapi || {}
+    // TTS 配置按 provider 分块返回：取设备当前 TTS 引擎那一块（旧扁平数据兜底）
+    const ttsType = cfg.tts_type || 'volcengine'
+    const ttsAll = cfg.tts_config || {}
+    const ttsCfg = ttsAll[ttsType] || ttsAll.volcengine
+      || (typeof ttsAll.api_key === 'string' ? ttsAll : {})
+    const vo = ttsCfg.volc_openapi || {}
+    // LLM 凭据同样按 provider 分块：当前引擎的块优先，旧扁平字段兜底
+    const llmType = cfg.llm_type || 'openai'
+    const llmBlk = (cfg.llm_config || {})[llmType] || {}
     form.value = {
       asr_api_key: volcAsr.api_key || asrCfg.api_key || '',
       asr_no_speech_timeout: volcAsr.no_speech_timeout ?? null,
@@ -622,25 +761,25 @@ async function load() {
       tencent_app_id: tencentCfg.app_id || asrCfg.app_id || '',
       tencent_secret_id: tencentCfg.secret_id || asrCfg.secret_id || '',
       tencent_secret_key: tencentCfg.secret_key || asrCfg.secret_key || '',
-      llm_api_key: cfg.llm?.api_key || '',
-      llm_model: cfg.llm?.model || 'deepseek-v4-flash',
+      llm_api_key: llmBlk.api_key || cfg.llm?.api_key || '',
+      llm_model: llmBlk.model || cfg.llm?.model || 'deepseek-v4-flash',
       llm_system_prompt: cfg.llm?.system_prompt || '',
       llm_memory_max: cfg.llm?.memory_max_messages || 20,
-      tts_api_key: cfg.tts_config?.api_key || '',
+      tts_api_key: ttsCfg.api_key || '',
       volc_ak: vo.access_key_id || '',
       volc_sk: vo.secret_access_key || '',
       volc_project: vo.project_name || 'default',
-      voice_type: cfg.tts_config?.voice_type || '',
-      tts_speed_ratio: cfg.tts_config?.speed_ratio ?? 1.0,
-      tts_volume_ratio: cfg.tts_config?.volume_ratio ?? 1.0,
-      tts_pitch_ratio: cfg.tts_config?.pitch_ratio ?? 1.0,
-      tts_explicit_dialect: cfg.tts_config?.explicit_dialect || '',
-      tts_enable_pool: cfg.tts_config?.enable_pool ?? true,
-      tts_pool_max_size: cfg.tts_config?.pool_max_size ?? null,
-      tts_pool_min_size: cfg.tts_config?.pool_min_size ?? null,
-      tts_pool_heartbeat_interval: cfg.tts_config?.pool_heartbeat_interval ?? null,
-      tts_pool_idle_timeout: cfg.tts_config?.pool_idle_timeout ?? null,
-      tts_pool_connection_timeout: cfg.tts_config?.pool_connection_timeout ?? null,
+      voice_type: ttsCfg.voice_type || '',
+      tts_speed_ratio: ttsCfg.speed_ratio ?? 1.0,
+      tts_volume_ratio: ttsCfg.volume_ratio ?? 1.0,
+      tts_pitch_ratio: ttsCfg.pitch_ratio ?? 1.0,
+      tts_explicit_dialect: ttsCfg.explicit_dialect || '',
+      tts_enable_pool: ttsCfg.enable_pool ?? true,
+      tts_pool_max_size: ttsCfg.pool_max_size ?? null,
+      tts_pool_min_size: ttsCfg.pool_min_size ?? null,
+      tts_pool_heartbeat_interval: ttsCfg.pool_heartbeat_interval ?? null,
+      tts_pool_idle_timeout: ttsCfg.pool_idle_timeout ?? null,
+      tts_pool_connection_timeout: ttsCfg.pool_connection_timeout ?? null,
       wakeup_text: cfg.wakeup?.text ?? '我在呢',
       wakeup_enable_audio: cfg.wakeup?.enable_audio ?? true,
       wakeup_cache_enabled: cfg.wakeup?.cache_enabled ?? true,
@@ -648,8 +787,29 @@ async function load() {
       wakeup_audio_source: cfg.wakeup?.source ?? 'tts',
       wakeup_play_on_next_round: cfg.wakeup?.play_on_next_round ?? false,
     }
-    asrEngine.value = cfg.asr_provider === 'tencent' ? 'tencent' : 'bytedance'
-    ttsModel.value = cfg.tts_config?.resource_id || 'seed-tts-2.0'
+    asrEngine.value = cfg.asr_provider === 'tencent' ? 'tencent' : 'volcengine'
+    ensureEngineChip(asrEngine.value)
+    // 老设备可能只存了音色没存 resource_id：3.0 音色按音色名回推模型
+    const savedVoice = ttsCfg.voice_type || ''
+    if (ttsCfg.resource_id) {
+      ttsModel.value = ttsCfg.resource_id
+    } else {
+      ttsModel.value = isVoice3(savedVoice) ? 'seed-tts-3.0' : 'seed-tts-2.0'
+    }
+    ttsEngine.value = ttsType
+    llmEngine.value = llmType
+    ensureTtsEngineChip(ttsEngine.value)
+    // 记住已保存的全量分块，供切换引擎时回填
+    savedAsrBlocks.value = asrCfg
+    savedTtsBlocks.value = ttsAll
+    // 非内置引擎的配置整体交给 schema 表单渲染：字段名由插件自己声明，
+    // 前端不认识也不需要认识（腾讯是 app_id/secret_id/secret_key，别家又不同）
+    asrExtra.value = (asrEngine.value === 'volcengine' || asrEngine.value === 'tencent')
+      ? {}
+      : { ...(asrCfg[asrEngine.value] || {}) }
+    ttsExtra.value = ttsEngine.value === 'volcengine'
+      ? {}
+      : { ...(ttsAll[ttsEngine.value] || {}) }
     customPrompt.value = !!form.value.llm_system_prompt
     memoryOn.value = cfg.llm?.memory_enabled === true || cfg.llm?.memory_enabled === undefined
     robotMode.value = cfg.robot_mode === 'true' || cfg.robot_mode === true
@@ -671,17 +831,36 @@ async function load() {
 
 async function loadCloneVoices() {
   if (!props.device?.mac) return
-  const res = await api.cloneVoices(props.device.mac)
-  if (res.status === 200 && res.data?.code === 0) {
-    const voices = res.data.data?.voices || []
-    cloneVoices.value = voices
-      .filter(v => /^(s_|icl_|saturn_|dit_)/i.test(v.speaker_id || v.speaker || ''))
-      .map(v => ({ label: v.speaker_name || v.speaker_id, value: v.speaker_id || v.speaker, tag: '复刻' }))
+  cloneVoiceError.value = ''
+  try {
+    const res = await api.cloneVoices(props.device.mac)
+    if (res.status === 200 && res.data?.code === 0) {
+      const voices = res.data.data?.voices || []
+      cloneVoices.value = voices
+        .filter(v => /^(s_|icl_|saturn_|dit_)/i.test(v.speaker_id || v.speaker || ''))
+        .map(v => ({ label: v.speaker_name || v.speaker_id, value: v.speaker_id || v.speaker, tag: '复刻' }))
+    } else {
+      cloneVoices.value = []
+      cloneVoiceError.value = res.data?.message || '获取复刻音色列表失败'
+    }
+  } catch (e) {
+    cloneVoices.value = []
+    cloneVoiceError.value = e?.message || '获取复刻音色列表失败'
   }
 }
 
 function selectTtsModel(type) {
   ttsModel.value = type
+  // 模型与音色必须匹配：3.0 音色只能配 3.0，1.0/2.0 音色不能用在 3.0 接口上
+  if (type === 'seed-tts-3.0') {
+    if (!isVoice3(form.value.voice_type)) {
+      form.value.voice_type = ttsVoices3[0]?.type || ''
+    }
+  } else if (type !== 'seed-icl-2.0') {
+    if (isVoice3(form.value.voice_type)) {
+      form.value.voice_type = (type === 'seed-tts-2.0' ? ttsVoices2 : ttsVoices1)[0]?.type || ''
+    }
+  }
   if (type === 'seed-icl-2.0') loadCloneVoices()
 }
 
@@ -833,11 +1012,17 @@ async function saveServerUrl() {
 async function save() {
   if (!props.device?.mac || saving.value) return
   saving.value = true
-  const body = {
-    asr_provider: asrEngine.value === 'tencent' ? 'tencent' : 'volcengine',
-    asr_config: asrEngine.value === 'tencent'
-      ? { tencent: { app_id: form.value.tencent_app_id, secret_id: form.value.tencent_secret_id, secret_key: form.value.tencent_secret_key } }
-      : { volcengine: {
+  // ASR 配置块：内置引擎用固定字段；已装插件的新引擎（腾讯/千问/讯飞…）
+  // 直接把 schema 表单里填的值原样提交，前端不预设字段名
+  const asrBlock = asrEngine.value === 'tencent'
+    ? {
+        app_id: form.value.tencent_app_id,
+        secret_id: form.value.tencent_secret_id,
+        secret_key: form.value.tencent_secret_key,
+        ...asrExtra.value,
+      }
+    : asrEngine.value === 'volcengine'
+      ? {
           api_key: form.value.asr_api_key,
           no_speech_timeout: form.value.asr_no_speech_timeout || null,
           silence_timeout: form.value.asr_silence_timeout || null,
@@ -848,33 +1033,54 @@ async function save() {
           pool_heartbeat_interval: form.value.asr_pool_heartbeat_interval || null,
           pool_idle_timeout: form.value.asr_pool_idle_timeout || null,
           pool_connection_timeout: form.value.asr_pool_connection_timeout || null,
-        } },
+          ...asrExtra.value,
+        }
+      : { ...asrExtra.value }
+  // TTS 配置块：火山有专门的模型/音色/连接池 UI，其他引擎全部走 schema 表单
+  const ttsBlock = ttsEngine.value === 'volcengine'
+    ? {
+        api_key: form.value.tts_api_key,
+        resource_id: ttsModel.value,
+        voice_type: form.value.voice_type,
+        speed_ratio: form.value.tts_speed_ratio,
+        volume_ratio: form.value.tts_volume_ratio,
+        pitch_ratio: form.value.tts_pitch_ratio,
+        explicit_dialect: form.value.tts_explicit_dialect || '',
+        enable_pool: form.value.tts_enable_pool,
+        pool_max_size: form.value.tts_pool_max_size || null,
+        pool_min_size: form.value.tts_pool_min_size || null,
+        pool_heartbeat_interval: form.value.tts_pool_heartbeat_interval || null,
+        pool_idle_timeout: form.value.tts_pool_idle_timeout || null,
+        pool_connection_timeout: form.value.tts_pool_connection_timeout || null,
+        volc_openapi: {
+          access_key_id: form.value.volc_ak,
+          secret_access_key: form.value.volc_sk,
+          project_name: form.value.volc_project,
+        },
+        ...ttsExtra.value,
+      }
+    : { ...ttsExtra.value }
+  const body = {
+    asr_provider: asrEngine.value,
+    asr_config: { [asrEngine.value]: asrBlock },
     llm_api_key: form.value.llm_api_key,
     llm_base_url: 'https://api.deepseek.com/v1',
-    llm_type: 'openai',
+    // LLM 凭据按 provider 分块提交，另一家配置不受影响
+    llm_type: llmEngine.value,
+    llm_config: {
+      [llmEngine.value]: {
+        api_key: form.value.llm_api_key,
+        base_url: 'https://api.deepseek.com/v1',
+        model: form.value.llm_model,
+      },
+    },
     llm_model: form.value.llm_model,
     llm_system_prompt: customPrompt.value ? form.value.llm_system_prompt : '',
     memory_enabled: memoryOn.value,
     memory_max_messages: form.value.llm_memory_max || 20,
-    tts_api_key: form.value.tts_api_key,
-    tts_type: 'volcengine',
-    tts_resource_id: ttsModel.value,
-    voice_type: form.value.voice_type,
-    speed_ratio: form.value.tts_speed_ratio,
-    volume_ratio: form.value.tts_volume_ratio,
-    pitch_ratio: form.value.tts_pitch_ratio,
-    explicit_dialect: form.value.tts_explicit_dialect || '',
-    tts_enable_pool: form.value.tts_enable_pool,
-    tts_pool_max_size: form.value.tts_pool_max_size || null,
-    tts_pool_min_size: form.value.tts_pool_min_size || null,
-    tts_pool_heartbeat_interval: form.value.tts_pool_heartbeat_interval || null,
-    tts_pool_idle_timeout: form.value.tts_pool_idle_timeout || null,
-    tts_pool_connection_timeout: form.value.tts_pool_connection_timeout || null,
-    tts_volc_openapi: {
-      access_key_id: form.value.volc_ak,
-      secret_access_key: form.value.volc_sk,
-      project_name: form.value.volc_project,
-    },
+    // TTS 配置按 provider 分块提交：只覆盖当前引擎那一块，另一家的设置不会被抹掉
+    tts_type: ttsEngine.value,
+    tts_config: { [ttsEngine.value]: ttsBlock },
     wakeup_text: form.value.wakeup_text || '我在呢',
     wakeup_enable_audio: form.value.wakeup_enable_audio,
     wakeup_cache_enabled: form.value.wakeup_cache_enabled,
@@ -988,6 +1194,8 @@ async function save() {
 .engine-chip { border: 1px solid var(--glass-border); background: rgba(255,255,255,0.6); color: var(--text-sub); border-radius: 999px; padding: 6px 12px; font-size: 12px; font-weight: 600; cursor: pointer; transition: all 0.2s var(--ease); }
 .engine-chip:hover { border-color: var(--mint); }
 .engine-chip.active { border-color: var(--mint); background: var(--mint-soft); color: var(--mint-deep); animation: chipBreathe 2.5s ease-in-out infinite; }
+/* 对应插件未安装的引擎：仍展示（设备可能已有旧配置），但弱化并提示去商店安装 */
+.engine-chip-dim { opacity: 0.55; border-style: dashed; }
 @keyframes chipBreathe {
   0%, 100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
   50% { box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.1); }

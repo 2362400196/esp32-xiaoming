@@ -134,17 +134,22 @@
       <!-- 右侧：运行日志（外栏保持玻璃浅色，仅日志输出区为黑色终端） -->
       <aside class="pd-console glass card-in">
         <div class="pd-console-head">
-          <span>运行日志</span>
+          <span>运行日志<em class="pd-console-sub">本次窗口</em></span>
           <span class="pd-console-head-right">
             <span v-if="codeEditor.show && codeEditor.slug" class="pd-log-chip">{{ codeEditor.slug }}</span>
             <button class="pd-btn" style="padding:3px 10px;font-size:12px" @click="loadLogs">刷新</button>
+            <button class="pd-btn" style="padding:3px 10px;font-size:12px" :disabled="!canClearLogs"
+                    title="清空服务端日志与本栏显示" @click="clearLogs">清空</button>
           </span>
         </div>
         <div ref="consoleBody" class="pd-console-body">
           <div v-if="!codeEditor.show || !codeEditor.slug" class="pd-console-empty">选择插件后，运行日志会显示在这里</div>
-          <div v-else-if="!logs.length" class="pd-console-empty">暂无日志。插件运行时的错误与 plugin_log() 输出会显示在这里</div>
+          <div v-else-if="!displayLogs.length" class="pd-console-empty">
+            本次窗口暂无日志。<br>
+            只显示打开此窗口之后产生的日志；插件运行时的错误与 plugin_log() 输出会实时出现。
+          </div>
           <div v-else>
-            <div v-for="(e, i) in logs" :key="i" class="pd-log-line" :class="'log-' + e.level">
+            <div v-for="(e, i) in displayLogs" :key="i" class="pd-log-line" :class="'log-' + e.level">
               <span class="pd-log-time">{{ fmtTime(e.time) }}</span>
               <span class="pd-log-msg">{{ e.message }}</span>
             </div>
@@ -178,9 +183,10 @@ import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import CodeEditor from '../CodeEditor.vue'
 import { THEMES } from '../../monaco-setup'
 import EditorMetaDrawer from './EditorMetaDrawer.vue'
-import { api, request } from '../../api'
+import { request } from '../../api'
 import { toast } from '../../composables/useToastBridge'
 import { showConfirm } from '../../composables/useConfirm'
+import { loadSessionLogs, clearSessionLogs } from '../../composables/usePluginLogCursor'
 import {
   customLocalPlugins, isPublished, loadLocalInstalled,
   publishing, uninstallLocal, publishLocalPlugin,
@@ -298,8 +304,9 @@ function buildArgs() {
 }
 
 // 运行结果 → 作为一条日志追加到右侧「运行日志」栏（成功 info / 失败 error）
+// 放在 localNotes 里：后台 3s 刷新只替换服务端日志，不会把它冲掉
 function pushResult(isErr, text) {
-  logs.value.push({
+  localNotes.value.push({
     time: new Date().toISOString().slice(0, 19),
     level: isErr ? 'error' : 'info',
     message: '▶ 运行结果:\n' + text,
@@ -439,8 +446,15 @@ function onSaveShortcut(e) {
 onMounted(() => window.addEventListener('keydown', onSaveShortcut))
 onBeforeUnmount(() => window.removeEventListener('keydown', onSaveShortcut))
 
-// ===== 右侧运行日志（服务端插件日志，3s 自动刷新） =====
-const logs = ref([])
+// ===== 右侧运行日志（只显示「本次窗口」的日志） =====
+// 服务端日志带全局游标 seq：本次页面生命周期内第一次拉取时只记基线不显示历史，
+// 之后只拉基线之后的新日志。基线只存内存 → 关窗口重开即归零（见 usePluginLogCursor）。
+const logs = ref([])        // 服务端日志（本次窗口新增）
+const localNotes = ref([])  // 本页面里「▶ 运行」的结果，不随后台刷新丢失
+// 合并后按时间升序（终端风格：最新在下），本地运行结果不回被埋在最底下
+const displayLogs = computed(() =>
+  [...logs.value, ...localNotes.value].sort((a, b) => String(a.time).localeCompare(String(b.time))))
+const canClearLogs = computed(() => !!(codeEditor.value.show && codeEditor.value.slug))
 let logTimer = null
 
 function fmtTime(ts) {
@@ -451,18 +465,30 @@ function fmtTime(ts) {
 async function loadLogs() {
   const slug = codeEditor.value.show ? codeEditor.value.slug : ''
   if (!slug) { logs.value = []; return }
-  try {
-    const res = await api.pluginLogs(slug, 100, null)
-    logs.value = (res.status === 200 && res.data?.code === 0) ? (res.data.data || []).reverse() : []
-  } catch {
-    logs.value = []
-  }
+  const r = await loadSessionLogs(slug, { limit: 100 })
+  logs.value = r.entries
   scrollConsole()
 }
 
-watch(() => (codeEditor.value.show ? codeEditor.value.slug : ''), () => {
-  loadLogs()
-})
+async function clearLogs() {
+  const slug = codeEditor.value.show ? codeEditor.value.slug : ''
+  if (!slug) return
+  const ok = await clearSessionLogs(slug)
+  if (ok) {
+    logs.value = []
+    localNotes.value = []
+    await loadLogs()  // 重新取基线，之后只显示新日志
+    toast('日志已清空')
+  } else {
+    toast('清空失败')
+  }
+}
+
+watch(() => (codeEditor.value.show ? codeEditor.value.slug : ''), (slug) => {
+  localNotes.value = []   // 切换插件：本地运行结果不跨插件保留
+  logs.value = []
+  if (slug) loadLogs()
+}, { immediate: true })
 
 onMounted(() => {
   logTimer = setInterval(loadLogs, 3000)
@@ -552,6 +578,7 @@ onBeforeUnmount(() => {
 /* ===== 右侧运行日志（外栏浅色玻璃，仅日志输出区黑色终端） ===== */
 .pd-console { padding: 14px; display: flex; flex-direction: column; min-height: 0; }
 .pd-console-head { display: flex; justify-content: space-between; align-items: center; font-size: 13px; font-weight: 600; margin-bottom: 10px; flex-shrink: 0; }
+.pd-console-sub { font-style: normal; font-weight: 400; font-size: 10.5px; margin-left: 6px; padding: 1px 7px; border-radius: 99px; background: var(--bg-tint, #f0f0f0); color: var(--text-sub, #999); }
 .pd-console-head-right { display: flex; align-items: center; gap: 6px; font-weight: 400; }
 .pd-log-chip { font-size: 11px; font-family: monospace; padding: 2px 8px; border-radius: 99px; background: var(--bg-tint, #f0f0f0); color: var(--text-sub, #888); max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pd-console-body {

@@ -4,10 +4,12 @@ import { api } from '../api'
 import { toast } from './useToastBridge'
 import { showConfirm } from './useConfirm'
 import { localInstalled } from './useLocalPlugins'
+import { loadSessionLogs, clearSessionLogs } from './usePluginLogCursor'
 
 export const logView = ref({
   plugin: '',
   level: '',
+  scope: 'session',   // session=只看本次窗口（默认） / all=看全部历史
   entries: [],
   loading: false,
   autoRefresh: false,
@@ -31,20 +33,42 @@ export async function loadLogs() {
   if (!logView.value.plugin) return
   logView.value.loading = true
   try {
-    const res = await api.pluginLogs(logView.value.plugin, 200, logView.value.level || null)
-    if (res.status === 200 && res.data?.code === 0) {
-      // 后端返回最新在前，反转后最新在底部（终端风格）
-      logView.value.entries = (res.data.data || []).reverse()
-      scrollLogToBottom()
+    if (logView.value.scope === 'session') {
+      // 本次窗口：以打开页面时的游标为基线，历史日志不显示
+      const r = await loadSessionLogs(logView.value.plugin, {
+        limit: 200,
+        level: logView.value.level || null,
+      })
+      if (r.ok) {
+        logView.value.entries = r.entries
+        scrollLogToBottom()
+      } else {
+        toast(r.error || '获取日志失败')
+        logView.value.entries = []
+      }
     } else {
-      toast(res.data?.message || '获取日志失败')
-      logView.value.entries = []
+      const res = await api.pluginLogs(logView.value.plugin, 200, logView.value.level || null)
+      if (res.status === 200 && res.data?.code === 0) {
+        // 后端返回最新在前，反转后最新在底部（终端风格）
+        logView.value.entries = (res.data.data || []).reverse()
+        scrollLogToBottom()
+      } else {
+        toast(res.data?.message || '获取日志失败')
+        logView.value.entries = []
+      }
     }
   } catch (e) {
     toast('获取日志异常')
     logView.value.entries = []
   }
   logView.value.loading = false
+}
+
+// 切换「本次窗口 / 全部历史」
+export function setLogScope(scope) {
+  if (logView.value.scope === scope) return
+  logView.value.scope = scope
+  loadLogs()
 }
 
 export async function copyLogs() {
@@ -64,18 +88,18 @@ export async function clearLogs() {
   if (!logView.value.plugin) return
   const ok = await showConfirm({
     title: '清空日志',
-    message: `确定清空「${logView.value.plugin}」的所有运行日志？`,
+    message: `确定清空「${logView.value.plugin}」的所有运行日志？清空后只显示新产生的日志。`,
     confirmText: '清空',
     cancelText: '取消',
     danger: true,
   })
   if (!ok) return
-  const res = await api.clearPluginLogs(logView.value.plugin)
-  if (res.status === 200 && res.data?.code === 0) {
+  const done = await clearSessionLogs(logView.value.plugin)
+  if (done) {
     logView.value.entries = []
     toast('日志已清空')
   } else {
-    toast(res.data?.message || '清空失败')
+    toast('清空失败')
   }
 }
 
