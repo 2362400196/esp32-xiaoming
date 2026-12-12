@@ -20,7 +20,9 @@
 
 - **实时语音对话** — 流式 ASR → LLM → TTS 全链路流水线，边说边识别、边生成边播报，随时打断
 - **越用越懂你** — 自动从对话中提炼长期记忆、用户画像、情绪日记，甚至自己学会新技能（自学习）
-- **一切皆插件** — 天气、音乐、闹钟是插件；ASR/LLM/TTS 也可以是插件。第三方插件跑在独立沙箱进程里，市场一键安装
+- **一切皆插件** — 天气、音乐、闹钟是插件；ASR/LLM/TTS 也可以是插件。第三方插件跑在独立沙箱进程里，配置项自动渲染进 Web 设置页，市场一键安装
+- **设备端应用生态** — 桌面 Launcher：Lua 音乐播放器、在线编程、游戏商店（远程下发游戏包）、天气/壁纸、电子书
+- **蓝牙音箱外放**（实验性）— A2DP Source 直连蓝牙音箱，TTS 从音箱出声（ESP32-S31 共存调度受芯片缺陷影响，详见固件 README）
 - **多端控制** — Web 控制台 + 手机 App + 微信聊天，三个入口管同一台设备
 - **它会主动找你** — AI 自主决定何时找你聊天（每日限次），闹钟到点用任意音色播报，设备离线微信提醒你
 
@@ -40,7 +42,7 @@
 
 | 模块 | 技术栈 | 说明 |
 |---|---|---|
-| [esp-ai-idf-client](esp-ai-idf-client/) | ESP-IDF · C | 设备固件：BLE 配网、离线唤醒、I2S 音频、LVGL 表情屏、OTA |
+| [esp-ai-idf-client](esp-ai-idf-client/) | ESP-IDF · C | 设备固件：BLE 配网、离线唤醒、I2S 音频、LVGL 表情屏、OTA、蓝牙音箱、Lua 应用生态 |
 | [esp-ai-server](esp-ai-server/) | FastAPI · asyncio | 语音后端：4-Worker 流式管线、插件沙箱、记忆/成长系统、多设备管理 |
 | [esp-ai-web](esp-ai-web/) | Vue3 · Vite | 浏览器控制台：设备/技能/插件商店/表情/MCP/开发者工具 |
 | [esp-ai-app](esp-ai-app/) | uni-app | 手机 App（iOS/Android）：BLE 配网、设备控制、商店 |
@@ -83,8 +85,10 @@ JWT 多用户鉴权与设备归属校验、字段级加密存储、Prometheus �
 
 | 板型 | 芯片 | 屏幕 |
 |---|---|---|
+| **WT9932S31-TINY（主力开发板）** | ESP32-S31（16MB Flash · 32MB PSRAM） | 1.54" ST7789 240×240 表情屏 + WS2812 氛围灯，预留摄像头 FPC 扩展 |
 | 面包板（最简） | ESP32-S3 | 无屏幕 |
 | 面包板 + 1.54" LCD | ESP32-S3 | ST7789 240×240 表情屏 |
+| AI-VOX3 | ESP32-S3 | 1.54" 屏（ES8311 音频方案） |
 | ESP32-C3 SuperMini | ESP32-C3 | 无屏幕（ES8311 音频方案） |
 
 **音频方案**：INMP441 数字麦克风 + MAX98357 功放（I2S 直连），或 ES8311 编解码器 + NS4150B。完整接线图见[文档站](vuepress-starter/docs/guide/client/wiring.md)。
@@ -92,8 +96,8 @@ JWT 多用户鉴权与设备归属校验、字段级加密存储、Prometheus �
 ## 快速复刻
 
 ```bash
-# 1. 固件：编译烧录到 ESP32（板型/音频方案 menuconfig 可选）
-cd esp-ai-idf-client        # 详见其 README 与文档站接线图
+# 1. 固件：编译烧录到 ESP32（板型/音频方案 menuconfig 可选，已验证 ESP-IDF v6.1.1）
+cd esp-ai-idf-client        # 详见其 README 与文档站接线图；Windows 可用自带 build.ps1
 
 # 2. 服务端：配好 ASR/LLM/TTS 的 Key 即可跑
 cd esp-ai-server
