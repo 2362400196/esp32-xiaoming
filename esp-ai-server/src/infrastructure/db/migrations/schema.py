@@ -134,6 +134,10 @@ async def init_db() -> None:
         await _ensure_column(conn, "devices", "server_url",
             "ALTER TABLE devices ADD COLUMN server_url VARCHAR(512) NOT NULL DEFAULT ''",
             devices_cols)
+        # llm_config：LLM 配置按 provider 分块（{"openai": {...}}），旧库补列
+        await _ensure_column(conn, "devices", "llm_config",
+            "ALTER TABLE devices ADD COLUMN llm_config JSON NOT NULL DEFAULT '{}'",
+            devices_cols)
         await _ensure_column(conn, "marketplace_plugins", "provides",
             "ALTER TABLE marketplace_plugins ADD COLUMN provides TEXT NOT NULL DEFAULT '[]'",
             marketplace_cols)

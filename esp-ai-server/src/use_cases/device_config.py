@@ -14,6 +14,12 @@ from src.infrastructure.config import get_settings, SID_TTS, SID_CONNECTED, SCRE
 from src.interfaces.tts_gateways import create_tts_gateway, VoiceGenerator
 from src.domain.services import MemoryService
 from src.domain.entities import Conversation, Message
+from src.use_cases.provider_config import (
+    DEFAULT_PROVIDERS,
+    normalize_provider_blocks,
+    resolve_device_service_blocks,
+    select_provider_block,
+)
 from src.use_cases.session_fsm import SessionState
 
 from src.infrastructure.logging import get_logger
@@ -32,7 +38,12 @@ class DeviceConfig:
     llm_type: str | None = None
     tts_type: str | None = None
     asr_config: dict | None = None
+    # TTS 配置：tts_config 为「当前 provider 的扁平块」（兼容既有消费端），
+    # tts_config_blocks 保留全部 provider 的完整配置（{"volcengine": {...}}）。
     tts_config: dict | None = None
+    tts_config_blocks: dict = field(default_factory=dict)
+    # LLM 配置分块：{"openai": {"api_key","base_url","model"}}
+    llm_config_blocks: dict = field(default_factory=dict)
     music_config: dict | None = None
     llm_api_key: str | None = None
     llm_base_url: str | None = None
@@ -70,13 +81,61 @@ class DeviceConfig:
     power_save_dim_sec: str = "30"
     power_save_off_sec: str = "60"
 
+    def __post_init__(self) -> None:
+        """把服务配置归一化为「分块全量 + 当前 provider 扁平投影」。
+
+        DeviceConfig 有三个构造点（load_devices / websocket_handler / xiaozhi），
+        历史上各自手工拼装。只要有一个漏掉「分块 → 扁平」的投影，旧消费端
+        （wake_audio / speaker / alarm_manager 里的 ``tts_config.get("api_key")``）
+        就会拿到 ``{"volcengine": {...}}`` 这个分块字典，取不到 api_key 而静默
+        回退到 .env 默认值。归一化收到这里，任何构造点都不会漏。
+        """
+        tts_provider = self.tts_type or DEFAULT_PROVIDERS["tts"]
+        if self.tts_config_blocks:
+            # 调用方给了全量分块：以它为准，把 tts_config 投影成当前 provider 的块
+            self.tts_config = select_provider_block(
+                self.tts_config_blocks, tts_provider, tts_provider
+            )
+        elif self.tts_config:
+            # 只给了配置本体（可能是旧扁平数据，也可能是分块）：先归一再投影
+            self.tts_config_blocks = normalize_provider_blocks(
+                self.tts_config, tts_provider
+            )
+            self.tts_config = select_provider_block(
+                self.tts_config_blocks, tts_provider, tts_provider
+            )
+        if self.llm_config_blocks is None:
+            self.llm_config_blocks = {}
+
     def get_asr_config(self, provider: str) -> dict:
         if self.asr_config and provider in self.asr_config:
             return self.asr_config[provider]
         return {}
 
-    def get_tts_config(self) -> dict:
-        return self.tts_config or {}
+    def get_tts_config(self, provider: str | None = None) -> dict:
+        """取指定 provider 的 TTS 配置块。
+
+        传 provider 时按块精确取；不传时返回当前生效 provider（tts_type）的块。
+        已分块时切换 provider 不会串味；旧扁平数据会被归到默认 provider 名下。
+        """
+        blocks = self.tts_config_blocks or {}
+        if not blocks:
+            return dict(self.tts_config or {})
+        return select_provider_block(
+            blocks, provider or self.tts_type, DEFAULT_PROVIDERS["tts"]
+        )
+
+    def get_llm_config(self, provider: str | None = None) -> dict:
+        """取指定 provider 的 LLM 凭据（分块优先，旧列兜底）。"""
+        blocks = self.llm_config_blocks or {}
+        blk = select_provider_block(
+            blocks, provider or self.llm_type, DEFAULT_PROVIDERS["llm"]
+        )
+        return {
+            "api_key": blk.get("api_key") or self.llm_api_key or "",
+            "base_url": blk.get("base_url") or self.llm_base_url or "",
+            "model": blk.get("model") or self.llm_model or "",
+        }
 
     def get_effective_tts_config(self, device_id: str = None) -> dict:
         return self.get_tts_config()
@@ -139,6 +198,9 @@ def load_devices() -> DeviceManager:
         llm = raw.get("llm") or {}
         ota = raw.get("ota", {})
 
+        # TTS/LLM 配置：归一化为按 provider 分块，当前 provider 的块投影给旧消费端
+        tts_blocks, tts_current, llm_blocks = resolve_device_service_blocks(raw)
+
         devices[device_id] = DeviceConfig(
             device_id=device_id,
             name=raw.get("name", ""),
@@ -148,7 +210,9 @@ def load_devices() -> DeviceManager:
             llm_type=raw.get("llm_type"),
             tts_type=raw.get("tts_type"),
             asr_config=raw.get("asr_config"),
-            tts_config=raw.get("tts_config"),
+            tts_config=tts_current,
+            tts_config_blocks=tts_blocks,
+            llm_config_blocks=llm_blocks,
             music_config=raw.get("music_config") or raw.get("music"),
             llm_api_key=llm.get("api_key"),
             llm_base_url=llm.get("base_url"),

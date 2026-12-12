@@ -12,5 +12,109 @@
     "asr": [
       "volcengine"
     ]
+  },
+  "config_schema": {
+    "asr": {
+      "volcengine": [
+        {
+          "key": "api_key",
+          "label": "API Key",
+          "type": "password",
+          "secret": true,
+          "required": true,
+          "placeholder": "火山引擎语音识别 API Key",
+          "help": "控制台「语音技术 → 语音识别大模型」里创建的应用 API Key"
+        },
+        {
+          "key": "resource_id",
+          "label": "资源 ID",
+          "type": "text",
+          "placeholder": "volc.bigasr.sauc.duration",
+          "help": "留空使用服务端默认；按时长/并发计费的资源 ID 不同"
+        },
+        {
+          "key": "no_speech_timeout",
+          "label": "无人说话超时（秒）",
+          "type": "number",
+          "min": 1,
+          "max": 120,
+          "placeholder": "5（留空用全局默认）",
+          "group": "超时与连接池",
+          "help": "ASR 启动后无识别结果时退出"
+        },
+        {
+          "key": "silence_timeout",
+          "label": "说话后静默超时（秒）",
+          "type": "number",
+          "min": 1,
+          "max": 30,
+          "placeholder": "2（留空用全局默认）",
+          "group": "超时与连接池",
+          "help": "用户说完话后静默多久进入 LLM"
+        },
+        {
+          "key": "max_concurrency",
+          "label": "最大并发数",
+          "type": "number",
+          "min": 1,
+          "max": 500,
+          "placeholder": "100（留空用全局默认）",
+          "group": "超时与连接池"
+        },
+        {
+          "key": "enable_pool",
+          "label": "启用连接池",
+          "type": "toggle",
+          "default": true,
+          "group": "超时与连接池",
+          "help": "复用 ASR WebSocket 连接，降低首字延迟"
+        },
+        {
+          "key": "pool_max_size",
+          "label": "池最大连接数",
+          "type": "number",
+          "min": 1,
+          "max": 500,
+          "placeholder": "100",
+          "group": "超时与连接池"
+        },
+        {
+          "key": "pool_min_size",
+          "label": "池最小连接数",
+          "type": "number",
+          "min": 0,
+          "max": 100,
+          "placeholder": "2",
+          "group": "超时与连接池"
+        },
+        {
+          "key": "pool_heartbeat_interval",
+          "label": "心跳间隔（秒）",
+          "type": "number",
+          "min": 5,
+          "max": 300,
+          "placeholder": "30",
+          "group": "超时与连接池"
+        },
+        {
+          "key": "pool_idle_timeout",
+          "label": "空闲超时（秒）",
+          "type": "number",
+          "min": 10,
+          "max": 3600,
+          "placeholder": "300",
+          "group": "超时与连接池"
+        },
+        {
+          "key": "pool_connection_timeout",
+          "label": "连接超时（秒）",
+          "type": "number",
+          "min": 1,
+          "max": 60,
+          "placeholder": "15",
+          "group": "超时与连接池"
+        }
+      ]
+    }
   }
 }

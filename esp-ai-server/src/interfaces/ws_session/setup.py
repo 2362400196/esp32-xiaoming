@@ -14,9 +14,9 @@ from src.interfaces.llm_gateways import create_llm_gateway
 from src.interfaces.plugin_gateways import (
     create_plugin_asr_gateway,
     create_plugin_llm_gateway,
-    create_plugin_tts_gateway,
 )
-from src.interfaces.tts_gateways import VoiceGenerator, create_tts_gateway
+from src.interfaces.tts_factory import build_tts_route
+from src.interfaces.tts_gateways import VoiceGenerator
 from src.use_cases.session import Session
 from src.use_cases.session_fsm import SessionFSM, WSChannel
 from src.use_cases.tools_system import PerUserToolManager, _shared_tool_manager
@@ -196,23 +196,46 @@ class SetupMixin:
 
         asr_client = None
         try:
-            # 优先尝试 ASR 服务插件
-            asr_plugin_config = {}
+            # ASR provider 决定用哪个插件（volcengine / tencent …）。
+            # 多用户模式取设备配置，单用户模式取 .env 的 ASR_PROVIDER。
             if is_multi_mode and user_config and user_config.asr_provider:
-                user_asr_cfg = user_config.get_asr_config(user_config.asr_provider) or {}
-                asr_plugin_config = {
+                asr_provider = user_config.asr_provider
+            else:
+                asr_provider = settings.asr.provider or "volcengine"
+            asr_plugin_config = {"provider": asr_provider}
+            if is_multi_mode and user_config and user_config.asr_provider:
+                user_asr_cfg = user_config.get_asr_config(asr_provider) or {}
+                asr_plugin_config.update({
                     "api_key": user_asr_cfg.get("api_key", ""),
                     "resource_id": user_asr_cfg.get("resource_id", "volc.bigasr.sauc.duration"),
-                    "model": user_asr_cfg.get("model_name", "bigmodel"),
+                    "model_name": user_asr_cfg.get("model_name", "bigmodel"),
+                    # 腾讯云：AppID + SecretID/SecretKey 签名鉴权
                     "app_id": user_asr_cfg.get("app_id", ""),
-                }
+                    "secret_id": user_asr_cfg.get("secret_id", ""),
+                    "secret_key": user_asr_cfg.get("secret_key", ""),
+                    "engine_model_type": user_asr_cfg.get("engine_model_type", "16k_zh"),
+                })
             else:
-                asr_plugin_config = {
+                asr_plugin_config.update({
                     "api_key": settings.asr.volcengine_api_key,
                     "resource_id": settings.asr.volcengine_resource_id,
-                    "model": settings.asr.volcengine_model,
-                }
-            asr_client = create_plugin_asr_gateway(config=asr_plugin_config)
+                    "model_name": settings.asr.volcengine_model,
+                    "app_id": settings.asr.tencent_app_id,
+                    "secret_id": settings.asr.tencent_secret_id,
+                    "secret_key": settings.asr.tencent_secret_key,
+                    "engine_model_type": settings.asr.tencent_engine,
+                })
+            # 设备插件白名单决定"可选服务插件是否已安装"：
+            # 未安装的第三方 ASR 插件即使已注册 provider，也不能接手本设备的识别，
+            # 否则用户只是把 asr_provider 写成 tencent、却没装插件时，会拿空凭据
+            # 去调插件而静默失败。传 None 表示单用户/无配置场景不校验。
+            _enabled_for_service = (
+                getattr(user_config, "enabled_plugins", None) if user_config else None
+            )
+            asr_client = create_plugin_asr_gateway(
+                config=asr_plugin_config,
+                enabled_plugins=_enabled_for_service,
+            )
             if asr_client is None:
                 # 回退到传统网关
                 if is_multi_mode and user_config and user_config.asr_provider:
@@ -262,29 +285,44 @@ class SetupMixin:
         llm_processor = None
         try:
             # 优先尝试 LLM 服务插件
-            llm_plugin_config = {}
-            if is_multi_mode and user_config and user_config.llm_api_key:
-                llm_plugin_config = {
-                    "api_key": user_config.llm_api_key,
-                    "base_url": user_config.llm_base_url or "",
-                    "model": user_config.llm_model or "",
+            # provider 决定调哪个 LLM 插件：设备级 llm_type 优先，其次 .env 的 LLM_PROVIDER
+            llm_provider = (
+                (getattr(user_config, "llm_type", "") if user_config else "")
+                or settings.llm.provider
+                or "openai"
+            )
+            _enabled_for_service = (
+                getattr(user_config, "enabled_plugins", None) if user_config else None
+            )
+            llm_plugin_config = {"provider": llm_provider}
+            # 凭据按 provider 从分块配置里取（切到别的 provider 不会读到上一家的 Key）
+            _llm_creds = user_config.get_llm_config(llm_provider) if user_config else {}
+            if is_multi_mode and user_config and _llm_creds.get("api_key"):
+                llm_plugin_config.update({
+                    "api_key": _llm_creds["api_key"],
+                    "base_url": _llm_creds.get("base_url") or "",
+                    "model": _llm_creds.get("model") or "",
                     "system_prompt": user_config.llm_system_prompt or "",
-                }
+                })
             else:
-                llm_plugin_config = {
+                llm_plugin_config.update({
                     "api_key": settings.llm.api_key,
                     "base_url": settings.llm.base_url,
                     "model": settings.llm.model,
                     "system_prompt": settings.llm.system_prompt,
-                }
-            llm_processor = create_plugin_llm_gateway(config=llm_plugin_config, tool_manager=tool_mgr)
+                })
+            llm_processor = create_plugin_llm_gateway(
+                config=llm_plugin_config,
+                tool_manager=tool_mgr,
+                enabled_plugins=_enabled_for_service,
+            )
             if llm_processor is None:
                 # 回退到传统网关
-                if is_multi_mode and user_config and user_config.llm_api_key:
+                if is_multi_mode and user_config and _llm_creds.get("api_key"):
                     llm_config = {
-                        "api_key": user_config.llm_api_key,
-                        "base_url": user_config.llm_base_url or "",
-                        "model": user_config.llm_model or "",
+                        "api_key": _llm_creds["api_key"],
+                        "base_url": _llm_creds.get("base_url") or "",
+                        "model": _llm_creds.get("model") or "",
                         "system_prompt": user_config.llm_system_prompt or "",
                     }
                     logger.info(f"[WS] LLM using user_config: api_key={'***' + llm_config['api_key'][-4:] if llm_config['api_key'] else 'EMPTY'}, model={llm_config['model']}")
@@ -308,76 +346,25 @@ class SetupMixin:
         # 设备协议可能要求不同的 TTS 输出格式（小智需要 PCM16/16k → Opus）
         _tts_audio_format = getattr(self, "tts_audio_format", "mp3") or "mp3"
         try:
-            # 优先尝试 TTS 服务插件
-            tts_plugin_config = {}
-            if is_multi_mode and user_config and user_config.tts_config:
-                user_tts_cfg = user_config.tts_config
-                tts_plugin_config = {
-                    "api_key": user_tts_cfg.get("api_key", ""),
-                    "resource_id": user_tts_cfg.get("resource_id", ""),
-                    "voice_type": user_tts_cfg.get("voice_type", ""),
-                    "sample_rate": self.spk_sample_rate or settings.tts.sample_rate or 24000,
-                        "audio_format": _tts_audio_format,
-                    "speed_ratio": user_tts_cfg.get("speed_ratio", 1.0),
-                    "volume_ratio": user_tts_cfg.get("volume_ratio", 1.0),
-                    "pitch_ratio": user_tts_cfg.get("pitch_ratio", 1.0),
-                }
-            else:
-                tts_plugin_config = {
-                    "api_key": settings.tts.api_key,
-                    "resource_id": settings.tts.resource_id or "",
-                    "voice_type": settings.tts.voice_type or "BV001_streaming",
-                    "sample_rate": self.spk_sample_rate or settings.tts.sample_rate or 24000,
-                        "audio_format": _tts_audio_format,
-                    "speed_ratio": settings.tts.speed_ratio or 1.0,
-                    "volume_ratio": settings.tts.volume_ratio or 1.0,
-                    "pitch_ratio": settings.tts.pitch_ratio or 1.0,
-                }
-            tts_processor = create_plugin_tts_gateway(config=tts_plugin_config)
-            if tts_processor is not None and _tts_audio_format != "mp3":
-                # 插件 TTS 网关目前固定输出 MP3；设备要求 PCM 等格式时使用内置网关
+            # 装配统一走 tts_factory：设备 provider → 取该 provider 的配置块 →
+            # 插件优先 → 内置回退。唤醒音频、闹钟播报用的是同一条路由，
+            # 两处各写一份装配逻辑必然会漂移（凭据字段还会被写死成火山的）。
+            tts_route = build_tts_route(
+                user_config,
+                sample_rate=self.spk_sample_rate or None,
+                audio_format=_tts_audio_format,
+                purpose="对话",
+            )
+            if tts_route is not None:
+                tts_processor = tts_route.gateway
                 logger.info(
-                    f"[WS] 设备要求 TTS 输出 {_tts_audio_format}，跳过插件网关，使用内置网关"
+                    f"[WS] 使用{'TTS 插件' if tts_route.is_plugin else '内置 TTS'}网关"
+                    f"（provider={tts_route.provider}）"
                 )
-                tts_processor = None
-            if tts_processor is None:
-                # 回退到传统网关
-                if is_multi_mode and user_config and user_config.tts_config:
-                    user_tts_cfg = user_config.tts_config
-                    tts_config = {
-                        "api_key": user_tts_cfg.get("api_key", ""),
-                        "resource_id": user_tts_cfg.get("resource_id", ""),
-                        "voice_type": user_tts_cfg.get("voice_type", ""),
-                        "sample_rate": self.spk_sample_rate or settings.tts.sample_rate or 24000,
-                        "audio_format": _tts_audio_format,
-                        "speed_ratio": user_tts_cfg.get("speed_ratio", 1.0),
-                        "volume_ratio": user_tts_cfg.get("volume_ratio", 1.0),
-                        "pitch_ratio": user_tts_cfg.get("pitch_ratio", 1.0),
-                        "explicit_dialect": user_tts_cfg.get("explicit_dialect", ""),
-                        "enable_pool": user_tts_cfg.get("enable_pool", settings.tts.enable_pool),
-                        # 设备级 TTS 连接池参数（回退全局）
-                        "pool_max_size": user_tts_cfg.get("pool_max_size"),
-                        "pool_min_size": user_tts_cfg.get("pool_min_size"),
-                        "pool_heartbeat_interval": user_tts_cfg.get("pool_heartbeat_interval"),
-                        "pool_idle_timeout": user_tts_cfg.get("pool_idle_timeout"),
-                        "pool_connection_timeout": user_tts_cfg.get("pool_connection_timeout"),
-                    }
-                else:
-                    tts_config = {
-                        "api_key": settings.tts.api_key,
-                        "resource_id": settings.tts.resource_id or "",
-                        "voice_type": settings.tts.voice_type or "BV001_streaming",
-                        "sample_rate": self.spk_sample_rate or settings.tts.sample_rate or 24000,
-                        "audio_format": _tts_audio_format,
-                        "speed_ratio": settings.tts.speed_ratio or 1.0,
-                        "volume_ratio": settings.tts.volume_ratio or 1.0,
-                        "pitch_ratio": settings.tts.pitch_ratio or 1.0,
-                        "explicit_dialect": settings.tts.explicit_dialect or "",
-                        "enable_pool": settings.tts.enable_pool,
-                    }
-                tts_processor = create_tts_gateway(config=tts_config)
             else:
-                logger.info("[WS] 使用 TTS 插件网关")
+                logger.error(
+                    "[WS] 该 provider 既无 TTS 插件也无内置网关，本次会话将无语音输出"
+                )
         except Exception as e:
             logger.warning(f"[WS] TTS processor initialization failed: {e}")
             tts_processor = None
@@ -395,7 +382,17 @@ class SetupMixin:
                 from src.infrastructure.db.repositories.ltm_repository import SqlLongTermMemoryRepository
                 from src.use_cases.memory import LongTermMemoryServiceImpl
                 _ltm_repo = SqlLongTermMemoryRepository()
-                _ltm = LongTermMemoryServiceImpl(repository=_ltm_repo)
+                _llm_cfg = getattr(settings, "llm", None)
+                _ltm = LongTermMemoryServiceImpl(
+                    repository=_ltm_repo,
+                    scan_limit=getattr(_llm_cfg, "memory_ltm_scan_limit", 50) or 50,
+                    catalog_labels=getattr(_llm_cfg, "memory_ltm_catalog_labels", 20) or 20,
+                    inject_limit=getattr(_llm_cfg, "memory_ltm_inject_limit", 3) or 3,
+                    recall_limit=getattr(_llm_cfg, "memory_ltm_recall_limit", 8) or 8,
+                    recency_half_life_days=getattr(
+                        _llm_cfg, "memory_ltm_recency_half_life_days", 14.0
+                    ) or 14.0,
+                )
             except Exception as e:
                 logger.debug(f"[WS] 长期记忆服务初始化失败: {e}")
             return _ltm

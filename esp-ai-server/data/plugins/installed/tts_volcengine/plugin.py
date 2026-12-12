@@ -1,7 +1,9 @@
 """火山引擎 TTS 服务插件。
 
-使用 WebSocket SDK 连接火山引擎 TTS 服务（V3 双向流式协议），实现流式语音合成。
-插件开发者只需关注协议拼装和解析，SDK 封装了 WebSocket 连接管理。
+支持两个协议版本：
+
+**语音合成大模型 2.0 / 1.0（默认）**
+使用 WebSocket 连接火山引擎 TTS 服务（V3 双向流式协议），实现流式语音合成。
 
 V3 协议帧格式：
   - 4 字节头部（version/header_size/type/flag/serialization/compression）
@@ -11,30 +13,76 @@ V3 协议帧格式：
   - 4 字节 sequence（PositiveSeq 标志）
   - 4 字节 payload 大小 + payload 数据
 
+**语音合成大模型 3.0（seed-tts-3.0 / doubao-seed-tts-3.0 / 3.0 音色）**
+走独立的 HTTP 单向流式接口，一次性提交完整文本，服务端按 JSONL 返回：
+  POST https://voice.cn-beijing.volces.com/api/v3/text-to-speech/{voice_id}/streaming
+  {"event":"ready"} / {"event":"audio","audio":"<base64>"}
+  / {"event":"alignment","words":[{word,startTime,endTime}]} / {"event":"final",...}
+语音只取决于音色：3.0 音色命名形如 multi_female_tuanzi_v3_uranus_bigtts。
+
 实现参考：
-  1. tts_start_synthesis: 连接 WS，发送 FullClientRequest 帧，返回 syn_id
-  2. tts_get_audio: 从 WS 接收 AudioOnlyServer 帧，返回 base64 编码的音频
-  3. tts_end_synthesis: 发送 FinishConnection 帧，关闭 WS
+  1. tts_start_synthesis: 建立连接（2.0 用 WS，3.0 用 HTTP 流），返回 syn_id
+  2. tts_get_audio: 取下一段音频（3.0 的 base64 直接透传）
+  3. tts_end_synthesis: 结束合成并释放资源
 """
 
 from __future__ import annotations
 
+import base64
 import io
 import json
+import math
+import os
 import struct
 import time
 import uuid
 
 from src.use_cases.tools_system import tool
-from src.use_cases._plugin_helpers import ws_connect, ws_send, ws_recv, ws_close, json_dumps
+from src.use_cases._plugin_helpers import (
+    ws_connect,
+    ws_send,
+    ws_recv,
+    ws_close,
+    json_dumps,
+    http_stream_open,
+    http_stream_read,
+    http_stream_close,
+)
 
 import logging
 logger = logging.getLogger("plugin.tts_volcengine")
 
-# 火山引擎 TTS V3 协议地址
+# 火山引擎 TTS V3 协议地址（语音合成大模型 2.0 / 1.0）
 TTS_URL = "wss://openspeech.bytedance.com/api/v3/tts/unidirectional/stream"
 
-# 会话缓存：syn_id → {"ws_id": str, "done": bool, "buffer": list}
+# 语音合成大模型 3.0（Seed TTS 3.0）HTTP 单向流式接口
+TTS3_MODEL_ID = "doubao-seed-tts-3.0"
+TTS3_RESOURCE_ID = "seed-tts-3.0"
+TTS3_BASE_URL = (os.getenv("TTS3_BASE_URL") or "").strip() or "https://voice.cn-beijing.volces.com"
+_TTS3_RESOURCE_PREFIXES = ("seed-tts-3", "doubao-seed-tts-3", "seed-icl-3")
+
+# 3.0 方言 -> language_code
+TTS3_DIALECT_LANGUAGE_CODES = {
+    "beijing": "zh-CN-x-beijing",
+    "changsha": "zh-CN-x-changsha",
+    "dongbei": "zh-CN-x-dongbei",
+    "henan": "zh-CN-x-henan",
+    "hubei": "zh-CN-x-hubei",
+    "kejia": "zh-CN-x-kejia",
+    "minnan": "zh-CN-x-minnan",
+    "nanchang": "zh-CN-x-nanchang",
+    "nanjing": "zh-CN-x-nanjing",
+    "shaanxi": "zh-CN-x-shaanxi",
+    "shandong": "zh-CN-x-shandong",
+    "shanghai": "zh-CN-x-shanghai",
+    "sichuan": "zh-CN-x-sichuan",
+    "taiwan": "zh-CN-x-taiwan",
+    "tangshan": "zh-CN-x-tangshan",
+    "tianjin": "zh-CN-x-tianjin",
+    "yue": "yue",
+}
+
+# 会话缓存：syn_id → 会话状态
 _sessions: dict[str, dict] = {}
 
 # ── 协议常量 ────────────────────────────────────────────────
@@ -221,6 +269,223 @@ def _parse_subtitle_payload(payload: bytes, session: dict) -> list | None:
     return out
 
 
+# ── 语音合成大模型 3.0（HTTP JSONL 单向流式） ───────────────────
+
+def _is_tts3(cfg: dict) -> bool:
+    """判断本次合成是否走 3.0 接口。
+
+    resource_id 显式指定 3.x，或音色本身是 3.0 音色（``_v3_``）都算 3.0；
+    3.0 音色无法在 2.0 接口上合成，所以音色优先于残留的旧 resource_id。
+    """
+    rid = str(cfg.get("resource_id") or "").strip().lower()
+    if rid.startswith(_TTS3_RESOURCE_PREFIXES):
+        return True
+    return "_v3_" in str(cfg.get("voice_type") or "").lower()
+
+
+def _urlquote(value: str) -> str:
+    """等价于 ``urllib.parse.quote(value, safe='')``。
+
+    沙箱子进程的 import 钩子只放行白名单顶层模块，``import urllib.parse`` 会
+    直接抛 "import halted"，因此这里手写百分号编码：ASCII 字母数字与
+    ``-_.~`` 原样保留，其余按 UTF-8 字节转 ``%XX``（音色 ID 只含 ASCII，
+    行为与标准库完全一致）。
+    """
+    safe_chars = "-_.~"
+    out = []
+    for ch in value:
+        if ch.isascii() and (ch.isalnum() or ch in safe_chars):
+            out.append(ch)
+        else:
+            out.extend(f"%{b:02X}" for b in ch.encode("utf-8"))
+    return "".join(out)
+
+
+def _tts3_url(cfg: dict, voice_id: str) -> str:
+    base = str(cfg.get("base_url") or TTS3_BASE_URL).rstrip("/")
+    return f"{base}/api/v3/text-to-speech/{_urlquote(voice_id)}/streaming"
+
+
+def _tts3_language_code(cfg: dict) -> str:
+    code = str(cfg.get("language_code") or "").strip()
+    if code:
+        return code
+    dialect = str(cfg.get("explicit_dialect") or "").strip().lower()
+    return TTS3_DIALECT_LANGUAGE_CODES.get(dialect, "")
+
+
+def _ratio_to_semitones(ratio: float) -> int:
+    """2.0 的音调倍率（0.5~2.0）折算成 3.0 的整数半音（-12~12）。"""
+    try:
+        if ratio <= 0:
+            return 0
+        semitones = int(round(12 * math.log2(ratio)))
+    except (TypeError, ValueError):
+        return 0
+    return max(-12, min(12, semitones))
+
+
+def _build_tts3_payload(cfg: dict, text: str) -> dict:
+    """构造 3.0 合成请求体。"""
+    fmt = str(cfg.get("audio_format") or "mp3").lower()
+    if fmt not in ("mp3", "pcm", "ogg_opus"):
+        fmt = "mp3"
+    try:
+        sample_rate = int(cfg.get("sample_rate") or 24000)
+    except (TypeError, ValueError):
+        sample_rate = 24000
+    if fmt == "ogg_opus":
+        sample_rate = 48000
+
+    output_format = {"format": fmt, "sample_rate": sample_rate}
+    if fmt in ("mp3", "ogg_opus"):
+        output_format["bit_rate"] = int(cfg.get("bit_rate") or 64000)
+
+    payload = {
+        "text": text,
+        "model_id": cfg.get("model_id") or TTS3_MODEL_ID,
+        "output_format": output_format,
+    }
+
+    voice_settings = {}
+    try:
+        speed = float(cfg.get("speed_ratio") or 1.0)
+    except (TypeError, ValueError):
+        speed = 1.0
+    if abs(speed - 1.0) > 1e-3:
+        voice_settings["speed"] = round(speed, 2)
+    try:
+        volume = float(cfg.get("volume_ratio") or 1.0)
+    except (TypeError, ValueError):
+        volume = 1.0
+    if abs(volume - 1.0) > 1e-3:
+        voice_settings["volume"] = round(volume, 2)
+    try:
+        pitch_ratio = float(cfg.get("pitch_ratio") or 1.0)
+    except (TypeError, ValueError):
+        pitch_ratio = 1.0
+    if abs(pitch_ratio - 1.0) > 1e-3:
+        voice_settings["pitch"] = _ratio_to_semitones(pitch_ratio)
+    if voice_settings:
+        payload["voice_settings"] = voice_settings
+
+    language_code = _tts3_language_code(cfg)
+    if language_code:
+        payload["language_code"] = language_code
+    if cfg.get("enable_subtitle", True):
+        payload["enable_subtitle"] = True
+    return payload
+
+
+def _parse_tts3_words(obj: dict) -> list:
+    """解析 3.0 alignment 事件（时间单位秒）为统一字级时间戳。"""
+    out = []
+    for w in obj.get("words") or []:
+        try:
+            start_ms = int(float(w.get("startTime", 0)) * 1000)
+            end_ms = int(float(w.get("endTime", 0)) * 1000)
+        except (TypeError, ValueError):
+            continue
+        out.append({"word": w.get("word", ""), "start_ms": start_ms, "end_ms": end_ms})
+    return out
+
+
+def _tts3_error(obj: dict) -> str:
+    err = obj.get("error")
+    if isinstance(err, dict):
+        code = err.get("code") or err.get("error_code") or ""
+        message = err.get("message") or err.get("msg") or ""
+        return f"{code} {message}".strip() or json.dumps(err, ensure_ascii=False)[:200]
+    if err:
+        return str(err)[:200]
+    return json.dumps(obj, ensure_ascii=False)[:200]
+
+
+async def _start_tts3(text: str, cfg: dict) -> dict:
+    """3.0：发起一次 HTTP 流式合成请求，把流句柄存进会话。"""
+    api_key = cfg.get("api_key", "")
+    voice_id = cfg.get("voice_type", "")
+    if not voice_id:
+        return {"syn_id": "", "error": "3.0 合成必须配置音色（voice_type）"}
+
+    headers = {
+        "X-Api-Key": api_key,
+        "Content-Type": "application/json",
+        "X-Request-Id": str(uuid.uuid4()),
+    }
+    payload = _build_tts3_payload(cfg, text)
+    stream_id, err = await http_stream_open(
+        "POST",
+        _tts3_url(cfg, voice_id),
+        headers=headers,
+        content=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        timeout=30.0,
+    )
+    if err:
+        return {"syn_id": "", "error": f"3.0 流式请求失败: {err}"}
+
+    syn_id = uuid.uuid4().hex[:8]
+    _sessions[syn_id] = {"kind": "tts3", "stream_id": stream_id, "done": False}
+    logger.info(f"[TTS3] 开始合成 syn_id={syn_id} voice={voice_id} 文本长度={len(text)}")
+    return {"syn_id": syn_id, "error": None}
+
+
+async def _get_audio_tts3(session: dict) -> dict:
+    """3.0：读取一行 JSONL 事件并映射成统一返回结构。"""
+    if session.get("done"):
+        return {"audio_base64": "", "done": True, "error": None}
+
+    line, err = await http_stream_read(session["stream_id"], timeout=0.5)
+    if err:
+        session["done"] = True
+        message = str(err)
+        # 流已读完/过期：属正常收尾，不当作错误
+        if "stream not found" in message or "stream expired" in message:
+            return {"audio_base64": "", "done": True, "error": None}
+        return {"audio_base64": "", "done": True, "error": f"接收失败: {message}"}
+    if line is None:
+        return {"audio_base64": "", "done": False, "error": None}
+
+    line = line.strip()
+    if not line:
+        return {"audio_base64": "", "done": False, "error": None}
+    try:
+        obj = json.loads(line)
+    except json.JSONDecodeError:
+        logger.debug(f"[TTS3] 跳过非法 JSONL 行: {line[:120]}")
+        return {"audio_base64": "", "done": False, "error": None}
+
+    event = obj.get("event")
+    if event == "audio":
+        # 3.0 的音频本身就是 base64，直接透传，避免二次编解码
+        return {"audio_base64": obj.get("audio") or "", "done": False, "error": None}
+    if event == "alignment":
+        words = _parse_tts3_words(obj)
+        if words:
+            return {"audio_base64": "", "subtitle": words, "done": False, "error": None}
+        return {"audio_base64": "", "done": False, "error": None}
+    if event == "final":
+        reason = obj.get("reason") or ""
+        if reason == "TTS_STREAM_FINAL_REASON_FLUSHED":
+            # 批次结束，同一连接后续还有音频
+            return {"audio_base64": "", "done": False, "error": None}
+        session["done"] = True
+        try:
+            await http_stream_close(session["stream_id"])
+        except Exception:
+            pass
+        return {"audio_base64": "", "done": True, "error": None}
+    if event == "error":
+        session["done"] = True
+        try:
+            await http_stream_close(session["stream_id"])
+        except Exception:
+            pass
+        return {"audio_base64": "", "done": True, "error": f"合成失败: {_tts3_error(obj)}"}
+    # ready 及其它事件：无音频产出，继续读
+    return {"audio_base64": "", "done": False, "error": None}
+
+
 @tool(cache=False)
 async def tts_volcengine_start_synthesis(text: str, config: dict | None = None,
                                          tool_manager=None) -> dict:
@@ -239,6 +504,10 @@ async def tts_volcengine_start_synthesis(text: str, config: dict | None = None,
 
     if not api_key:
         return {"syn_id": "", "error": "api_key 未配置"}
+
+    # 语音合成大模型 3.0：走 HTTP JSONL 单向流式接口
+    if _is_tts3(cfg):
+        return await _start_tts3(text, cfg)
 
     headers = {
         "X-Api-Key": api_key,
@@ -293,11 +562,13 @@ async def tts_volcengine_get_audio(syn_id: str, tool_manager=None) -> dict:
     Returns:
         {"audio_base64": str, "done": bool, "error": str|null}
     """
-    import base64
-
     session = _sessions.get(syn_id)
     if not session:
         return {"audio_base64": "", "done": True, "error": "session not found"}
+
+    if session.get("kind") == "tts3":
+        # 会话保留到 end_synthesis 统一收尾（调用方一定会调 end_synthesis）
+        return await _get_audio_tts3(session)
 
     # 优先从缓冲区取
     if session["buffer"]:
@@ -390,6 +661,13 @@ async def tts_volcengine_end_synthesis(syn_id: str, tool_manager=None) -> dict:
     """
     session = _sessions.pop(syn_id, None)
     if session:
+        if session.get("kind") == "tts3":
+            # 3.0：关闭 HTTP 流（上下文管理器未结束时响应会被中断读取）
+            try:
+                await http_stream_close(session["stream_id"])
+            except Exception:
+                pass
+            return {}
         try:
             await ws_close(session["ws_id"], discard=not session.get("done", False))
         except Exception:

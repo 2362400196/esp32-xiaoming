@@ -152,6 +152,42 @@ def get_service_providers(service_type: str) -> list[str]:
     return list(providers.keys()) if providers else []
 
 
+# 设置页展示用的 provider 短名（芯片/下拉）。取不到的 provider 回退插件名。
+_SERVICE_PROVIDER_LABELS: dict[str, dict[str, str]] = {
+    "asr": {"volcengine": "字节跳动", "tencent": "腾讯云"},
+    "llm": {"openai": "OpenAI", "deepseek": "DeepSeek"},
+    "tts": {"volcengine": "火山引擎"},
+}
+
+
+def get_service_provider_items(service_type: str) -> list[dict]:
+    """列出某服务类型下所有已注册 provider 的插件信息。
+
+    ``installed`` 由调用方按设备插件白名单补充（系统插件随服务器提供，
+    恒视为已安装）；这里只描述"谁提供了这个 provider"。
+
+    ``config_schema`` 是该 provider 要填哪些配置项（设置页据此渲染表单）：
+    插件 manifest 里声明优先，未声明则回落到内置 schema。
+    """
+    from src.use_cases.provider_schemas import get_builtin_schema
+
+    labels = _SERVICE_PROVIDER_LABELS.get(service_type, {})
+    items: list[dict] = []
+    for provider, plugin_name in sorted(_service_registry.get(service_type, {}).items()):
+        meta = _plugin_meta.get(plugin_name, {})
+        declared = (meta.get("config_schema") or {}).get(service_type, {}).get(provider)
+        items.append({
+            "provider": provider,
+            "plugin": plugin_name,
+            "label": labels.get(provider) or meta.get("name") or provider,
+            "system": is_system_plugin(plugin_name),
+            "optional": is_optional_plugin(plugin_name),
+            "config_schema": declared if declared else get_builtin_schema(service_type, provider),
+            "config_schema_source": "plugin" if declared else "builtin",
+        })
+    return items
+
+
 def has_service_plugin(service_type: str) -> bool:
     """检查是否有某类型的服务插件已注册。"""
     return service_type in _service_registry and bool(_service_registry[service_type])
@@ -403,7 +439,14 @@ def _record_meta(plugin_name: str, plugin_dir: Path) -> None:
         _plugin_meta[plugin_name] = {}
         _plugin_version[plugin_name] = "1.0.0"
         _plugin_optional[plugin_name] = False
-    _plugin_source[plugin_name] = "installed" if (INSTALLED_PLUGINS_DIR / plugin_name).is_dir() else "built-in"
+    # 以 plugin.py 是否存在判定来源（与 _resolve_plugin_dir 一致）：
+    # 残留的空目录（卸载中断、手工挪走代码）不该把内置插件误标成 installed，
+    # 否则商店会把内置可选插件当成"用户安装"并走删除目录的卸载路径。
+    _plugin_source[plugin_name] = (
+        "installed"
+        if (INSTALLED_PLUGINS_DIR / plugin_name / "plugin.py").is_file()
+        else "built-in"
+    )
     _plugin_module_names[plugin_name] = (
         f"esp_ai_installed_plugin_{plugin_name}"
         if _plugin_source[plugin_name] == "installed"

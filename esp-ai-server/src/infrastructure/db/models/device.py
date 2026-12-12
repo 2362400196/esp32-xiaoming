@@ -43,8 +43,10 @@ class DeviceModel(Base, TimestampMixin):
     tts_type: Mapped[str] = mapped_column(String(32), default="")
 
     # 嵌套配置（JSON 列）
+    # 按 provider 分块：{"volcengine": {...}, "tencent": {...}}，切换 provider 不互相覆盖
     asr_config: Mapped[dict] = mapped_column(JSON, default=dict)
     tts_config: Mapped[dict] = mapped_column(JSON, default=dict)
+    llm_config: Mapped[dict] = mapped_column(JSON, default=dict)
     music_config: Mapped[dict] = mapped_column(JSON, default=dict)
     mcp_servers: Mapped[dict] = mapped_column(JSON, default=dict)
     wakeup_config: Mapped[dict] = mapped_column(JSON, default=dict)

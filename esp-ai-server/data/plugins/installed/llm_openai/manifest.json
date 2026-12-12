@@ -12,5 +12,32 @@
     "llm": [
       "openai"
     ]
+  },
+  "config_schema": {
+    "llm": {
+      "openai": [
+        {
+          "key": "api_key",
+          "label": "API Key",
+          "type": "password",
+          "secret": true,
+          "required": true,
+          "placeholder": "sk-..."
+        },
+        {
+          "key": "base_url",
+          "label": "接口地址",
+          "type": "text",
+          "placeholder": "https://api.deepseek.com/v1",
+          "help": "兼容 OpenAI 协议的服务地址"
+        },
+        {
+          "key": "model",
+          "label": "模型",
+          "type": "text",
+          "placeholder": "deepseek-v4-flash"
+        }
+      ]
+    }
   }
 }

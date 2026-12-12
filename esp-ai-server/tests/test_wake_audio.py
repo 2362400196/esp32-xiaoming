@@ -7,7 +7,7 @@ WakeAudioManager 负责：
 - play：通过 channel 发送音频帧到设备
 - clear_cache：清除缓存
 
-通过 mock get_settings / create_tts_gateway / VoiceGenerator 避免真实网络和文件 IO。
+通过 mock get_settings / TTS 路由 / VoiceGenerator 避免真实网络和文件 IO。
 """
 import asyncio
 from unittest.mock import AsyncMock, MagicMock, mock_open, patch
@@ -62,7 +62,6 @@ class TestWakeAudioManagerInit:
         mgr = WakeAudioManager()
         assert mgr._mp3_cache is None
         assert mgr._voice_generator is not None
-        assert mgr._tts_gateway is None
 
     def test_init_with_custom_voice_generator(self):
         vg = _make_mock_voice_generator()
@@ -221,146 +220,70 @@ class TestEnsureCache:
 
 
 class TestTtsSynthesize:
-    """_tts_synthesize：TTS 合成唤醒音频"""
+    """_tts_synthesize：委托统一 TTS 路由合成唤醒音频"""
 
     async def test_synthesize_success(self):
         mgr = WakeAudioManager()
         settings = _make_settings()
-
-        # mock TTS 网关和 session
-        mock_session = MagicMock()
-        mock_session.synthesize_audio = MagicMock()
-
-        async def fake_synthesize(text):
-            yield b"c" * 1500
-            yield b"c" * 1500
-
-        mock_session.synthesize_audio = fake_synthesize
-        mock_session.close = AsyncMock()
-
-        mock_gateway = MagicMock()
-        mock_gateway.create_session = AsyncMock(return_value=mock_session)
+        route = MagicMock(provider="volcengine", is_plugin=False)
 
         with patch("src.use_cases.wake_audio.get_settings", return_value=settings), \
-                patch("src.use_cases.wake_audio.create_tts_gateway", return_value=mock_gateway):
+                patch("src.use_cases.wake_audio.build_tts_route", return_value=route) as mock_route, \
+                patch("src.use_cases.wake_audio.synthesize_once",
+                      AsyncMock(return_value=b"c" * 3000)) as mock_synth:
             result = await mgr._tts_synthesize()
         assert result == b"c" * 3000
-        mock_session.close.assert_awaited()
-        # 网关应被缓存
-        assert mgr._tts_gateway is mock_gateway
+        mock_route.assert_called_once()
+        mock_synth.assert_awaited_once()
 
-    async def test_synthesize_reuses_cached_gateway(self):
+    async def test_synthesize_passes_user_config_to_route(self):
+        """设备配置要传给路由，由路由按 provider 解析凭据（腾讯不是 api_key）"""
         mgr = WakeAudioManager()
         settings = _make_settings()
-        existing_gateway = MagicMock()
-        # api_key 与全局配置一致，避免触发"API key 不匹配重建"分支
-        existing_gateway.api_key = settings.tts.api_key
-        existing_gateway.create_session = AsyncMock(return_value=MagicMock())
-        mgr._tts_gateway = existing_gateway
-
-        mock_session = MagicMock()
-
-        async def fake_synthesize(text):
-            yield b"d" * 3000
-
-        mock_session.synthesize_audio = fake_synthesize
-        mock_session.close = AsyncMock()
-        existing_gateway.create_session = AsyncMock(return_value=mock_session)
+        cfg = _make_mock_user_config()
+        route = MagicMock(provider="tencent", is_plugin=True)
 
         with patch("src.use_cases.wake_audio.get_settings", return_value=settings), \
-                patch("src.use_cases.wake_audio.create_tts_gateway") as mock_create:
-            result = await mgr._tts_synthesize()
-        assert result == b"d" * 3000
-        # 不应再次创建网关
-        mock_create.assert_not_called()
-
-    async def test_synthesize_with_user_tts_config(self):
-        mgr = WakeAudioManager()
-        settings = _make_settings()
-        cfg = _make_mock_user_config(
-            tts_config={"api_key": "user_key", "voice_type": "user_voice"}
-        )
-
-        mock_session = MagicMock()
-
-        async def fake_synthesize(text):
-            yield b"x" * 3000
-
-        mock_session.synthesize_audio = fake_synthesize
-        mock_session.close = AsyncMock()
-
-        mock_gateway = MagicMock()
-        mock_gateway.create_session = AsyncMock(return_value=mock_session)
-
-        with patch("src.use_cases.wake_audio.get_settings", return_value=settings), \
-                patch("src.use_cases.wake_audio.create_tts_gateway", return_value=mock_gateway) as mock_create:
+                patch("src.use_cases.wake_audio.build_tts_route", return_value=route) as mock_route, \
+                patch("src.use_cases.wake_audio.synthesize_once",
+                      AsyncMock(return_value=b"x" * 3000)):
             result = await mgr._tts_synthesize(user_config=cfg)
         assert result == b"x" * 3000
-        mock_create.assert_called_once()
-        # 验证传入的 config 使用了 user_config 的值
-        call_args = mock_create.call_args
-        config = call_args.kwargs.get("config") or call_args.args[0] if call_args.args else call_args.kwargs["config"]
-        assert config["api_key"] == "user_key"
-        assert config["voice_type"] == "user_voice"
+        assert mock_route.call_args.kwargs.get("user_config") is cfg
 
-    async def test_synthesize_failure_returns_none(self):
+    async def test_synthesize_no_route_returns_none(self):
+        """provider 既无插件也无内置实现时不应合成"""
         mgr = WakeAudioManager()
         settings = _make_settings()
-
-        mock_gateway = MagicMock()
-        mock_gateway.create_session = AsyncMock(side_effect=RuntimeError("TTS down"))
-
         with patch("src.use_cases.wake_audio.get_settings", return_value=settings), \
-                patch("src.use_cases.wake_audio.create_tts_gateway", return_value=mock_gateway):
+                patch("src.use_cases.wake_audio.build_tts_route", return_value=None), \
+                patch("src.use_cases.wake_audio.synthesize_once",
+                      AsyncMock(return_value=b"y" * 3000)) as mock_synth:
             result = await mgr._tts_synthesize()
         assert result is None
+        mock_synth.assert_not_awaited()
 
-    async def test_synthesize_filters_none_chunks(self):
+    async def test_synthesize_empty_audio_returns_none(self):
         mgr = WakeAudioManager()
         settings = _make_settings()
-
-        mock_session = MagicMock()
-
-        async def fake_synthesize(text):
-            yield None
-            yield b"r" * 3000
-            yield None
-
-        mock_session.synthesize_audio = fake_synthesize
-        mock_session.close = AsyncMock()
-
-        mock_gateway = MagicMock()
-        mock_gateway.create_session = AsyncMock(return_value=mock_session)
-
+        route = MagicMock(provider="volcengine", is_plugin=False)
         with patch("src.use_cases.wake_audio.get_settings", return_value=settings), \
-                patch("src.use_cases.wake_audio.create_tts_gateway", return_value=mock_gateway):
+                patch("src.use_cases.wake_audio.build_tts_route", return_value=route), \
+                patch("src.use_cases.wake_audio.synthesize_once", AsyncMock(return_value=b"")):
             result = await mgr._tts_synthesize()
-        # None chunks 应被过滤
-        assert result == b"r" * 3000
+        assert result is None
 
     async def test_synthesize_short_result_returns_none(self):
-        """截断数据（低于最小长度阈值）应视为合成失败，并重置网关供重试"""
+        """截断数据（低于最小长度阈值）应视为合成失败"""
         mgr = WakeAudioManager()
         settings = _make_settings()
-
-        mock_session = MagicMock()
-
-        async def fake_synthesize(text):
-            # 模拟火山 TTS 中途失败提前 return：只收到极短片段
-            yield b"truncated"
-
-        mock_session.synthesize_audio = fake_synthesize
-        mock_session.close = AsyncMock()
-
-        mock_gateway = MagicMock()
-        mock_gateway.create_session = AsyncMock(return_value=mock_session)
-
+        route = MagicMock(provider="volcengine", is_plugin=False)
         with patch("src.use_cases.wake_audio.get_settings", return_value=settings), \
-                patch("src.use_cases.wake_audio.create_tts_gateway", return_value=mock_gateway):
+                patch("src.use_cases.wake_audio.build_tts_route", return_value=route), \
+                patch("src.use_cases.wake_audio.synthesize_once",
+                      AsyncMock(return_value=b"truncated")):
             result = await mgr._tts_synthesize()
         assert result is None
-        # 网关应被重置，确保重试使用新连接
-        assert mgr._tts_gateway is None
 
 
 # ============================================================

@@ -14,7 +14,8 @@ from typing import Any, List, Optional
 from src.infrastructure.config import get_settings, SID_TTS, SID_CONNECTED, SCREEN_WIDTH, SCREEN_HEIGHT
 from src.infrastructure.logging import get_logger
 from src.infrastructure.task_manager import background_task
-from src.interfaces.tts_gateways import create_tts_gateway, VoiceGenerator
+from src.interfaces.tts_factory import build_tts_route, close_route, stream_audio
+from src.interfaces.tts_gateways import VoiceGenerator
 from src.domain.services import MemoryService
 from src.domain.entities import Conversation, Message
 from src.use_cases.session_fsm import SessionState
@@ -36,54 +37,41 @@ class Speaker:
             logger.warning("[Speak] 设备通道未连接")
             return False
 
-        logger.info(f"[Speak] 当前状态: {fsm.get()}")
-        await fsm.set(SessionState.TTS)
+        # fsm 可能为 None（部分调用链路如插件工具未注入 fsm），做兜底而不是崩溃
+        logger.info(f"[Speak] 当前状态: {fsm.get() if fsm else 'unknown'}")
+        if fsm:
+            await fsm.set(SessionState.TTS)
 
         label = f"device={device_id}" if device_id else "direct"
         logger.info(f"[Speak] 开始合成语音: {label}, text={text[:30]}...")
 
-        volc_tts = None
-        session = None
+        vg = self._wake_audio.voice_generator
+        route = None
         try:
-            # 优先使用 user_config 中的 TTS 配置，回退到全局配置
-            _tts_cfg = None
-            _settings = get_settings()
-            if user_config and hasattr(user_config, 'tts_config') and user_config.tts_config:
-                _u = user_config.tts_config
-                _tts_cfg = {
-                    "api_key": _u.get("api_key", _settings.tts.api_key),
-                    "resource_id": _u.get("resource_id") or _settings.tts.resource_id or "",
-                    "voice_type": _u.get("voice_type", _settings.tts.voice_type or "BV001_streaming"),
-                    "sample_rate": _settings.tts.sample_rate or 24000,
-                    "speed_ratio": _u.get("speed_ratio", _settings.tts.speed_ratio or 1.0),
-                    "volume_ratio": _u.get("volume_ratio", _settings.tts.volume_ratio or 1.0),
-                    "pitch_ratio": _u.get("pitch_ratio", _settings.tts.pitch_ratio or 1.0),
-                    "enable_pool": _settings.tts.enable_pool,
-                }
-            volc_tts = create_tts_gateway(config=_tts_cfg)
-            session = await volc_tts.create_session()
-
-            if not session:
-                logger.error("[Speak] TTS会话创建失败")
+            # 统一走 tts_factory：provider 由设备决定，凭据字段交给插件解释
+            # （腾讯是 app_id/secret_id/secret_key，不是 api_key）。
+            route = build_tts_route(user_config, purpose="播报")
+            if route is None:
+                logger.error("[Speak] 该 provider 无可用 TTS 实现，跳过播报")
                 return False
 
             # 先合成语音，确认能产生音频
-            vg = self._wake_audio.voice_generator
             audio_chunks = []
-            async for chunk in session.synthesize_audio(text):
-                if chunk:
-                    audio_chunks.append(chunk)
-                    if len(audio_chunks) >= 500:
-                        break  # 防止内存溢出
+            stream = stream_audio(route, text)
+            try:
+                async for chunk in stream:
+                    if chunk:
+                        audio_chunks.append(chunk)
+                        if len(audio_chunks) >= 500:
+                            break  # 防止内存溢出
+            finally:
+                # 提前 break 时显式释放：async generator 不保证立刻 finalize
+                await stream.aclose()
 
             logger.info(f"[Speak] TTS 合成完成，共 {len(audio_chunks)} 个音频块")
 
             if len(audio_chunks) == 0:
                 logger.error("[Speak] TTS 合成未产生任何音频数据，跳过播放")
-                await session.close()
-                session = None  # 标记已关闭
-                await volc_tts.close()
-                volc_tts = None  # 标记已关闭
                 return False
 
             # TTS 成功，再发送消息到设备播放
@@ -109,11 +97,6 @@ class Speaker:
             await asyncio.sleep(0.1)
             await channel.send_json({"type": "session_status", "status": "tts_real_end"})
 
-            await session.close()
-            session = None  # 标记已关闭
-            await volc_tts.close()
-            volc_tts = None  # 标记已关闭
-
             logger.info(f"[Speak] 已完成: {text[:30]}...")
             return True
 
@@ -128,16 +111,7 @@ class Speaker:
             return False
         finally:
             # 确保异常路径下 TTS 资源也被释放
-            if session is not None:
-                try:
-                    await session.close()
-                except Exception:
-                    pass
-            if volc_tts is not None:
-                try:
-                    await volc_tts.close()
-                except Exception:
-                    pass
+            await close_route(route)
 
     def _resolve_device(self, device_id: str):
         return self._registry.get_by_mac(device_id) or self._registry.get(device_id)
@@ -158,6 +132,13 @@ class Speaker:
         )
 
     async def speak_direct(self, channel, session, fsm, text, user_config=None, need_wakeup=False):
+        # 插件走老接口 speak_direct 时拿不到 user_config，TTS 路由会因缺
+        # api_key 等设备级凭据而合成失败（实测 17:11 TTS Plugin 报 api_key 未配置）。
+        # 按 channel 反查注册表补齐设备配置。
+        if user_config is None and channel is not None:
+            dev = self._registry.find_by_channel(channel)
+            if dev:
+                user_config = dev.get("user_config")
         return await self._speak_core(
             channel,
             fsm,

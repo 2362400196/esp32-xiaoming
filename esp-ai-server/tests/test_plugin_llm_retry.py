@@ -30,6 +30,7 @@ def _patch_call_llm_chat(monkeypatch, behaviors):
     seq = iter(behaviors)
 
     async def fake_call_llm_chat(messages, config, tool_manager,
+                                 provider=None,
                                  usage_sink=None, progress_hook=None):
         calls.append(1)
         behavior = next(seq)
@@ -99,7 +100,8 @@ class TestStreamChatRetry:
         """适配器直接抛异常（而非错误 token）也要走同一条重试路径。"""
         calls = []
 
-        async def fake(messages, config, tool_manager, usage_sink=None, progress_hook=None):
+        async def fake(messages, config, tool_manager, provider=None,
+                       usage_sink=None, progress_hook=None):
             calls.append(1)
             if len(calls) == 1:
                 raise OSError("All connection attempts failed")

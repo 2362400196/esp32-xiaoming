@@ -28,11 +28,11 @@ ESP-AI Server 是一个面向硬件设备的实时语音交互后端，核心设
 - **用户打断 + 工具打断** — 全链路 `cancel_event` 信号，中断后零残留后台合成
 - **会话状态机管理** — 基于状态机精确控制唤醒→识别→合成→播放→下一轮的完整对话周期
 - **智能流量控制** — 根据设备缓冲区使用率动态调整音频发送速率，防止设备缓冲区溢出
-- **多厂商 ASR 支持** — 内置腾讯云、阿里云、字节跳动、讯飞四家 ASR 服务，工厂模式一键切换
+- **多厂商 ASR 支持** — 火山引擎为内置系统插件，腾讯云等以可安装插件形式提供（`asr_provider` 精确路由）
 - **Function Calling 工具生态** — 11 个内置工具（音量、音乐、待机等）+ MCP 外部工具扩展
 - **生产级运维** — 设备鉴权、请求限流、优雅退出、结构化日志、健康检查端点
 - **多设备并发隔离** — 每个连接独立的工具上下文，channel 不串扰
-- **插件化可扩展** — ASR / LLM / TTS 均采用基类 + 工厂模式，新增厂商只需实现接口
+- **插件化可扩展** — ASR / LLM / TTS 全部由服务插件实现，新增厂商只需按工具契约实现并声明 `provides`
 
 ## 硬件展示
 
@@ -50,7 +50,7 @@ ESP-AI Server 是一个面向硬件设备的实时语音交互后端，核心设
 
 ## 功能特性
 
-- **语音识别 (ASR)**：支持腾讯云、阿里云、字节跳动、讯飞等多家 ASR 服务，工厂模式切换
+- **语音识别 (ASR)**：服务插件化，火山引擎为内置系统插件（不可卸载），腾讯云为可安装插件 `asr_tencent`，按 `asr_provider` 路由；未装插件时回退内置网关
 - **大模型对话 (LLM)**：支持 OpenAI 兼容接口，可配置 DeepSeek、GPT 等模型
 - **语音合成 (TTS)**：火山引擎 TTS 流式逐句合成，WebSocket 长连接复用，首句延迟 < 500ms
 - **流式 Pipeline**：LLM 输出实时分句 → 并行预连 TTS → 顺序合成 → 流式发送，全链路无缝衔接
@@ -227,14 +227,18 @@ curl -H "Authorization: Bearer your-admin-key" http://localhost:8088/api/devices
 ### ASR 语音识别
 
 ```bash
-ASR_PROVIDER=tencent        # 厂商：tencent | aliyun | bytedance | xunfei
-ASR_TENCENT_APP_ID=         # 腾讯云 AppId
+ASR_PROVIDER=tencent        # 厂商：volcengine（内置插件） | tencent（需装 asr_tencent 插件）
+ASR_VOLCENGINE_API_KEY=     # 火山引擎 API Key（provider=volcengine 时使用）
+ASR_TENCENT_APP_ID=         # 腾讯云 AppId（provider=tencent 时使用）
 ASR_TENCENT_SECRET_ID=      # 腾讯云 SecretId
 ASR_TENCENT_SECRET_KEY=     # 腾讯云 SecretKey
 ASR_TENCENT_ENGINE=16k_zh   # 引擎类型
 ASR_NO_SPEECH_TIMEOUT=5     # 无人说话超时退出（秒）
 ASR_SILENCE_TIMEOUT=2       # 说话后静默超时进入 LLM（秒）
 ```
+
+> 腾讯云识别由内置可选插件 `src/plugins/asr_tencent/` 提供（插件商店 ASR 分类可安装）；
+> 插件缺失时会回退内置网关（兼容旧配置）。详见 `docs/ASR服务插件化与腾讯云接入.md`。
 
 ### LLM 大模型     
 
@@ -254,6 +258,21 @@ TTS_VOLCENGINE_SPEED=1.0       # 语速 0.5~2.0
 TTS_VOLCENGINE_VOLUME=1.0      # 音量 0.5~2.0
 TTS_VOLCENGINE_PITCH=1.0       # 音调 0.5~2.0
 ```
+
+#### 语音合成大模型 3.0（Seed TTS 3.0）
+
+3.0 是独立产品线（HTTP 单向流式 JSONL，域名 `voice.cn-beijing.volces.com`），音色命名形如
+`multi_*_v3_uranus_bigtts`，与 1.0/2.0 音色互不通用。把 `RESOURCE_ID` 设为 `seed-tts-3.0`、
+`VOICE_TYPE` 换成 3.0 音色即可切换；服务端也会按音色名里的 `_v3_` 自动识别（老设备只存音色也能用）：
+
+```bash
+TTS_VOLCENGINE_RESOURCE_ID=seed-tts-3.0
+TTS_VOLCENGINE_VOICE_TYPE=multi_female_tuanzi_v3_uranus_bigtts
+# TTS3_BASE_URL=https://voice.cn-beijing.volces.com   # 可选：覆盖 3.0 接口域名（代理/私有网关）
+```
+
+前端「设备设置 → 语音合成 → 模型」里也有 `Seed TTS 3.0` 选项，选中后音色列表自动切换为 3.0 音色。
+参数映射、事件处理与注意事项见 [docs/火山引擎TTS3.0接入说明.md](docs/火山引擎TTS3.0接入说明.md)。
 
 ### 请求限流
 

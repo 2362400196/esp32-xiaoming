@@ -102,6 +102,15 @@ class LLMConfig(BaseModel):
     memory_long_term_enabled: bool = Field(default=True)
     memory_long_term_auto_extract: bool = Field(default=True)
 
+    # 长期记忆检索配置（scan/catalog/inject/recall 上限 + 时间衰减）
+    memory_ltm_scan_limit: int = Field(default=50, description="长期记忆扫描/列出上限（条）")
+    memory_ltm_catalog_labels: int = Field(default=20, description="注入 system prompt 的标签目录条数")
+    memory_ltm_inject_limit: int = Field(default=3, description="每轮对话自动注入相关记忆条数")
+    memory_ltm_recall_limit: int = Field(default=8, description="memory_recall 工具默认返回条数")
+    memory_ltm_recency_half_life_days: float = Field(
+        default=14.0, description="时间衰减半衰期（天）：越新的记忆排序加权越高，0 表示关闭"
+    )
+
 
 class TTSConfig(BaseModel):
     provider: str = Field(default="volcengine")
@@ -323,6 +332,11 @@ class Settings(BaseSettings):
     llm_memory_max_tokens: int = Field(default=0)
     llm_memory_long_term_enabled: bool = Field(default=True)
     llm_memory_long_term_auto_extract: bool = Field(default=True)
+    llm_memory_ltm_scan_limit: int = Field(default=0)
+    llm_memory_ltm_catalog_labels: int = Field(default=0)
+    llm_memory_ltm_inject_limit: int = Field(default=0)
+    llm_memory_ltm_recall_limit: int = Field(default=0)
+    llm_memory_ltm_recency_half_life_days: float = Field(default=0.0)
 
     tts_volcengine_api_key: str = Field(default="")
     tts_volcengine_resource_id: str = Field(default="")
@@ -496,6 +510,16 @@ class Settings(BaseSettings):
             self.llm.memory_long_term_enabled = False
         if not self.llm_memory_long_term_auto_extract:
             self.llm.memory_long_term_auto_extract = False
+        if self.llm_memory_ltm_scan_limit > 0:
+            self.llm.memory_ltm_scan_limit = self.llm_memory_ltm_scan_limit
+        if self.llm_memory_ltm_catalog_labels > 0:
+            self.llm.memory_ltm_catalog_labels = self.llm_memory_ltm_catalog_labels
+        if self.llm_memory_ltm_inject_limit > 0:
+            self.llm.memory_ltm_inject_limit = self.llm_memory_ltm_inject_limit
+        if self.llm_memory_ltm_recall_limit > 0:
+            self.llm.memory_ltm_recall_limit = self.llm_memory_ltm_recall_limit
+        if self.llm_memory_ltm_recency_half_life_days > 0:
+            self.llm.memory_ltm_recency_half_life_days = self.llm_memory_ltm_recency_half_life_days
 
         if self.tts_volcengine_api_key:
             self.tts.api_key = self.tts_volcengine_api_key

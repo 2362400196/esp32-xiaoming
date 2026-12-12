@@ -12,7 +12,8 @@ from typing import Any, List, Optional
 
 from src.infrastructure.config import get_settings, SID_TTS, SID_CONNECTED, SCREEN_WIDTH, SCREEN_HEIGHT
 from src.infrastructure.logging import get_logger
-from src.interfaces.tts_gateways import create_tts_gateway, VoiceGenerator
+from src.interfaces.tts_factory import build_tts_route, synthesize_once
+from src.interfaces.tts_gateways import VoiceGenerator
 from src.domain.services import MemoryService
 from src.domain.entities import Conversation, Message
 from src.use_cases.session_fsm import SessionState
@@ -37,7 +38,6 @@ class WakeAudioManager:
     def __init__(self, voice_generator: VoiceGenerator | None = None):
         self._mp3_cache: bytes | None = None
         self._voice_generator = voice_generator or VoiceGenerator()
-        self._tts_gateway = None  # 缓存 TTS 网关实例，避免每次新建连接
         self._cache_lock = asyncio.Lock()  # 防止并发 ensure_cache 竞争
         self._cache_config_signature: str | None = None  # 缓存对应的配置签名
 
@@ -56,11 +56,15 @@ class WakeAudioManager:
         settings = get_settings()
         wake_text = self._get_wakeup_cfg(user_config, 'text', settings.wakeup.text)
         audio_source = self._get_wakeup_cfg(user_config, 'source', settings.wakeup.audio_source)
-        # 包含 TTS 语音类型，不同设备可能用不同声音
+        # 包含 TTS provider 与音色：不同设备/不同引擎要用各自的声音，
+        # 只比 voice_type 会漏掉"provider 换了但音色名恰好相同"的情况
+        provider = ""
+        if user_config is not None:
+            provider = getattr(user_config, "tts_type", "") or ""
         voice_type = ""
         if user_config and hasattr(user_config, 'tts_config') and user_config.tts_config:
             voice_type = user_config.tts_config.get("voice_type", "")
-        return f"{wake_text}|{audio_source}|{voice_type}"
+        return f"{wake_text}|{audio_source}|{provider}|{voice_type}"
 
     async def ensure_cache(self, user_config=None):
         """确保唤醒音频缓存已就绪，加锁防止并发竞争，配置变化时自动重建缓存"""
@@ -119,87 +123,37 @@ class WakeAudioManager:
         wake_text = self._get_wakeup_cfg(user_config, 'text', settings.wakeup.text)
         logger.info(f"[WakeAudio] TTS 预合成唤醒音频: {wake_text}")
 
-        # 优先使用 user_config 中的 TTS 配置，回退到全局配置
-        tts_config = None
-        if user_config and hasattr(user_config, 'tts_config') and user_config.tts_config:
-            user_tts_cfg = user_config.tts_config
-            tts_config = {
-                "api_key": user_tts_cfg.get("api_key", settings.tts.api_key),
-                "resource_id": user_tts_cfg.get("resource_id") or settings.tts.resource_id or "",
-                "voice_type": user_tts_cfg.get("voice_type", settings.tts.voice_type or "BV001_streaming"),
-                "sample_rate": settings.tts.sample_rate or 24000,
-                "speed_ratio": user_tts_cfg.get("speed_ratio", settings.tts.speed_ratio or 1.0),
-                "volume_ratio": user_tts_cfg.get("volume_ratio", settings.tts.volume_ratio or 1.0),
-                "pitch_ratio": user_tts_cfg.get("pitch_ratio", settings.tts.pitch_ratio or 1.0),
-                "enable_pool": settings.tts.enable_pool,
-            }
-            logger.info(f"[WakeAudio] 使用设备 TTS 配置: api_key={'***' + tts_config['api_key'][-4:] if tts_config.get('api_key') else 'EMPTY'}, "
-                        f"resource_id={tts_config.get('resource_id')}, voice_type={tts_config.get('voice_type')}")
-        else:
-            logger.warning(f"[WakeAudio] 无设备 TTS 配置，回退到全局配置: api_key={'有' if settings.tts.api_key else '空'}, "
-                           f"resource_id={settings.tts.resource_id}, voice_type={settings.tts.voice_type}")
-
-        # 检查 API key 是否有效
-        effective_api_key = (tts_config or {}).get("api_key") or settings.tts.api_key
-        if not effective_api_key:
-            logger.error("[WakeAudio] TTS API key 为空，无法合成唤醒音频")
+        # 统一 TTS 路由：provider 由设备的 tts_type 决定，插件优先、内置回退。
+        # 凭据字段完全交给该 provider 的插件/网关解释（腾讯是 app_id/secret_id/
+        # secret_key，千问/讯飞又不一样），这里不再拼火山的专属字段。
+        route = build_tts_route(user_config=user_config, sample_rate=24000, purpose="唤醒音频")
+        if route is None:
+            logger.error(
+                "[WakeAudio] 当前 TTS provider 无可用实现（插件未安装且无内置网关），"
+                "无法合成唤醒音频"
+            )
             return None
 
-        # 复用 TTS 网关实例，避免每次新建 WebSocket 连接
-        # 但 api_key / voice_type / resource_id 任一变化都必须重建（否则音色改了
-        # 唤醒音频仍用旧网关的旧音色合成）
-        need_recreate = False
-        if self._tts_gateway is None:
-            need_recreate = True
-        else:
-            _cfg = tts_config or {}
-            _gw = self._tts_gateway
-            if hasattr(_gw, 'api_key') and _gw.api_key != effective_api_key:
-                logger.warning("[WakeAudio] 缓存的 TTS 网关 API key 不匹配，重新创建")
-                need_recreate = True
-            elif hasattr(_gw, 'voice_type') and _cfg.get("voice_type") and _gw.voice_type != _cfg.get("voice_type"):
-                logger.warning(f"[WakeAudio] 缓存的 TTS 网关音色不匹配 (旧={_gw.voice_type}, 新={_cfg.get('voice_type')})，重新创建")
-                need_recreate = True
-            elif hasattr(_gw, 'resource_id') and _cfg.get("resource_id") and _gw.resource_id != _cfg.get("resource_id"):
-                logger.warning(f"[WakeAudio] 缓存的 TTS 网关资源不匹配 (旧={_gw.resource_id}, 新={_cfg.get('resource_id')})，重新创建")
-                need_recreate = True
+        logger.info(
+            f"[WakeAudio] TTS 路由: provider={route.provider}, "
+            f"来源={'插件' if route.is_plugin else '内置'}"
+        )
 
-        if need_recreate:
-            self._tts_gateway = create_tts_gateway(config=tts_config)
-            logger.info("[WakeAudio] TTS 网关已创建/重建")
-
-        volc_tts = self._tts_gateway
-        session = None
-        try:
-            session = await volc_tts.create_session()
-            chunks = []
-
-            async def _collect_chunks():
-                async for chunk in session.synthesize_audio(wake_text):
-                    if chunk:
-                        chunks.append(chunk)
-
-            # 合成整体加总超时：避免火山连接半开时无响应导致 _cache_lock 长期占用
-            await asyncio.wait_for(_collect_chunks(), timeout=WAKE_AUDIO_SYNTH_TIMEOUT)
-            result = b"".join(chunks)
-            if len(result) < _MIN_WAKE_AUDIO_BYTES:
-                # 截断/异常数据不可用：不缓存，重建网关供重试使用新连接
-                logger.error(f"[WakeAudio] TTS 合成结果异常过短: {len(result)} bytes (< {_MIN_WAKE_AUDIO_BYTES})，视为合成失败")
-                self._tts_gateway = None
-                return None
-            logger.info(f"[WakeAudio] TTS 合成完成: {len(result)} bytes")
-            return result
-        except Exception as e:
-            logger.error(f"[WakeAudio] TTS 合成唤醒音频失败: {e}")
-            # 合成失败时重置网关，下次重试将创建新连接
-            self._tts_gateway = None
+        result = await synthesize_once(
+            route, wake_text, timeout=WAKE_AUDIO_SYNTH_TIMEOUT
+        )
+        if not result:
+            logger.error("[WakeAudio] TTS 合成唤醒音频失败：未取到音频数据")
             return None
-        finally:
-            if session is not None:
-                try:
-                    await session.close()
-                except Exception as e:
-                    logger.debug(f"[WakeAudio] 关闭 TTS session 异常: {e}")
+        if len(result) < _MIN_WAKE_AUDIO_BYTES:
+            # 截断/异常数据不可用：不缓存，交给上层重试
+            logger.error(
+                f"[WakeAudio] TTS 合成结果异常过短: {len(result)} bytes "
+                f"(< {_MIN_WAKE_AUDIO_BYTES})，视为合成失败"
+            )
+            return None
+        logger.info(f"[WakeAudio] TTS 合成完成: {len(result)} bytes")
+        return result
 
     async def play(self, channel, user_config=None) -> bool:
         """播放唤醒音频。

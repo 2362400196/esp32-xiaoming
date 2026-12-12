@@ -28,6 +28,11 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.infrastructure.db.models.device import DeviceModel
+from src.use_cases.provider_config import (
+    DEFAULT_PROVIDERS,
+    normalize_provider_blocks,
+    resolve_device_service_blocks,
+)
 from src.infrastructure.db.session import get_session_ctx
 from src.infrastructure.logging import get_logger
 
@@ -64,6 +69,9 @@ def _dict_to_model_fields(device_id: str, config: dict) -> dict:
     """
     llm = config.get("llm") or {}
     ota = config.get("ota") or {}
+    # TTS/LLM 统一按 provider 分块落库：扁平字段（llm.api_key 等）会自动归到当前 provider 名下，
+    # 另一家的凭据原样保留，切换 provider 时不会互相覆盖。
+    tts_blocks, _tts_current, llm_blocks = resolve_device_service_blocks(config)
     return {
         "device_id": device_id,
         # 基本信息
@@ -77,7 +85,8 @@ def _dict_to_model_fields(device_id: str, config: dict) -> dict:
         "tts_type": config.get("tts_type", "") or "",
         # 嵌套配置（JSON 列）
         "asr_config": config.get("asr_config") or {},
-        "tts_config": config.get("tts_config") or {},
+        "tts_config": tts_blocks,
+        "llm_config": llm_blocks,
         "music_config": config.get("music_config") or config.get("music") or {},
         "mcp_servers": config.get("mcp_servers") or {},
         "wakeup_config": config.get("wakeup_config") or config.get("wakeup") or {},
@@ -135,6 +144,24 @@ def _model_to_dict(model: DeviceModel) -> dict:
 
     返回结构与 ``users.json`` 中的设备配置字典完全一致，供 ``load_devices()`` 使用。
     """
+    llm_provider = model.llm_type or DEFAULT_PROVIDERS["llm"]
+    llm_blocks = normalize_provider_blocks(model.llm_config, llm_provider)
+    # 旧列仅用于补齐分块里缺失的凭据（迁移期双写）
+    _flat_llm = {
+        k: v
+        for k, v in (
+            ("api_key", model.llm_api_key),
+            ("base_url", model.llm_base_url),
+            ("model", model.llm_model),
+        )
+        if v
+    }
+    if _flat_llm:
+        _cur = dict(llm_blocks.get(llm_provider) or {})
+        for _k, _v in _flat_llm.items():
+            _cur.setdefault(_k, _v)
+        llm_blocks[llm_provider] = _cur
+
     return {
         "name": model.name or "",
         "key": model.device_key or "",
@@ -154,9 +181,12 @@ def _model_to_dict(model: DeviceModel) -> dict:
             "memory_long_term_enabled": model.llm_memory_long_term_enabled,
             "memory_long_term_auto_extract": model.llm_memory_long_term_auto_extract,
         },
+        "llm_config": llm_blocks,
         # tts
         "tts_type": model.tts_type or "",
-        "tts_config": dict(model.tts_config or {}),
+        "tts_config": normalize_provider_blocks(
+            model.tts_config, model.tts_type or DEFAULT_PROVIDERS["tts"]
+        ),
         # music / mcp / wakeup
         "music": dict(model.music_config or {}),
         "mcp_servers": dict(model.mcp_servers or {}),

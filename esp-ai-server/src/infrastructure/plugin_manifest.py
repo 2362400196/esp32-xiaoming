@@ -83,6 +83,14 @@ class PluginManifest(BaseModel):
     provides: dict[str, list[str]] = Field(
         default_factory=dict, description="服务插件声明，如 {'llm': ['openai'], 'tts': ['volcengine'], 'asr': ['tencent']}"
     )
+    config_schema: dict[str, dict[str, list[dict[str, Any]]]] = Field(
+        default_factory=dict,
+        description=(
+            "服务插件的配置字段声明（决定设备设置页出现哪些输入框）："
+            "{服务类型: {provider: [字段声明]}}，"
+            "如 {'tts': {'tencent': [{'key': 'app_id', 'label': 'App ID', 'type': 'text'}]}}"
+        ),
+    )
     file_hashes: list[dict[str, str]] = Field(
         default_factory=list, description="包内每个文件的 SHA-256（签名负载的一部分）"
     )
@@ -116,6 +124,50 @@ class PluginManifest(BaseModel):
             if not part or not part[0].isdigit():
                 raise ValueError(f"版本号格式错误（需 x.y[.z]）: {v}")
         return v
+
+    @field_validator("config_schema")
+    @classmethod
+    def _validate_config_schema(cls, v: dict) -> dict:
+        """校验服务插件的配置声明结构。
+
+        结构：{服务类型: {provider: [字段声明]}}。
+        字段声明至少要能渲染：有 key、有 label，type 在允许集合内。
+        这里做严格校验而不是静默丢弃——插件作者写错时应当立刻看到报错，
+        否则表现是"设置页永远空着"，很难排查。
+        """
+        if not v:
+            return {}
+        if not isinstance(v, dict):
+            raise ValueError("config_schema 必须是对象")
+        allowed_types = {"text", "password", "number", "toggle", "select", "textarea"}
+        clean: dict[str, dict[str, list[dict]]] = {}
+        for kind, providers in v.items():
+            if kind not in ("asr", "llm", "tts"):
+                raise ValueError(f"config_schema 的服务类型只能是 asr/llm/tts，收到: {kind}")
+            if not isinstance(providers, dict):
+                raise ValueError(f"config_schema.{kind} 必须是 {{provider: [字段]}} 结构")
+            clean[kind] = {}
+            for provider, fields in providers.items():
+                if not isinstance(fields, list):
+                    raise ValueError(f"config_schema.{kind}.{provider} 必须是字段数组")
+                items: list[dict] = []
+                for f in fields:
+                    if not isinstance(f, dict) or not f.get("key"):
+                        raise ValueError(
+                            f"config_schema.{kind}.{provider} 的字段缺少 key: {f!r}"
+                        )
+                    ftype = f.get("type") or "text"
+                    if ftype not in allowed_types:
+                        raise ValueError(
+                            f"config_schema.{kind}.{provider}.{f['key']} 的 type 非法: "
+                            f"{ftype}（允许 {sorted(allowed_types)}）"
+                        )
+                    item = dict(f)
+                    item["type"] = ftype
+                    item.setdefault("label", f["key"])
+                    items.append(item)
+                clean[kind][provider] = items
+        return clean
 
     @classmethod
     def from_zip(cls, zip_path: Path) -> "PluginManifest":
@@ -184,6 +236,10 @@ class PluginManifest(BaseModel):
             "frontend": self.frontend,
             "frontend_config": dict(self.frontend_config),
             "provides": dict(self.provides),
+            "config_schema": {
+                k: {p: list(fields) for p, fields in provs.items()}
+                for k, provs in (self.config_schema or {}).items()
+            },
         }
 
     # ──────────────────────────────────────────────────────────
@@ -211,6 +267,13 @@ class PluginManifest(BaseModel):
             "provides": dict(self.provides),
             "file_hashes": sorted(self.file_hashes, key=lambda h: h.get("path", "")),
         }
+        # 只在声明了 config_schema 时纳入签名：旧插件（manifest 里没有该字段）
+        # 的既有签名不会被打破，新插件则受签名保护。
+        if self.config_schema:
+            payload["config_schema"] = {
+                k: {p: list(fields) for p, fields in provs.items()}
+                for k, provs in self.config_schema.items()
+            }
         return json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
     def has_signature(self) -> bool:

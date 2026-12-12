@@ -68,6 +68,10 @@ class PluginLLMGateway:
         self.config = dict(config or {})
         self.tool_manager = tool_manager
         self.system_prompt = (config or {}).get("system_prompt", "")
+        # provider 决定调用哪个 LLM 插件（openai / deepseek / 第三方 …）。
+        # 不传就会退化成"第一个注册的插件"，装了第二个 provider 后所有设备
+        # 都会被它接管——与 ASR 是同一类问题。
+        self.provider = (self.config.get("provider") or "").strip() or None
         # 进度心跳：pipeline 启动时挂进来。工具调用参数是插件内部流式累积的，
         # 那一段既不产出 token 也不产出音频，pipeline 只看得到"没动静"，
         # 长代码生成会被 30s 硬超时误杀（2026-12-05 实测：写大鱼吃小鱼 23s 被杀）。
@@ -123,6 +127,7 @@ class PluginLLMGateway:
                 err_token = None
                 try:
                     async for token in call_llm_chat(messages, config, self.tool_manager,
+                                                     provider=self.provider,
                                                      usage_sink=_usage_sink,
                                                      progress_hook=self._tick):
                         if token.startswith(LLM_ERROR_PREFIX):
@@ -172,7 +177,8 @@ class PluginLLMGateway:
         """非流式生成 - 收集所有 token 后返回完整文本"""
         result = ""
         config = self._build_plugin_config(kwargs.get("user_config"))
-        async for token in call_llm_chat(messages, config, self.tool_manager):
+        async for token in call_llm_chat(messages, config, self.tool_manager,
+                                         provider=self.provider):
             if not token.startswith("[LLM"):
                 result += token
         return result or "LLM not configured"
@@ -207,12 +213,15 @@ class PluginTTSSession:
     def __init__(self, config: dict | None = None, tool_manager=None):
         self._config = config or {}
         self._tool_manager = tool_manager
+        # provider 决定用哪个 TTS 插件；不传会退化成"第一个注册的插件"
+        self.provider = (self._config.get("provider") or "").strip() or None
 
     async def synthesize(self, text: str, cancel_event=None, **kwargs) -> AsyncIterator[TTSSynthEvent]:
         """流式合成 - 委托给 TTS 服务插件，逐事件产出（audio/subtitle）"""
         try:
             async for event in call_tts_synthesize(
                 text, self._config, self._tool_manager,
+                provider=self.provider,
             ):
                 if cancel_event and cancel_event.is_set():
                     break
@@ -234,6 +243,14 @@ class PluginTTSGateway:
 
     def __init__(self, config: dict | None = None):
         self.config = dict(config or {})
+        # provider 决定用哪个 TTS 插件（volcengine / 第三方 …），与 ASR/LLM 同规则
+        self.provider = (self.config.get("provider") or "").strip() or None
+        # 供 pipeline 的 Sender/_audio_duration_ms 判断帧格式（3.0 可原生输出 pcm）
+        self.audio_format = str(self.config.get("audio_format") or "mp3").lower()
+        try:
+            self.sample_rate = int(self.config.get("sample_rate") or 24000)
+        except (TypeError, ValueError):
+            self.sample_rate = 24000
 
     async def create_session(self, cancel_event=None, tool_manager=None):
         """创建 TTS 合成会话"""
@@ -263,6 +280,9 @@ class PluginASRGateway:
 
     def __init__(self, config: dict | None = None):
         self.config = config or {}
+        # provider 决定用哪个 ASR 插件（volcengine / tencent ...）；
+        # 不传时由适配器回退到"第一个注册的插件"
+        self.provider = (self.config.get("provider") or "").strip() or None
         self._plugin_session: ASRPluginSession | None = None
         self._tool_manager = None
         self._audio_ended: bool = False          # 音频发送是否已结束
@@ -290,7 +310,7 @@ class PluginASRGateway:
         self._final_set = False
         self._final_text = ""
         self._plugin_session = await create_asr_session(
-            self.config, self._tool_manager,
+            self.config, self._tool_manager, provider=self.provider,
         )
         return self._plugin_session is not None
 
@@ -325,7 +345,9 @@ class PluginASRGateway:
         """
         async def _warm():
             try:
-                created = await prewarm_asr(self.config, self._tool_manager)
+                created = await prewarm_asr(
+                    self.config, self._tool_manager, provider=self.provider
+                )
                 if created:
                     logger.info(f"[PluginASR] 设备连接预热 {created} 个 ASR 连接")
             except Exception as e:
@@ -361,25 +383,60 @@ class PluginASRGateway:
 # ═══════════════════════════════════════════════════════════════
 
 
-def create_plugin_llm_gateway(config=None, tool_manager=None) -> PluginLLMGateway | None:
-    """当 LLM 服务插件可用时创建插件网关，否则返回 None"""
-    if has_llm_plugin():
-        logger.info("[PluginGateway] 使用 LLM 插件网关")
+def create_plugin_llm_gateway(config=None, tool_manager=None, enabled_plugins=None) -> PluginLLMGateway | None:
+    """当该 provider 的 LLM 服务插件可用时创建插件网关，否则返回 None。
+
+    与 ASR 同样的两层判定：provider 精确匹配 + （可选插件）已安装。
+    只按"有任意 LLM 插件"来判断的话，装了第二个 provider 的插件后所有设备
+    都会被它接管，设备配置里选的模型形同虚设。
+    """
+    provider = ((config or {}).get("provider") or "").strip() or None
+    if has_llm_plugin(provider, enabled_plugins):
+        logger.info(f"[PluginGateway] 使用 LLM 插件网关（provider={provider or '默认'}）")
         return PluginLLMGateway(config=config, tool_manager=tool_manager)
+    if provider:
+        logger.info(
+            f"[PluginGateway] 未找到可用的 provider={provider} LLM 插件"
+            f"（未注册或未安装），回退内置网关"
+        )
     return None
 
 
-def create_plugin_tts_gateway(config=None) -> PluginTTSGateway | None:
-    """当 TTS 服务插件可用时创建插件网关，否则返回 None"""
-    if has_tts_plugin():
-        logger.info("[PluginGateway] 使用 TTS 插件网关")
+def create_plugin_tts_gateway(config=None, enabled_plugins=None) -> PluginTTSGateway | None:
+    """当该 provider 的 TTS 服务插件可用时创建插件网关，否则返回 None。
+
+    判定规则与 ASR / LLM 一致：provider 精确匹配 + （可选插件）已安装。
+    """
+    provider = ((config or {}).get("provider") or "").strip() or None
+    if has_tts_plugin(provider, enabled_plugins):
+        logger.info(f"[PluginGateway] 使用 TTS 插件网关（provider={provider or '默认'}）")
         return PluginTTSGateway(config=config)
+    if provider:
+        logger.info(
+            f"[PluginGateway] 未找到可用的 provider={provider} TTS 插件"
+            f"（未注册或未安装），回退内置网关"
+        )
     return None
 
 
-def create_plugin_asr_gateway(config=None) -> PluginASRGateway | None:
-    """当 ASR 服务插件可用时创建插件网关，否则返回 None"""
-    if has_asr_plugin():
-        logger.info("[PluginGateway] 使用 ASR 插件网关")
+def create_plugin_asr_gateway(config=None, enabled_plugins=None) -> PluginASRGateway | None:
+    """当该 provider 的 ASR 服务插件可用时创建插件网关，否则返回 None。
+
+    必须按 provider 判断：只装了火山 ASR 插件时，选腾讯应回退到腾讯内置网关，
+    而不是被火山插件"顶替"。
+
+    enabled_plugins 传入设备插件白名单时，可选服务插件还要"已安装"才生效
+    （见 has_asr_plugin）——否则未安装的插件会带着空凭据被调用。
+    """
+    provider = ((config or {}).get("provider") or "").strip() or None
+    if has_asr_plugin(provider, enabled_plugins):
+        logger.info(
+            f"[PluginGateway] 使用 ASR 插件网关（provider={provider or '默认'}）"
+        )
         return PluginASRGateway(config=config)
+    if provider:
+        logger.info(
+            f"[PluginGateway] 未找到可用的 provider={provider} ASR 插件"
+            f"（未注册或未安装），回退内置网关"
+        )
     return None

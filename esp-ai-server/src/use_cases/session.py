@@ -978,13 +978,21 @@ class Session:
         最后发 "03" 结束帧让设备回到待机。
         """
         import time as _time
+        from src.interfaces.tts_factory import TTSRoute, stream_audio
         from src.use_cases.voice_generator import VoiceGenerator
         vg = VoiceGenerator()
         sid = "0001"
         try:
             await self.channel.send_json({"type": "session_status", "status": "tts_chunk_start"})
-            gen = self.tts_processor.synthesize_audio(text, cancel_event=self.cancel_event)
-            async for audio in gen:
+            # 复用已装配好的网关，但通过 tts_factory 统一取音频块：
+            # 内置网关有 synthesize_audio()，插件网关只有 create_session().synthesize()，
+            # 直接调 self.tts_processor.synthesize_audio 在插件网关下会 AttributeError。
+            route = TTSRoute(
+                provider=getattr(self.user_config, "tts_type", "") or "volcengine",
+                gateway=self.tts_processor,
+                is_plugin=not hasattr(self.tts_processor, "synthesize_audio"),
+            )
+            async for audio in stream_audio(route, text):
                 if not audio or self.cancel_event.is_set():
                     break
                 await self.channel.send_bytes(vg.make_tts_frame(sid, audio, status="01"))

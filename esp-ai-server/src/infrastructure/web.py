@@ -139,9 +139,12 @@ async def lifespan(app: FastAPI):
             "api_key": settings.tts.api_key,
             "resource_id": settings.tts.resource_id or "",
             "voice_type": settings.tts.voice_type or "BV001_streaming",
+            "sample_rate": settings.tts.sample_rate,
             "speed_ratio": settings.tts.speed_ratio or 1.0,
             "volume_ratio": settings.tts.volume_ratio or 1.0,
             "pitch_ratio": settings.tts.pitch_ratio or 1.0,
+            "explicit_dialect": settings.tts.explicit_dialect or "",
+            "enable_subtitle": settings.tts.enable_subtitle,
             "enable_pool": settings.tts.enable_pool,
         }
         app.state.tts_gateway = create_tts_gateway(config=tts_config)
@@ -324,9 +327,10 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.error(f"[Shutdown] Error closing ASR pools: {e}")
 
-    from src.interfaces.tts_gateways import VolcEngineTTSGateway
+    from src.interfaces.tts_gateways import VolcEngineTTS3Gateway, VolcEngineTTSGateway
     try:
         await VolcEngineTTSGateway.close_pool()
+        await VolcEngineTTS3Gateway.close_pool()
         logger.info("[Shutdown] TTS pool closed")
     except Exception as e:
         logger.error(f"[Shutdown] Error closing TTS pool: {e}")

@@ -118,19 +118,53 @@ async def _call_plugin_tool(
 # ═══════════════════════════════════════════════════════════════
 
 
-def has_llm_plugin() -> bool:
-    """是否有 LLM 服务插件已安装。"""
-    return has_service_plugin("llm")
+def has_llm_plugin(provider: str | None = None, enabled_plugins=None) -> bool:
+    """是否有可用的 LLM 服务插件（按 provider 精确匹配 + 可选插件需已安装）。"""
+    return has_service_provider("llm", provider, enabled_plugins)
 
 
-def has_tts_plugin() -> bool:
-    """是否有 TTS 服务插件已安装。"""
-    return has_service_plugin("tts")
+def has_tts_plugin(provider: str | None = None, enabled_plugins=None) -> bool:
+    """是否有可用的 TTS 服务插件（按 provider 精确匹配 + 可选插件需已安装）。"""
+    return has_service_provider("tts", provider, enabled_plugins)
 
 
-def has_asr_plugin() -> bool:
-    """是否有 ASR 服务插件已安装。"""
-    return has_service_plugin("asr")
+def has_asr_plugin(provider: str | None = None, enabled_plugins=None) -> bool:
+    """是否有 ASR 服务插件已安装可用。
+
+    指定 provider 时只认"该 provider 对应的插件"是否注册——否则装了火山
+    ASR 插件就会把所有 provider（含腾讯）都接走，配置里的选择形同虚设。
+
+    enabled_plugins 传入设备的插件白名单时，可选的第三方服务插件还必须
+    "已安装"（在白名单内）才算可用：内置可选插件在服务端启动时全部加载并
+    注册 provider，若不校验白名单，用户只把 asr_provider 改成 tencent 却
+    没安装插件，就会拿空凭据去调插件，而不是回退内置网关。
+    """
+    return has_service_provider("asr", provider, enabled_plugins)
+
+
+def has_service_provider(service_type: str, provider: str | None = None, enabled_plugins=None) -> bool:
+    """某服务类型（asr/llm/tts）下是否有指定 provider 的插件可用。
+
+    provider 为空时退化为"该类型有任意插件"。
+    enabled_plugins 为 None 表示不校验安装状态（保持旧的"只要注册了就能用"），
+    传入集合/列表时则要求可选插件（非系统插件）必须已安装。
+    """
+    if not provider:
+        return has_service_plugin(service_type)
+
+    plugin_name = get_service_plugin(service_type, provider)
+    if plugin_name is None:
+        return False
+    if enabled_plugins is None:
+        return True
+
+    from src.infrastructure.plugin_loader import is_optional_plugin, is_system_plugin
+
+    # 系统核心插件随服务器提供，永远可用；可选插件必须在该设备白名单内
+    if is_optional_plugin(plugin_name) and not is_system_plugin(plugin_name):
+        allowed = set(enabled_plugins or ())
+        return plugin_name in allowed
+    return True
 
 
 def get_llm_providers() -> list[str]:

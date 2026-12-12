@@ -16,9 +16,12 @@ __all__ = [
     "XunfeiASRGateway",
     "create_asr_gateway",
     "VolcEngineTTSGateway",
+    "VolcEngineTTS3Gateway",
     "TTSSession",
     "VoiceGenerator",
     "create_tts_gateway",
+    "is_tts3",
+    "resolve_tts_api_version",
     "OpenAILLMGateway",
     "create_llm_gateway",
     "SessionState",
@@ -34,7 +37,9 @@ def __getattr__(name):
     ):
         from src.interfaces import gateways
         return getattr(gateways, name)
-    if name in ("VolcEngineTTSGateway", "TTSSession", "VoiceGenerator", "create_tts_gateway"):
+    if name in ("VolcEngineTTSGateway", "VolcEngineTTS3Gateway", "TTSSession",
+                "VoiceGenerator", "create_tts_gateway", "is_tts3",
+                "resolve_tts_api_version"):
         from src.interfaces import tts_gateways
         return getattr(tts_gateways, name)
     if name in ("OpenAILLMGateway", "create_llm_gateway"):

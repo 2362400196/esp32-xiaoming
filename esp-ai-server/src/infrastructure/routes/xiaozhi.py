@@ -175,6 +175,8 @@ async def _load_user_config(device_key: str):
 
     llm = cfg.get("llm") or {}
     ota = cfg.get("ota") or {}
+    from src.use_cases.provider_config import resolve_device_service_blocks
+    tts_blocks, tts_current, llm_blocks = resolve_device_service_blocks(cfg)
     return DeviceConfig(
         device_id=device_key,
         name=cfg.get("name") or "",
@@ -183,7 +185,9 @@ async def _load_user_config(device_key: str):
         llm_type=cfg.get("llm_type") or None,
         tts_type=cfg.get("tts_type") or None,
         asr_config=dict(cfg.get("asr_config") or {}),
-        tts_config=dict(cfg.get("tts_config") or {}),
+        tts_config=tts_current,
+        tts_config_blocks=tts_blocks,
+        llm_config_blocks=llm_blocks,
         music_config=dict(cfg.get("music") or {}),
         llm_api_key=llm.get("api_key") or "",
         llm_base_url=llm.get("base_url") or "",

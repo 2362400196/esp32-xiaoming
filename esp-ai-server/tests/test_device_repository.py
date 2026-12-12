@@ -167,7 +167,11 @@ class TestBasicCRUD:
         assert cfg["key"] == "test-key-123"
         assert cfg["asr_provider"] == "volcengine"
         assert cfg["llm"]["model"] == "deepseek-v4-flash"
-        assert cfg["tts_config"]["voice_type"] == "zh_female_vv_uranus_bigtts"
+        # tts_config 按 provider 分块存储：扁平旧数据会被归到 volcengine 名下
+        assert list(cfg["tts_config"]) == ["volcengine"]
+        assert cfg["tts_config"]["volcengine"]["voice_type"] == "zh_female_vv_uranus_bigtts"
+        # llm 凭据同样分块，旧列兜底合成到当前 provider
+        assert cfg["llm_config"]["openai"]["model"] == "deepseek-v4-flash"
         assert cfg["music"]["api_url"] == "http://192.168.31.176:2233"
         assert "amap-maps" in cfg["mcp_servers"]
         assert cfg["skills"] == ["guess_number", "gushi", "new"]
@@ -584,7 +588,9 @@ class TestSyncLoad:
         assert cfg["key"] == "test-key-123"
         assert cfg["asr_provider"] == "volcengine"
         assert cfg["llm"]["model"] == "deepseek-v4-flash"
-        assert cfg["tts_config"]["voice_type"] == "zh_female_vv_uranus_bigtts"
+        # tts_config 按 provider 分块存储：扁平旧数据会被归到 volcengine 名下
+        assert list(cfg["tts_config"]) == ["volcengine"]
+        assert cfg["tts_config"]["volcengine"]["voice_type"] == "zh_female_vv_uranus_bigtts"
         assert cfg["music"]["api_url"] == "http://192.168.31.176:2233"
         assert "amap-maps" in cfg["mcp_servers"]
         assert cfg["wakeup"]["text"] == "我在，你在忙吗"
@@ -704,7 +710,7 @@ class TestDictCompat:
         # 验证与 users.json 中已有的顶层字段
         expected_keys = {
             "name", "key", "asr_provider", "asr_config",
-            "llm_type", "llm",
+            "llm_type", "llm", "llm_config",
             "tts_type", "tts_config",
             "music", "mcp_servers", "wakeup",
             "rate_limit_rpm",

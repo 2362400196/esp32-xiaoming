@@ -6,11 +6,180 @@
   "description": "通过火山引擎 TTS WebSocket 接口提供语音合成服务",
   "api_version": "1.0",
   "permissions": [
-    "network"
+    "network",
+    "env_read"
   ],
   "provides": {
     "tts": [
       "volcengine"
     ]
+  },
+  "config_schema": {
+    "tts": {
+      "volcengine": [
+        {
+          "key": "api_key",
+          "label": "API Key",
+          "type": "password",
+          "secret": true,
+          "required": true,
+          "placeholder": "火山引擎语音合成 API Key"
+        },
+        {
+          "key": "resource_id",
+          "label": "模型",
+          "type": "select",
+          "default": "seed-tts-2.0",
+          "options": [
+            {
+              "label": "Seed TTS 1.0",
+              "value": "seed-tts-1.0"
+            },
+            {
+              "label": "Seed TTS 2.0",
+              "value": "seed-tts-2.0"
+            },
+            {
+              "label": "Seed TTS 3.0",
+              "value": "seed-tts-3.0"
+            },
+            {
+              "label": "声音复刻",
+              "value": "seed-icl-2.0"
+            }
+          ],
+          "help": "3.0 走 HTTP 流式接口，音色不能与 1.0/2.0 混用"
+        },
+        {
+          "key": "voice_type",
+          "label": "音色",
+          "type": "text",
+          "placeholder": "zh_female_vv_uranus_bigtts"
+        },
+        {
+          "key": "speed_ratio",
+          "label": "语速",
+          "type": "number",
+          "min": 0.2,
+          "max": 3,
+          "step": 0.05,
+          "default": 1.0
+        },
+        {
+          "key": "volume_ratio",
+          "label": "音量",
+          "type": "number",
+          "min": 0.1,
+          "max": 3,
+          "step": 0.05,
+          "default": 1.0
+        },
+        {
+          "key": "pitch_ratio",
+          "label": "音调",
+          "type": "number",
+          "min": 0.1,
+          "max": 3,
+          "step": 0.05,
+          "default": 1.0
+        },
+        {
+          "key": "explicit_dialect",
+          "label": "方言",
+          "type": "select",
+          "default": "",
+          "options": [
+            {
+              "label": "不指定",
+              "value": ""
+            },
+            {
+              "label": "北京话",
+              "value": "beijing"
+            },
+            {
+              "label": "东北话",
+              "value": "dongbei"
+            },
+            {
+              "label": "河南话",
+              "value": "henan"
+            },
+            {
+              "label": "陕西话",
+              "value": "shaanxi"
+            },
+            {
+              "label": "上海话",
+              "value": "shanghai"
+            },
+            {
+              "label": "四川话",
+              "value": "sichuan"
+            },
+            {
+              "label": "天津话",
+              "value": "tianjin"
+            },
+            {
+              "label": "粤语",
+              "value": "yue"
+            }
+          ]
+        },
+        {
+          "key": "enable_pool",
+          "label": "启用连接池",
+          "type": "toggle",
+          "default": true,
+          "group": "超时与连接池"
+        },
+        {
+          "key": "pool_max_size",
+          "label": "池最大连接数",
+          "type": "number",
+          "min": 1,
+          "max": 500,
+          "placeholder": "100",
+          "group": "超时与连接池"
+        },
+        {
+          "key": "pool_min_size",
+          "label": "池最小连接数",
+          "type": "number",
+          "min": 0,
+          "max": 100,
+          "placeholder": "2",
+          "group": "超时与连接池"
+        },
+        {
+          "key": "pool_heartbeat_interval",
+          "label": "心跳间隔（秒）",
+          "type": "number",
+          "min": 5,
+          "max": 300,
+          "placeholder": "30",
+          "group": "超时与连接池"
+        },
+        {
+          "key": "pool_idle_timeout",
+          "label": "空闲超时（秒）",
+          "type": "number",
+          "min": 10,
+          "max": 3600,
+          "placeholder": "300",
+          "group": "超时与连接池"
+        },
+        {
+          "key": "pool_connection_timeout",
+          "label": "连接超时（秒）",
+          "type": "number",
+          "min": 1,
+          "max": 60,
+          "placeholder": "15",
+          "group": "超时与连接池"
+        }
+      ]
+    }
   }
 }

@@ -52,8 +52,9 @@ class FakeLTMRepository:
         matched.sort(key=lambda i: self._access_counts.get(i.memory_id, 0), reverse=True)
         return matched[:limit]
 
-    async def find_all(self, device_id):
-        return [i for i in self._storage.get(device_id, []) if not i.deleted]
+    async def find_all(self, device_id, limit: int = 50):
+        items = [i for i in self._storage.get(device_id, []) if not i.deleted]
+        return items[:limit] if limit else items
 
     async def find_by_id(self, memory_id, device_id):
         for item in self._storage.get(device_id, []):

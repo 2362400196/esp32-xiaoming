@@ -146,6 +146,7 @@ async def tts_synthesize(text: str, voice: str | None = None, tool_manager=None)
             "volume_ratio": user_cfg.get("volume_ratio", settings.tts.volume_ratio or 1.0),
             "pitch_ratio": user_cfg.get("pitch_ratio", settings.tts.pitch_ratio or 1.0),
             "explicit_dialect": user_cfg.get("explicit_dialect", settings.tts.explicit_dialect or ""),
+            "enable_subtitle": user_cfg.get("enable_subtitle", settings.tts.enable_subtitle),
             "enable_pool": user_cfg.get("enable_pool", settings.tts.enable_pool),
         }
     if voice:

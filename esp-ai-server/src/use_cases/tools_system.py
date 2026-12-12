@@ -1088,6 +1088,8 @@ class PerUserToolManager:
         self._pending_device_state_future: asyncio.Future = None
         # 设备指令 ack 等待（send_device_command_ack 工具）：设备回发 instruct_ack 时 set_result
         self._pending_command_ack_future: asyncio.Future = None
+        # 蓝牙音箱连接结果等待（bt_speaker_connect 工具）：设备上报 bt_speaker_result 时 set_result
+        self._pending_bt_speaker_future: asyncio.Future = None
 
     def get_plugin_config(self, plugin: str, key: str, default: str = "") -> str:
         """读取设备级插件配置项（如天气插件的高德 Key）。"""

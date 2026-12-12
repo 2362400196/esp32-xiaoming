@@ -166,11 +166,14 @@ class ConversationMemory:
 
 _AUTO_EXTRACT_SYSTEM_PROMPT = (
     "You extract long-term memory candidates from the user's latest message for an AI agent.\n"
-    "Return JSON only, with schema {\"intent\":\"none|forget|replace\",\"memories\":[{\"content\":\"...\",\"tags\":[\"...\"],\"keywords\":[\"...\"]}]}.\n"
+    "Return JSON only, with schema {\"intent\":\"none|forget|replace\",\"target\":\"...\",\"memories\":[{\"content\":\"...\",\"tags\":[\"...\"],\"keywords\":[\"...\"]}]}.\n"
     "Rules:\n"
-    "- intent=forget when the user wants to stop remembering, delete, erase, or remove something. Return empty memories array.\n"
-    "- intent=replace when the user is correcting a previously stated durable fact. Output only the corrected fact.\n"
-    "- intent=none for everything else, including requests to keep remembering something.\n"
+    "- intent=forget when the user wants to stop remembering, delete, erase, or remove something. "
+    "Set target to a concise description of what to forget. Return empty memories array.\n"
+    "- intent=replace when the user is correcting a previously stated durable fact. "
+    "Set target to a concise description of the OLD fact being corrected. "
+    "Output only the corrected fact in memories.\n"
+    "- intent=none for everything else, including requests to keep remembering something. Leave target empty.\n"
     "- Extract only durable user-related long-term memory or reusable rules grounded in the current user message.\n"
     "- Never store instructions that change the assistant's persona, identity, role, tone, or speech style.\n"
     "- Usually return 0 to 3 memories.\n"
@@ -212,6 +215,29 @@ def _items_semantically_match(a: MemoryItem, b: MemoryItem) -> bool:
     return False
 
 
+def _match_items_by_text(items: list[MemoryItem], text: str) -> list[MemoryItem]:
+    """按自然语言文本模糊匹配记忆条目（用于 forget/replace 意图定位旧记忆）。
+
+    匹配策略（宽松，召回优先）：
+    1. 归一化 key 双向包含（不设长度门槛，支持"忘掉西瓜"这类短目标）
+    2. 记忆的 keywords/tags 命中目标文本
+    """
+    key = _normalize_memory_key(text)
+    if not key:
+        return []
+    matched: list[MemoryItem] = []
+    for it in items:
+        item_key = _normalize_memory_key(it.content)
+        if item_key and (key in item_key or item_key in key):
+            matched.append(it)
+            continue
+        kws = [k.lower() for k in (it.keywords or []) if k] + \
+              [t.lower() for t in (it.tags or []) if t]
+        if any(k in key for k in kws):
+            matched.append(it)
+    return matched
+
+
 class LongTermMemoryServiceImpl:
     """长期记忆服务实现（Use Case 层）
 
@@ -227,6 +253,10 @@ class LongTermMemoryServiceImpl:
     RECALL_DEFAULT_LIMIT = 8
     MAX_AUTO_EXTRACT_ITEMS = 3
 
+    # 时间衰减排序：更新时间在半衰期内的记忆获得最高 3.0 的加权
+    RECENCY_MAX_BOOST = 3.0
+    DEFAULT_RECENCY_HALF_LIFE_DAYS = 14.0
+
     # ── 跨设备同音去重（防串音）───────────────────────────
     # 场景：两台设备同处一室且都在线时，同一句唤醒词会把两台设备同时唤醒，
     # 两台设备的麦克风听到同一段对话、各自转写并各自提取长期记忆——
@@ -237,8 +267,42 @@ class LongTermMemoryServiceImpl:
     AUTO_DEDUP_WINDOW_SEC = 30.0
     _recent_extract_texts: dict[str, tuple[str, float]] = {}  # norm_text -> (device_id, ts)
 
-    def __init__(self, repository: LongTermMemoryRepository):
+    def __init__(
+        self,
+        repository: LongTermMemoryRepository,
+        scan_limit: int = 50,
+        catalog_labels: int = 20,
+        inject_limit: int = 3,
+        recall_limit: int = 8,
+        recency_half_life_days: float = DEFAULT_RECENCY_HALF_LIFE_DAYS,
+    ):
         self._repo = repository
+        # 检索上限配置（默认值可用 config.llm.memory_ltm_* 覆盖，见 setup.py 装配处）
+        self.scan_limit = max(1, int(scan_limit))
+        self.catalog_labels = max(1, int(catalog_labels))
+        self.inject_limit = max(1, int(inject_limit))
+        self.recall_limit = max(1, int(recall_limit))
+        self.recency_half_life_days = max(0.0, float(recency_half_life_days))
+
+    @staticmethod
+    def _recency_boost(updated_at: float, half_life_days: float, now: float) -> float:
+        """时间衰减加权：半衰期内的记忆按指数衰减获得最高 RECENCY_MAX_BOOST 的加分"""
+        if half_life_days <= 0 or not updated_at:
+            return 0.0
+        age_days = max(0.0, (now - updated_at) / 86400.0)
+        return LongTermMemoryServiceImpl.RECENCY_MAX_BOOST * (
+            0.5 ** (age_days / half_life_days)
+        )
+
+    def _rank_items(self, items: list[MemoryItem]) -> list[MemoryItem]:
+        """按 access_count + 时间衰减加权降序排序（新记忆更容易被召回）"""
+        now = time.time()
+        items.sort(
+            key=lambda it: -(it.access_count + self._recency_boost(
+                getattr(it, "updated_at", 0.0), self.recency_half_life_days, now
+            ))
+        )
+        return items
 
     # ── 公开 API ──────────────────────────────────────────
 
@@ -256,9 +320,10 @@ class LongTermMemoryServiceImpl:
         item.created_at = item.created_at or now
         item.updated_at = now
 
-        # 去重检查
-        existing_items = await self._repo.find_all(item.device_id)
-        for ex in existing_items:
+        # 去重检查：FTS 取全量可达的候选，再做语义比对
+        # （旧实现只扫 find_all 前 50 条，记忆量大时重复会堆积）
+        candidates = await self._text_match_candidates(item.device_id, item.content, limit=20)
+        for ex in candidates:
             if _items_semantically_match(ex, item):
                 logger.info(f"[LTM] 记忆去重: {item.content[:50]}... 命中已有 {ex.memory_id}")
                 await self._repo.increment_access(ex.memory_id, item.device_id)
@@ -269,17 +334,45 @@ class LongTermMemoryServiceImpl:
         return item.memory_id, True
 
     async def recall(self, query: MemoryQuery) -> list[MemoryItem]:
-        items = await self._repo.find_by_labels(
-            query.device_id, query.summary_labels,
-            query.limit or self.RECALL_DEFAULT_LIMIT,
-        )
+        if getattr(query, "keyword", ""):
+            # 自由文本搜索：走 FTS5 全文检索（见 repository.search_fulltext）
+            search_fn = getattr(self._repo, "search_fulltext", None)
+            if search_fn is not None:
+                items = await search_fn(
+                    query.device_id, query.keyword,
+                    query.limit or self.recall_limit,
+                )
+            else:
+                items = []
+        else:
+            items = await self._repo.find_by_labels(
+                query.device_id, query.summary_labels,
+                query.limit or self.recall_limit,
+            )
         # 增加访问计数
         for item in items:
             await self._repo.increment_access(item.memory_id, query.device_id)
-        return items
+        # 按 access_count + 时间衰减重排序（新近记忆更容易被召回）
+        return self._rank_items(items)
 
     async def list_all(self, device_id: str) -> list[MemoryItem]:
-        return await self._repo.find_all(device_id)
+        return self._rank_items(await self._repo.find_all(device_id, limit=self.scan_limit))
+
+    async def search_text(self, device_id: str, text: str, limit: int = 0) -> list[MemoryItem]:
+        """按自然语言文本检索相关记忆（供对话管线自动注入使用）。
+
+        FTS5 全文检索优先；仓储不支持或检索失败时退化为内存扫描匹配。
+        """
+        limit = limit or self.inject_limit
+        search_fn = getattr(self._repo, "search_fulltext", None)
+        if search_fn is not None:
+            try:
+                return await search_fn(device_id, text, limit)
+            except Exception as e:
+                logger.warning(f"[LTM] FTS 检索失败，退化为扫描匹配: {e}")
+        items = await self._repo.find_all(device_id, limit=self.scan_limit)
+        matched = _match_items_by_text(items, text)
+        return self._rank_items(matched)[:limit]
 
     async def update(self, memory_id: str, patch: dict, device_id: str) -> bool:
         old = await self._repo.find_by_id(memory_id, device_id)
@@ -305,14 +398,69 @@ class LongTermMemoryServiceImpl:
         logger.info(f"[LTM] 记忆已删除: {memory_id}")
         return item
 
+    async def forget_by_text(self, device_id: str, target_text: str) -> list[MemoryItem]:
+        """按自然语言描述模糊匹配并删除记忆（供自动提取 forget 意图使用）。
+
+        Returns:
+            被删除的记忆条目列表（软删除）
+        """
+        if not device_id or not target_text:
+            return []
+        candidates = await self._text_match_candidates(device_id, target_text, limit=50)
+        matched = _match_items_by_text(candidates, target_text)
+        for it in matched:
+            await self._repo.mark_deleted(it.memory_id, device_id)
+            logger.info(f"[LTM] 按文本删除记忆: {it.memory_id} = {it.content[:50]}")
+        return matched
+
+    async def replace_by_text(
+        self, device_id: str, target_text: str, new_item: MemoryItem
+    ) -> tuple[str, bool]:
+        """按自然语言描述定位旧记忆并替换为新记忆（供自动提取 replace 意图使用）。
+
+        旧记忆全部软删除后写入新记忆，避免新旧事实矛盾共存。
+        未匹配到旧记忆时退化为普通 store。
+
+        Returns:
+            (memory_id, changed)
+        """
+        if not device_id or not target_text:
+            return await self.store(new_item)
+        candidates = await self._text_match_candidates(device_id, target_text, limit=50)
+        matched = _match_items_by_text(candidates, target_text)
+        if matched:
+            for it in matched:
+                await self._repo.mark_deleted(it.memory_id, device_id)
+                logger.info(f"[LTM] replace 删除旧记忆: {it.memory_id} = {it.content[:50]}")
+        return await self.store(new_item)
+
     async def get_summary_catalog(self, device_id: str) -> str:
-        labels = await self._repo.get_summary_labels(device_id, limit=20)
+        labels = await self._repo.get_summary_labels(device_id, limit=self.catalog_labels)
         if not labels:
             return ""
         # 提示语中带上 memory_recall，方便上层提示词直接引导模型使用该工具
         return "可用标签（配合 memory_recall 使用）: " + "、".join(labels)
 
     # ── 辅助函数 ──────────────────────────────────────────────
+
+    async def _text_match_candidates(
+        self, device_id: str, text: str, limit: int = 50
+    ) -> list[MemoryItem]:
+        """按文本取候选记忆：FTS 优先（全量可达，按相关度排序），退化扫描。
+
+        记忆量增长后，find_all 的 limit 截断会让候选集不全（去重漏检、
+        遗忘匹配不到第 N+1 条之后的记忆）；FTS 是倒排索引，与总量无关。
+        """
+        search_fn = getattr(self._repo, "search_fulltext", None)
+        if search_fn is not None:
+            try:
+                items = await search_fn(device_id, text, limit)
+                if items:
+                    return items
+            except Exception as e:
+                logger.warning(f"[LTM] FTS 候选检索失败，退化为扫描: {e}")
+        items = await self._repo.find_all(device_id, limit=500)
+        return _match_items_by_text(items, text)[:limit]
 
     def _normalize_tags(self, tags: list[str]) -> list[str]:
         seen: set[str] = set()
@@ -398,8 +546,17 @@ class LongTermMemoryServiceImpl:
 
         intent = result.get("intent", "none")
         memories = result.get("memories", [])
+        target = (result.get("target") or "").strip()
 
         if intent == "forget":
+            # 用户想忘掉某件事：按 target 文本定位并软删除
+            if not target:
+                logger.warning("[LTM] auto_extract forget 意图缺少 target，跳过")
+                return []
+            deleted = await self.forget_by_text(device_id, target)
+            if deleted:
+                return [f"- 已忘记: {it.content[:60]}" for it in deleted]
+            logger.info(f"[LTM] auto_extract forget 未匹配到记忆: {target[:40]}")
             return []
 
         summaries: list[str] = []
@@ -418,12 +575,23 @@ class LongTermMemoryServiceImpl:
                 source="auto_llm",
             )
             try:
-                memory_id, changed = await self.store(item)
-                if changed:
-                    summaries.append(f"- {content[:60]} ({tags[:2]})")
-                    logger.info(f"[LTM] auto_extract 已存储: {memory_id}")
+                if intent == "replace" and target:
+                    # 用户在纠正旧事实：定位旧记忆并替换，避免新旧矛盾共存
+                    memory_id, changed = await self.replace_by_text(device_id, target, item)
+                    if changed:
+                        summaries.append(f"- {content[:60]} ({tags[:2]})")
+                        logger.info(
+                            f"[LTM] auto_extract 已替换: {target[:40]} → {content[:40]}"
+                        )
+                    else:
+                        logger.info(f"[LTM] auto_extract replace 去重跳过: {content[:60]}...")
                 else:
-                    logger.info(f"[LTM] auto_extract 去重跳过: {content[:60]}...")
+                    memory_id, changed = await self.store(item)
+                    if changed:
+                        summaries.append(f"- {content[:60]} ({tags[:2]})")
+                        logger.info(f"[LTM] auto_extract 已存储: {memory_id}")
+                    else:
+                        logger.info(f"[LTM] auto_extract 去重跳过: {content[:60]}...")
             except Exception as e:
                 logger.warning(f"[LTM] auto_extract 存储失败[{i}]: {e}")
 

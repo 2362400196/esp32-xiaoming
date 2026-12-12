@@ -742,15 +742,26 @@ async def get_plugin_logs(
     name: str,
     limit: int = Query(100, ge=1, le=500, description="返回条数（最新在前）"),
     level: str | None = Query(None, description="按级别过滤: debug/info/warn/error/stderr"),
+    since_seq: int | None = Query(
+        None,
+        ge=0,
+        description="只返回游标之后的日志。前端首次拉取时不传，用返回的 seq 做基线，之后每次传基线即可只拿「本次窗口」的新日志",
+    ),
     _admin=Depends(require_admin),
 ):
     """查询插件运行日志（加载错误、工具异常、SDK 错误、开发者自定义日志）。
 
     用法: GET /api/v1/plugins/weather/logs?limit=50&level=error
+          GET /api/v1/plugins/weather/logs?since_seq=1234
+
+    返回体：
+        data: 日志数组（最新在前），每项含 seq（历史日志 seq 恒为 0）
+        seq:  当前全局游标——把它作为下一次请求的 since_seq 即可增量拉取
     """
-    from src.infrastructure.plugin_log_store import get_logs
-    entries = get_logs(name, limit=limit, level=level)
-    return {"code": 0, "message": "ok", "data": entries}
+    from src.infrastructure.plugin_log_store import get_logs_with_cursor
+
+    entries, cur = get_logs_with_cursor(name, limit=limit, level=level, since_seq=since_seq)
+    return {"code": 0, "message": "ok", "data": entries, "seq": cur}
 
 
 @router.delete("/api/v1/plugins/{name}/logs")
@@ -784,6 +795,39 @@ async def list_optional_plugins(user=Depends(get_current_user_optional)):
         p["installed"] = p["name"] in enabled_set
 
     return {"code": 0, "message": "ok", "data": plugins}
+
+
+@router.get("/api/v1/plugins/providers")
+async def list_service_providers(
+    kind: str = Query("", description="asr / llm / tts，留空返回全部"),
+    device_id: str | None = None,
+    user=Depends(get_current_user_optional),
+):
+    """列出设备配置页可选的引擎/提供商（按插件安装状态过滤）。
+
+    可用 = 系统核心插件（随服务器提供，免安装）
+         + 已安装（在设备 enabled_plugins 白名单内）的可选服务插件。
+    未安装的可选插件（如未安装的 asr_tencent）不会返回，避免设置页出现
+    "没装却能选"的引擎。
+    """
+    from src.infrastructure.plugin_loader import get_service_provider_items
+
+    kinds = [kind] if kind in ("asr", "llm", "tts") else ["asr", "llm", "tts"]
+    enabled: set[str] = set()
+    if user:
+        enabled = await _get_enabled_plugins_for(user, device_id)
+
+    data: dict[str, list[dict]] = {}
+    for k in kinds:
+        items = get_service_provider_items(k)
+        for it in items:
+            it["installed"] = bool(
+                it["system"] or not it["optional"] or it["plugin"] in enabled
+            )
+        data[k] = items
+
+    return {"code": 0, "message": "ok", "data": data}
+
 
 
 @router.post("/api/v1/plugins/optional/{name}/install")
@@ -914,6 +958,21 @@ async def uninstall_optional_plugin(
     except Exception as e:
         logger.warning(f"[卸载] 清理设备启用列表失败（不影响卸载）: {e}")
 
+    # 服务类插件（asr/llm/tts）卸载后，把仍指向它的设备选择复位到默认 provider，
+    # 否则设备配置悬空：既没有插件可用，内置网关也缺凭据。
+    try:
+        reset_devices = await _reset_device_service_provider(name)
+        for dev_id in reset_devices:
+            try:
+                from src.infrastructure.web import _hot_reload_device_config
+                _hot_reload_device_config(dev_id)
+            except Exception:
+                pass
+        if reset_devices:
+            logger.info(f"[卸载] 已复位 {len(reset_devices)} 个设备的服务 provider: {name}")
+    except Exception as e:
+        logger.warning(f"[卸载] 复位设备 provider 失败（不影响卸载）: {e}")
+
     # 用户安装的插件：禁用 + 停止子进程 + 删除插件目录
     source = get_plugin_source(name)
     deleted = False
@@ -957,6 +1016,19 @@ async def _get_user_enabled_plugins(user) -> set[str]:
         return set(enabled)
 
 
+async def _get_enabled_plugins_for(user, device_id: str | None = None) -> set[str]:
+    """获取指定设备（缺省取用户第一个设备）的 enabled_plugins 集合。"""
+    async with get_session_ctx() as session:
+        stmt = select(DeviceModel).where(DeviceModel.user_id == user.id)
+        if device_id:
+            stmt = stmt.where(DeviceModel.device_id == device_id)
+        result = await session.execute(stmt.limit(1))
+        model = result.scalar_one_or_none()
+        if model is None:
+            return set()
+        return set(model.enabled_plugins or [])
+
+
 async def _remove_plugin_from_all_devices(plugin_name: str) -> list[str]:
     """从所有设备的 enabled_plugins 白名单中移除该插件（卸载时调用，直接 DB 更新）。
 
@@ -974,6 +1046,42 @@ async def _remove_plugin_from_all_devices(plugin_name: str) -> list[str]:
             enabled = model.enabled_plugins or []
             if plugin_name in enabled:
                 model.enabled_plugins = [p for p in enabled if p != plugin_name]
+                session.add(model)
+                affected.append(model.device_id)
+    return affected
+
+
+async def _reset_device_service_provider(plugin_name: str) -> list[str]:
+    """把设备上指向该插件 provider 的服务选择回退成默认（ASR → 空）。
+
+    卸载 asr_tencent 时若设备 asr_provider 仍是 "tencent"，会话建立时会去找腾讯
+    网关；插件已不可用、内置网关又没有凭据，设备就再也识别不出语音。所以卸载服务
+    插件必须同时把设备的选择复位，让会话回到 .env 的默认 provider（volcengine）。
+
+    Returns:
+        被复位的设备 device_id 列表。
+    """
+    from src.infrastructure.plugin_loader import get_plugin_manifest
+    from src.infrastructure.db.session import get_session_ctx
+    from src.infrastructure.db.models.device import DeviceModel
+    from sqlalchemy import select
+
+    manifest = get_plugin_manifest(plugin_name)
+    provides = getattr(manifest, "provides", None) or {}
+    asr_providers = {p for p in (provides.get("asr") or []) if p}
+    if not asr_providers:
+        return []
+
+    affected: list[str] = []
+    async with get_session_ctx() as session:
+        result = await session.execute(select(DeviceModel))
+        for model in result.scalars():
+            if (model.asr_provider or "") in asr_providers:
+                logger.info(
+                    f"[卸载] 设备 {model.device_id} 的 ASR provider "
+                    f"'{model.asr_provider}' 随之回退为默认"
+                )
+                model.asr_provider = ""
                 session.add(model)
                 affected.append(model.device_id)
     return affected

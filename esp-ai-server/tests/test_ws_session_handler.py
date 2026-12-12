@@ -205,9 +205,13 @@ def _init_patches(asr_error=False, llm_error=False, tts_error=False):
     else:
         stack.enter_context(patch("src.interfaces.ws_session.setup.create_llm_gateway", return_value=MagicMock()))
     if tts_error:
-        stack.enter_context(patch("src.interfaces.ws_session.setup.create_tts_gateway", side_effect=Exception("TTS fail")))
+        # 装配已收敛到 tts_factory，这里 patch 路由构造函数
+        stack.enter_context(patch("src.interfaces.ws_session.setup.build_tts_route", side_effect=Exception("TTS fail")))
     else:
-        stack.enter_context(patch("src.interfaces.ws_session.setup.create_tts_gateway", return_value=MagicMock()))
+        stack.enter_context(patch(
+            "src.interfaces.ws_session.setup.build_tts_route",
+            return_value=MagicMock(gateway=MagicMock(), provider="volcengine", is_plugin=True),
+        ))
     stack.enter_context(patch("src.interfaces.ws_session.setup.SqlShortTermMemoryRepository"))
     stack.enter_context(patch("src.interfaces.ws_session.setup.Session"))
     stack.enter_context(patch("src.interfaces.ws_session.setup.VoiceGenerator"))

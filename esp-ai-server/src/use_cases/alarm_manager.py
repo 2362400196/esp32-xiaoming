@@ -13,6 +13,8 @@ from typing import Any, Optional
 from src.infrastructure.logging import get_logger
 from src.infrastructure.task_manager import background_task
 from src.infrastructure.db.repositories.growth_repositories import AlarmRepository
+from src.interfaces.tts_factory import build_tts_route, close_route, stream_audio
+from src.interfaces.tts_gateways import VoiceGenerator
 from src.use_cases._plugin_helpers import http_request, play_music_url
 
 logger = get_logger("alarm")
@@ -464,50 +466,39 @@ class AlarmManager:
 
     async def _play_tts(self, channel, device, text: str) -> None:
         """合成 TTS 并直接发送音频帧（不经过 session_start/iat_start）。"""
+        route = None
         try:
-            from src.infrastructure.config import get_settings
-            from src.interfaces.tts_gateways import create_tts_gateway, VoiceGenerator
-            settings = get_settings()
-
+            # 统一走 tts_factory：provider 由设备决定，凭据字段交给插件解释
+            # （腾讯是 app_id/secret_id/secret_key，不是 api_key）。
             user_config = device.get("user_config")
-            _tts_cfg = None
-            if user_config and hasattr(user_config, 'tts_config') and user_config.tts_config:
-                _u = user_config.tts_config
-                _tts_cfg = {
-                    "api_key": _u.get("api_key", settings.tts.api_key),
-                    "resource_id": _u.get("resource_id") or settings.tts.resource_id or "",
-                    "voice_type": _u.get("voice_type", settings.tts.voice_type or "BV001_streaming"),
-                    "sample_rate": settings.tts.sample_rate or 24000,
-                    "speed_ratio": _u.get("speed_ratio", settings.tts.speed_ratio or 1.0),
-                    "volume_ratio": _u.get("volume_ratio", settings.tts.volume_ratio or 1.0),
-                    "pitch_ratio": _u.get("pitch_ratio", settings.tts.pitch_ratio or 1.0),
-                    "enable_pool": settings.tts.enable_pool,
-                }
-            volc_tts = create_tts_gateway(config=_tts_cfg)
-            tts_session = await volc_tts.create_session()
-            if tts_session:
-                vg = VoiceGenerator()
-                audio_chunks = []
-                async for chunk in tts_session.synthesize_audio(text):
-                    if chunk:
-                        audio_chunks.append(chunk)
-                if audio_chunks:
-                    await channel.send_json({"type": "play_audio", "tts_task_id": "0010"})
-                    await asyncio.sleep(0.1)
-                    await channel.send_json({"type": "session_status", "status": "tts_chunk_start"})
-                    await asyncio.sleep(0.05)
-                    for chunk in audio_chunks:
-                        frame = vg.make_tts_frame("0010", chunk, "00")
-                        await channel.send_bytes(frame)
-                        await asyncio.sleep(0.02)
-                    await channel.send_bytes(vg.make_end_frame("0010"))
-                    await asyncio.sleep(0.05)
-                    await channel.send_json({"type": "session_status", "status": "tts_real_end"})
-                    logger.info(f"[Alarm] TTS 音频已发送: {len(audio_chunks)} 帧, {text[:20]}")
-                await tts_session.close()
-            await volc_tts.close()
+            route = build_tts_route(user_config, purpose="闹钟")
+            if route is None:
+                logger.error("[Alarm] 该 provider 无可用 TTS 实现，跳过播报")
+                return
+
+            vg = VoiceGenerator()
+            audio_chunks = []
+            async for chunk in stream_audio(route, text):
+                if chunk:
+                    audio_chunks.append(chunk)
+            if audio_chunks:
+                await channel.send_json({"type": "play_audio", "tts_task_id": "0010"})
+                await asyncio.sleep(0.1)
+                await channel.send_json({"type": "session_status", "status": "tts_chunk_start"})
+                await asyncio.sleep(0.05)
+                for chunk in audio_chunks:
+                    frame = vg.make_tts_frame("0010", chunk, "00")
+                    await channel.send_bytes(frame)
+                    await asyncio.sleep(0.02)
+                await channel.send_bytes(vg.make_end_frame("0010"))
+                await asyncio.sleep(0.05)
+                await channel.send_json({"type": "session_status", "status": "tts_real_end"})
+                logger.info(f"[Alarm] TTS 音频已发送: {len(audio_chunks)} 帧, {text[:20]}")
         except Exception as e:
             logger.error(f"[Alarm] TTS 播报失败: {e}")
+        finally:
+            if route is not None:
+                await close_route(route)
 
 
 def alarm_type_text(t: str) -> str:

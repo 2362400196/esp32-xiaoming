@@ -187,6 +187,14 @@ class PluginManager:
         plugin_id = manifest.id
         dest_dir = self.INSTALLED_DIR / plugin_id
 
+        # 3.6 系统核心服务插件（asr/llm/tts 基础能力）只允许系统自身更新，
+        #     禁止第三方包用同 ID 覆盖——否则一次安装就能替换掉语音链路的实现
+        from src.infrastructure.plugin_loader import is_system_plugin as _is_system
+        if _is_system(plugin_id) and (manifest.author or "").lower() != "system":
+            msg = f"插件 {plugin_id} 是系统核心服务插件，不可被第三方包覆盖"
+            logger.warning(f"[插件管理] {msg}")
+            return {"success": False, "message": msg, "tools": []}
+
         # 4. 如已存在同 ID 插件，备份旧版并卸载（支持覆盖安装 + 失败回滚）
         old_backup_version = None
         if dest_dir.exists():
@@ -413,11 +421,20 @@ class PluginManager:
         from src.infrastructure.plugin_loader import (
             is_builtin_plugin,
             is_installed_plugin,
+            is_system_plugin,
         )
 
-        # 1. 校验非内置插件
+        # 1. 校验非内置/非系统插件
+        #    系统核心服务插件（author=system 且提供 asr/llm/tts）即使放在
+        #    data/plugins/installed 下，也属于"随服务器分发的内置插件"，不可卸载；
+        #    否则卸载掉火山 ASR/TTS/DeepSeek LLM 后整套语音链路直接不可用。
         if is_builtin_plugin(plugin_name) and not is_installed_plugin(plugin_name):
             msg = f"内置插件 {plugin_name} 不可卸载"
+            logger.warning(f"[插件管理] {msg}")
+            return {"success": False, "message": msg}
+
+        if is_system_plugin(plugin_name):
+            msg = f"系统核心服务插件 {plugin_name} 不可卸载（ASR/LLM/TTS 基础能力）"
             logger.warning(f"[插件管理] {msg}")
             return {"success": False, "message": msg}
 

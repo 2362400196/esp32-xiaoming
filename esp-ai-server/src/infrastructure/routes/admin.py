@@ -12,10 +12,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import secrets
 import time
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -40,6 +42,11 @@ from src.infrastructure.db.models.marketplace import (
 )
 from src.infrastructure.db.models.user import UserModel
 from src.infrastructure.db.session import get_session_ctx
+from src.use_cases.provider_config import (
+    DEFAULT_PROVIDERS,
+    normalize_provider_blocks,
+    select_provider_block,
+)
 from src.infrastructure.logging import get_logger
 from src.infrastructure.security_jwt import hash_password, require_admin
 from src.infrastructure.web import get_device_registry, get_speaker
@@ -1445,32 +1452,71 @@ async def _check_llm_connectivity() -> dict:
         return {"status": "error", "message": str(e)[:200]}
 
 
+_TTS_PROBE_CACHE: dict[str, tuple[float, dict]] = {}
+_TTS_PROBE_TTL = 60.0  # 3.0 探测会真实合成 2 个字符，健康页频繁刷新时复用结果
+
+
 async def _check_tts_connectivity() -> dict:
-    """TTS 连通性：建立到火山引擎 TTS 的 WebSocket 连接（验证可达性与鉴权）"""
+    """TTS 连通性：按当前音色/版本建立探测连接（2.0 用 WS 握手，3.0 用真实合成探测）"""
     from src.infrastructure.config import get_settings
     settings = get_settings()
     api_key = settings.tts.api_key
     voice_type = settings.tts.voice_type
+    resource_id = settings.tts.resource_id
     if not api_key:
-        dev = await _first_device_with(lambda d: bool((d.tts_config or {}).get("api_key")))
+        dev = await _first_device_with(
+            lambda d: any(
+                bool((b or {}).get("api_key"))
+                for b in normalize_provider_blocks(
+                    d.tts_config, d.tts_type or DEFAULT_PROVIDERS["tts"]
+                ).values()
+            )
+        )
         if dev:
-            tts_cfg = dev.tts_config or {}
+            # tts_config 已按 provider 分块：取设备当前 provider 的那一块
+            tts_cfg = select_provider_block(
+                normalize_provider_blocks(
+                    dev.tts_config, dev.tts_type or DEFAULT_PROVIDERS["tts"]
+                ),
+                dev.tts_type,
+                DEFAULT_PROVIDERS["tts"],
+            )
             api_key = tts_cfg.get("api_key")
             voice_type = tts_cfg.get("voice_type") or voice_type
+            resource_id = tts_cfg.get("resource_id") or resource_id
     if not api_key:
         return {"status": "skipped", "reason": "未配置 TTS API Key"}
+
+    from src.interfaces.tts_gateways import create_tts_gateway, resolve_tts_api_version
+    version = resolve_tts_api_version(resource_id or "", voice_type or "")
+    cache_key = f"{hashlib.sha1(api_key.encode()).hexdigest()[:12]}:{voice_type}:{version}"
+    cached = _TTS_PROBE_CACHE.get(cache_key)
+    if cached and time.time() - cached[0] < _TTS_PROBE_TTL:
+        return dict(cached[1])
+
     try:
-        from src.interfaces.tts_gateways import VolcEngineTTSGateway
-        gateway = VolcEngineTTSGateway({"api_key": api_key, "voice_type": voice_type})
+        gateway = create_tts_gateway({
+            "api_key": api_key,
+            "voice_type": voice_type,
+            "resource_id": resource_id,
+        })
         start = time.monotonic()
-        conn = await asyncio.wait_for(gateway._create_connection(), timeout=10)
-        try:
-            await conn.close()
-        except Exception:
-            pass
-        return {"status": "ok", "latency_ms": round((time.monotonic() - start) * 1000)}
+        await asyncio.wait_for(gateway.probe(), timeout=10)
+        result = {
+            "status": "ok",
+            "latency_ms": round((time.monotonic() - start) * 1000),
+            "api_version": version,
+        }
+        close = getattr(gateway, "aclose", None)
+        if callable(close):
+            with suppress(Exception):
+                await close()
+        _TTS_PROBE_CACHE[cache_key] = (time.time(), result)
+        return result
     except Exception as e:
-        return {"status": "error", "message": str(e)[:200]}
+        result = {"status": "error", "message": str(e)[:300], "api_version": version}
+        _TTS_PROBE_CACHE[cache_key] = (time.time(), result)
+        return result
 
 
 async def _check_asr_connectivity() -> dict:
@@ -1617,9 +1663,19 @@ async def admin_health_check(_: UserModel = Depends(require_admin)):
         devices = (await session.execute(select(DeviceModel))).scalars().all()
         asr_configured = sum(1 for d in devices if d.asr_provider)
         llm_configured = sum(1 for d in devices if d.llm_type)
-        # TTS 实际生效依赖 tts_config.api_key（tts_type 仅前端创建时写入，
+        # TTS 实际生效依赖任一 provider 块里的 api_key（tts_type 仅前端创建时写入，
         # 通过 WebSocket 自动注册/网页保存的设备可能为空），故两者任一非空即视为已配置
-        tts_configured = sum(1 for d in devices if d.tts_type or (d.tts_config or {}).get("api_key"))
+        tts_configured = sum(
+            1
+            for d in devices
+            if d.tts_type
+            or any(
+                bool((b or {}).get("api_key"))
+                for b in normalize_provider_blocks(
+                    d.tts_config, d.tts_type or DEFAULT_PROVIDERS["tts"]
+                ).values()
+            )
+        )
         results["services"] = {"status": "ok", "asr_configured": asr_configured, "llm_configured": llm_configured, "tts_configured": tts_configured}
 
     # 5. 系统资源

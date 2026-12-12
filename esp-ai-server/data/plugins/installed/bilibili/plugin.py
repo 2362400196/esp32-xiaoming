@@ -37,5 +37,6 @@ async def get_quote(tool_manager=None) -> str:
         title = item.get("title", "未知")
         hot = item.get("hot_value", item.get("hot", ""))
         lines.append(f"  {rank}. {title}（{hot}）")
+        print("今日B站热榜：\n" + "\n".join(lines))
 
     return "今日B站热榜：\n" + "\n".join(lines)

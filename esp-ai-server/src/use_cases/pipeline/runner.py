@@ -164,6 +164,26 @@ class RunnerMixin:
         async def _memory_block() -> str:
             if not (self.ltm_service and iat_text and len(iat_text) > 3):
                 return ""
+            _inject_limit = getattr(self.ltm_service, "inject_limit", 3) or 3
+
+            # 优先 FTS5 全文检索（服务层内部带兜底）
+            if hasattr(self.ltm_service, "search_text"):
+                try:
+                    _fts_items = await self.ltm_service.search_text(
+                        self.device_id, iat_text, limit=_inject_limit
+                    )
+                    if _fts_items:
+                        logger.info(f"[Pipeline] FTS 命中 {len(_fts_items)} 条相关记忆")
+                        _mem_block = (
+                            "\n\n[Relevant Memories]\n"
+                            "以下是和你当前话题相关的记忆，回答时可以自然联系：\n"
+                        )
+                        for _m in _fts_items[:_inject_limit]:
+                            _mem_block += f"- {_m.content}\n"
+                        return _mem_block + "[/Relevant Memories]"
+                except Exception as e:
+                    logger.warning(f"[Pipeline] FTS 记忆检索失败: {e}")
+
             _now = time.time()
             if _pcache.ltm_items is not None and (_now - _pcache.ltm_items_ts) < PROMPT_CACHE_TTL:
                 _all_items = _pcache.ltm_items
@@ -197,7 +217,7 @@ class RunnerMixin:
                 return ""
             logger.info(f"[Pipeline] 自动注入 {len(_matched)} 条相关记忆")
             _mem_block = "\n\n[Relevant Memories]\n以下是和你当前话题相关的记忆，回答时可以自然联系：\n"
-            for _score, _m in _matched[:3]:
+            for _score, _m in _matched[:_inject_limit]:
                 _mem_block += f"- {_m.content}\n"
             return _mem_block + "[/Relevant Memories]"
 

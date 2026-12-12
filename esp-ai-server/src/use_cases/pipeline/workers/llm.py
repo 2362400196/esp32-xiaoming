@@ -142,9 +142,8 @@ class LlmWorkerMixin:
                         _user_text_clean = _user_text.strip()
                         if len(_user_text_clean) < 10 or _user_text_clean in ("你好", "你好呀", "hi", "hello", "在吗", "在不在"):
                             return
-                        catalog = await self.ltm_service.get_summary_catalog(_device_id)
-                        if not catalog:
-                            return
+                        # 注意：这里不检查 catalog 是否为空——全新设备没有目录时
+                        # 也必须允许自动提取，否则第一条记忆永远无法自动产生（冷启动死锁）
                         summaries = await self.ltm_service.auto_extract(
                             _device_id,
                             _user_text,

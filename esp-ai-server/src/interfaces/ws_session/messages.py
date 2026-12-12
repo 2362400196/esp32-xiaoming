@@ -110,6 +110,27 @@ class MessageLoopMixin:
                             if tool_mgr and tool_mgr._pending_device_state_future and not tool_mgr._pending_device_state_future.done():
                                 tool_mgr._pending_device_state_future.set_result(str(raw_data))
                                 tool_mgr._pending_device_state_future = None
+                        elif t == "bt_speaker_result" or (t == "instruct" and data.get("command_id") == "bt_speaker_result"):
+                            # 蓝牙音箱连接结果（bt_speaker_connect 工具等待的回执）
+                            raw_data = data.get("data", "")
+                            logger.info(f"[蓝牙] 设备返回结果: {raw_data[:200]}")
+                            if tool_mgr and tool_mgr._pending_bt_speaker_future and not tool_mgr._pending_bt_speaker_future.done():
+                                tool_mgr._pending_bt_speaker_future.set_result(str(raw_data))
+                                tool_mgr._pending_bt_speaker_future = None
+                            else:
+                                # 迟到结果：WiFi 被蓝牙挤瘫期间首次上报丢失，设备 WiFi 自愈
+                                # 重连后补发（此时原会话已结束、无 pending future）。
+                                # 交给插件兜底钩子直接向该设备播报确认。
+                                # 注意：必须经 get_plugin_module 取已加载实例——
+                                # 直接 from src.plugins... import 会二次实例化插件，
+                                # 武装状态（_late_result_state）在两个实例间不共享。
+                                try:
+                                    from src.infrastructure.plugin_loader import get_plugin_module
+                                    _mod = get_plugin_module("bt_speaker")
+                                    if _mod and hasattr(_mod, "handle_late_result"):
+                                        _mod.handle_late_result(str(raw_data), self.device_mac or "")
+                                except Exception as late_err:
+                                    logger.warning(f"[蓝牙] 迟到结果处理失败: {late_err}")
                         elif t == "instruct_ack" or (t == "instruct" and data.get("command_id") == "instruct_ack"):
                             # 设备指令 ack 确认（send_device_command_ack 等待的回执）
                             ack_data = data.get("data", "")

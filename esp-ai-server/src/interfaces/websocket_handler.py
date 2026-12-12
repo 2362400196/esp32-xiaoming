@@ -331,6 +331,10 @@ async def handle_websocket(websocket: WebSocket):
         from src.infrastructure.db.compat.sync_session import get_sync_session
         from src.infrastructure.db.models.device import DeviceModel
         from src.use_cases.device_config import DeviceConfig
+        from src.use_cases.provider_config import (
+            DEFAULT_PROVIDERS,
+            normalize_provider_blocks,
+        )
 
         # 通过 to_thread 执行同步 DB 查询，避免阻塞事件循环
         def _load_device_config():
@@ -361,7 +365,13 @@ async def handle_websocket(websocket: WebSocket):
                     llm_type=model.llm_type,
                     tts_type=model.tts_type,
                     asr_config=dict(model.asr_config or {}),
+                    # tts_config 传库里的原样结构（分块），
+                    # DeviceConfig.__post_init__ 会归一化并投影成当前 provider 的扁平块
                     tts_config=dict(model.tts_config or {}),
+                    llm_config_blocks=normalize_provider_blocks(
+                        dict(model.llm_config or {}),
+                        model.llm_type or DEFAULT_PROVIDERS["llm"],
+                    ),
                     music_config=dict(model.music_config or {}),
                     wakeup_config=dict(model.wakeup_config or {}),
                     mcp_servers=dict(model.mcp_servers or {}),

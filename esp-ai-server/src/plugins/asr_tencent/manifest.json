@@ -1,0 +1,47 @@
+{
+  "id": "asr_tencent",
+  "name": "腾讯云 ASR 提供商",
+  "version": "1.0.0",
+  "author": "esp-ai",
+  "description": "通过腾讯云实时语音识别（WebSocket v2）提供流式语音识别服务，鉴权使用 AppID + SecretID/SecretKey 签名",
+  "api_version": "1.0",
+  "optional": true,
+  "permissions": [
+    "network"
+  ],
+  "config_fields": [
+    {
+      "key": "app_id",
+      "label": "AppID",
+      "type": "text",
+      "required": true,
+      "placeholder": "腾讯云语音识别 AppID"
+    },
+    {
+      "key": "secret_id",
+      "label": "SecretID",
+      "type": "text",
+      "required": true,
+      "placeholder": "访问控制 → API 密钥管理 → SecretId"
+    },
+    {
+      "key": "secret_key",
+      "label": "SecretKey",
+      "type": "password",
+      "required": true,
+      "placeholder": "与 SecretId 配对的 SecretKey"
+    },
+    {
+      "key": "engine_model_type",
+      "label": "识别引擎",
+      "type": "text",
+      "required": false,
+      "placeholder": "默认 16k_zh"
+    }
+  ],
+  "provides": {
+    "asr": [
+      "tencent"
+    ]
+  }
+}

@@ -246,6 +246,15 @@ class DeviceRegistry:
     def get_all_ids(self) -> list[str]:
         return list(self._devices.keys())
 
+    def find_by_channel(self, channel):
+        """按 channel 对象反查设备记录（插件 speak_direct 老接口缺 user_config 时兜底用）。"""
+        if channel is None:
+            return None
+        for d in self._devices.values():
+            if d.get("channel") is channel:
+                return d
+        return None
+
     def count(self) -> int:
         return len(self._devices)
 

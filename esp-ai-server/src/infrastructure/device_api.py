@@ -479,8 +479,11 @@ class DeviceConfig(BaseModel):
     tts_pool_idle_timeout: Optional[int] = None
     tts_pool_connection_timeout: Optional[int] = None
 
-    # ── TTS 整体替换 ──
+    # ── TTS 整体替换（按 provider 分块合并）──
     tts_config: Optional[dict] = None
+
+    # ── LLM 整体替换（按 provider 分块合并）──
+    llm_config: Optional[dict] = None
 
     # ── ASR 子字段（映射到 asr_config.volcengine.xxx）──
     asr_api_key: Optional[str] = None
@@ -567,12 +570,37 @@ _CONFIG_FIELD_MAP: dict[str, list[str]] = {
 }
 
 # ── 需要整体替换的 dict 字段（不深度合并，直接覆盖）──
-_CONFIG_DICT_FIELDS = {"tts_config", "asr_config", "music", "wakeup", "mcp_servers"}
+# 注意：asr_config / tts_config / llm_config 不在此列。它们是"按 provider 分块"的字典
+# （asr_config.volcengine / asr_config.tencent），设置页每次只提交当前选中的
+# provider，整体替换会把另一家的凭据抹掉——切回火山就得重新粘 Key。
+_CONFIG_DICT_FIELDS = {"music", "wakeup", "mcp_servers"}
+# 按 provider 分块合并的字段：只替换本次提交的那一块
+_CONFIG_PROVIDER_MAP_FIELDS = {"asr_config", "tts_config", "llm_config"}
+
+# 扁平字段 → 写入哪个分块字段（缺省的 provider 由设备当前选择决定）。
+# 设置页仍可按平面字段逐个提交（tts_api_key / voice_type ...），
+# 但落库时会被路由到「当前 provider」的块里，不会污染其它 provider。
+_TTS_PROVIDER_SCOPED_FIELDS = {
+    k for k, v in _CONFIG_FIELD_MAP.items() if v and v[0] == "tts_config"
+}
 
 
-def _apply_config_update(device_cfg: dict, flat_key: str, value: Any) -> None:
+def _apply_config_update(
+    device_cfg: dict, flat_key: str, value: Any, tts_provider: str = ""
+) -> None:
     """将平面字段名及其值写入 device_cfg 的正确嵌套位置"""
     if value is None:
+        return
+
+    # 按 provider 分块合并：保留未提交的 provider
+    if flat_key in _CONFIG_PROVIDER_MAP_FIELDS:
+        merged = dict(device_cfg.get(flat_key) or {})
+        for provider, provider_cfg in (value or {}).items():
+            if provider_cfg:
+                merged[provider] = provider_cfg
+            else:
+                merged.pop(provider, None)
+        device_cfg[flat_key] = merged
         return
 
     # 整块 dict 替换
@@ -584,6 +612,10 @@ def _apply_config_update(device_cfg: dict, flat_key: str, value: Any) -> None:
     path = _CONFIG_FIELD_MAP.get(flat_key)
     if not path:
         return
+
+    # TTS 平面字段：落到 tts_config.<当前 provider>.xxx，避免切换 provider 时互相覆盖
+    if flat_key in _TTS_PROVIDER_SCOPED_FIELDS and tts_provider and len(path) >= 2:
+        path = [path[0], tts_provider] + path[1:]
 
     target = device_cfg
     for i, segment in enumerate(path):
@@ -668,10 +700,23 @@ async def update_device_config(
             return DeviceControlResponse(code=1, message=f"Device {mac} not found in DB", data=None)
 
         device_id_in_db = found[0]
+        existing_cfg = found[1] or {}
         # 将平面字段名映射到嵌套结构后，整体更新到 DB
+        # 按 provider 分块的字段（asr_config / tts_config / llm_config）以库里的现有值为基准合并，
+        # 否则本次只提交 tencent 时会把已存的 volcengine 凭据覆盖掉。
         nested_updates: dict = {}
+        for _key in _CONFIG_PROVIDER_MAP_FIELDS:
+            if _key in updates:
+                nested_updates[_key] = dict(existing_cfg.get(_key) or {})
+        # TTS 平面字段的落库目标 provider：本次提交的 tts_type 优先，其次库里现有值
+        _tts_provider = (
+            updates.get("tts_type")
+            or nested_updates.get("tts_type")
+            or existing_cfg.get("tts_type")
+            or "volcengine"
+        )
         for key, value in updates.items():
-            _apply_config_update(nested_updates, key, value)
+            _apply_config_update(nested_updates, key, value, tts_provider=_tts_provider)
         updated = await repo.update_device_partial(device_id_in_db, nested_updates)
         if updated is None:
             return DeviceControlResponse(code=1, message=f"Device {mac} not found in DB", data=None)
@@ -867,7 +912,10 @@ async def _get_device_volc_credentials(mac: str) -> dict | None:
             return None
         _, raw_config = found
         tts_cfg = (raw_config or {}).get("tts_config") or {}
-        vo = tts_cfg.get("volc_openapi") or {}
+        # tts_config 已按 provider 分块：取火山块；旧扁平数据会被归一化到火山名下
+        from src.use_cases.provider_config import normalize_provider_blocks
+        volc_block = normalize_provider_blocks(tts_cfg, "volcengine").get("volcengine") or {}
+        vo = volc_block.get("volc_openapi") or {}
         ak = (vo.get("access_key_id") or "").strip()
         sk = (vo.get("secret_access_key") or "").strip()
         if not ak or not sk:

@@ -52,6 +52,11 @@ def _make_speaker(devices=None, by_mac=None):
     return speaker, registry, wake_audio
 
 
+def _route(gateway):
+    """build_tts_route 的返回值替身（播报链路只用到 gateway / provider / is_plugin）"""
+    return MagicMock(gateway=gateway, provider="volcengine", is_plugin=False)
+
+
 # ============================================================
 # Speaker._speak_core
 # ============================================================
@@ -91,7 +96,7 @@ class TestSpeakCore:
         mock_gateway.create_session = AsyncMock(return_value=mock_session)
         mock_gateway.close = AsyncMock()
 
-        with patch("src.use_cases.speaker.create_tts_gateway", return_value=mock_gateway):
+        with patch("src.use_cases.speaker.build_tts_route", return_value=_route(mock_gateway)):
             result = await speaker._speak_core(channel, fsm, "你好世界")
 
         assert result is True
@@ -113,7 +118,7 @@ class TestSpeakCore:
         mock_gateway = AsyncMock()
         mock_gateway.create_session = AsyncMock(return_value=None)
 
-        with patch("src.use_cases.speaker.create_tts_gateway", return_value=mock_gateway):
+        with patch("src.use_cases.speaker.build_tts_route", return_value=_route(mock_gateway)):
             result = await speaker._speak_core(channel, fsm, "你好")
 
         assert result is False
@@ -130,7 +135,7 @@ class TestSpeakCore:
         mock_gateway = AsyncMock()
         mock_gateway.create_session = AsyncMock(side_effect=Exception("TTS error"))
 
-        with patch("src.use_cases.speaker.create_tts_gateway", return_value=mock_gateway):
+        with patch("src.use_cases.speaker.build_tts_route", return_value=_route(mock_gateway)):
             result = await speaker._speak_core(channel, fsm, "你好")
 
         assert result is False
@@ -151,7 +156,7 @@ class TestSpeakCore:
         mock_gateway.create_session = AsyncMock(return_value=mock_session)
         mock_gateway.close = AsyncMock()
 
-        with patch("src.use_cases.speaker.create_tts_gateway", return_value=mock_gateway):
+        with patch("src.use_cases.speaker.build_tts_route", return_value=_route(mock_gateway)):
             await speaker._speak_core(channel, fsm, "你好", need_wakeup=True)
 
         # need_wakeup 应发送 session_start 和 iat_start
@@ -175,7 +180,7 @@ class TestSpeakCore:
         mock_gateway.create_session = AsyncMock(return_value=mock_session)
         mock_gateway.close = AsyncMock()
 
-        with patch("src.use_cases.speaker.create_tts_gateway", return_value=mock_gateway):
+        with patch("src.use_cases.speaker.build_tts_route", return_value=_route(mock_gateway)):
             result = await speaker._speak_core(channel, fsm, "你好")
 
         assert result is True
@@ -215,7 +220,7 @@ class TestSpeak:
         mock_gateway.create_session = AsyncMock(return_value=mock_session)
         mock_gateway.close = AsyncMock()
 
-        with patch("src.use_cases.speaker.create_tts_gateway", return_value=mock_gateway):
+        with patch("src.use_cases.speaker.build_tts_route", return_value=_route(mock_gateway)):
             result = await speaker.speak("dev1", "你好")
 
         assert result is True
@@ -241,7 +246,7 @@ class TestSpeak:
         mock_gateway.create_session = AsyncMock(return_value=mock_session)
         mock_gateway.close = AsyncMock()
 
-        with patch("src.use_cases.speaker.create_tts_gateway", return_value=mock_gateway), \
+        with patch("src.use_cases.speaker.build_tts_route", return_value=_route(mock_gateway)), \
              patch("src.use_cases.speaker.get_settings") as mock_settings:
             mock_settings.return_value = MagicMock(
                 tts=MagicMock(api_key="g", resource_id="r", voice_type="v", speed_ratio=1.0,
@@ -277,7 +282,7 @@ class TestSpeakDirect:
         mock_gateway.create_session = AsyncMock(return_value=mock_tts_session)
         mock_gateway.close = AsyncMock()
 
-        with patch("src.use_cases.speaker.create_tts_gateway", return_value=mock_gateway):
+        with patch("src.use_cases.speaker.build_tts_route", return_value=_route(mock_gateway)):
             result = await speaker.speak_direct(channel, session, fsm, "你好")
 
         assert result is True
