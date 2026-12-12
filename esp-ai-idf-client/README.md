@@ -45,15 +45,15 @@
 
 ### 2. 编译
 
-本机推荐直接用项目自带脚本（已固定 IDF 6.1.1 路径，构建目录放 D 盘）：
+推荐直接用项目自带脚本（自动定位 IDF 6.1.1 环境）：
 
 ```powershell
 .\build.ps1                # 编译
-.\build.ps1 flash          # 编译 + 烧录（默认 COM3）
+.\build.ps1 flash          # 编译 + 烧录
 .\build.ps1 -p COM5 monitor
 ```
 
-手工命令（构建目录务必放 D 盘，C 盘空间紧张）：
+手工命令（ESP-IDF 构建产物较大，可用 `-B` 把构建目录指到非系统盘）：
 
 ```cmd
 cd 项目目录
