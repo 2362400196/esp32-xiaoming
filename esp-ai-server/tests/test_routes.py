@@ -188,7 +188,13 @@ class TestSystemRoutes:
 # ════════════════════════════════════════════════════════════════
 
 class TestDevicesRoutes:
-    """设备路由测试"""
+    """设备路由测试
+
+    isolated_db：设备路由走全局 DB（此前隐式依赖本机 data/espai.db 已有 schema），
+    用临时库保证全新检出环境可跑。
+    """
+
+    pytestmark = pytest.mark.usefixtures("isolated_db")
 
     @pytest.fixture
     def app(self):

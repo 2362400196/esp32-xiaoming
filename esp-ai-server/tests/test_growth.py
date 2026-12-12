@@ -403,30 +403,32 @@ class TestUserProfileService:
 # ============================================================
 
 
+@pytest_asyncio.fixture
+async def diary_db(monkeypatch):
+    """内存 SQLite（:memory: + StaticPool），覆盖全局异步 session factory
+
+    参考 tests/test_growth_emo_skill_repos.py 的夹具模式。
+    模块级定义：TestDiaryService 与 TestGrowthSystem 共用。
+    """
+    engine = create_async_engine(
+        "sqlite+aiosqlite:///:memory:",
+        echo=False,
+        poolclass=StaticPool,
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    async_factory = async_sessionmaker(
+        bind=engine, class_=AsyncSession, expire_on_commit=False, autoflush=False,
+    )
+    import src.infrastructure.db.engine as engine_mod
+    monkeypatch.setattr(engine_mod, "_async_engine", engine)
+    monkeypatch.setattr(engine_mod, "_async_session_factory", async_factory)
+    yield
+    await engine.dispose()
+
+
 class TestDiaryService:
     """DiaryService 日记服务（DB 持久化，使用内存 SQLite）"""
-
-    @pytest_asyncio.fixture
-    async def diary_db(self, monkeypatch):
-        """内存 SQLite（:memory: + StaticPool），覆盖全局异步 session factory
-
-        参考 tests/test_growth_emo_skill_repos.py 的夹具模式。
-        """
-        engine = create_async_engine(
-            "sqlite+aiosqlite:///:memory:",
-            echo=False,
-            poolclass=StaticPool,
-        )
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
-        async_factory = async_sessionmaker(
-            bind=engine, class_=AsyncSession, expire_on_commit=False, autoflush=False,
-        )
-        import src.infrastructure.db.engine as engine_mod
-        monkeypatch.setattr(engine_mod, "_async_engine", engine)
-        monkeypatch.setattr(engine_mod, "_async_session_factory", async_factory)
-        yield
-        await engine.dispose()
 
     async def _seed_entry(self, device_id: str, date: str, content: str):
         """直接通过仓储预置一条日记"""
@@ -731,7 +733,7 @@ class TestGrowthSystem:
         await gs.on_conversation_end("d1", [{"role": "user", "content": "hi"}])
         # 不应替换已有任务
 
-    async def test_get_device_growth_summary(self, tmp_path):
+    async def test_get_device_growth_summary(self, tmp_path, diary_db):
         gs = self._make_system(tmp_path)
         summary = await gs.get_device_growth_summary("d1")
         assert "user_name" in summary

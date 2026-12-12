@@ -115,3 +115,4 @@ esp32-s31-hello/
 sdkconfig.old
 sdkconfig.save_*
 sdkconfig.*.bak
+!esp-ai-web/src/data/ttsVoices.js

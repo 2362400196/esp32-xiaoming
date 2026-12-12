@@ -144,3 +144,40 @@ def event_loop():
     loop = asyncio.get_event_loop_policy().new_event_loop()
     yield loop
     loop.close()
+
+
+@pytest.fixture
+def isolated_db(monkeypatch, tmp_path):
+    """临时文件 SQLite：覆盖全局 async engine / session factory
+
+    供依赖全局 DB 的路由/会话测试使用（此前隐式依赖本机 data/espai.db 已有
+    schema，全新检出环境下 no such table）。
+    文件 DB + NullPool：TestClient（自带 event loop）与 pytest-asyncio
+    （函数级 loop）都各自建连接，避免跨 loop 复用连接。
+    """
+    import asyncio
+
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+    from sqlalchemy.pool import NullPool
+
+    from src.infrastructure.db.base import Base
+    import src.infrastructure.db.engine as engine_mod
+
+    async def _setup():
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{(tmp_path / 'test.db').as_posix()}",
+            echo=False,
+            poolclass=NullPool,
+        )
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        return engine
+
+    engine = asyncio.run(_setup())
+    factory = async_sessionmaker(
+        bind=engine, class_=AsyncSession, expire_on_commit=False, autoflush=False,
+    )
+    monkeypatch.setattr(engine_mod, "_async_engine", engine)
+    monkeypatch.setattr(engine_mod, "_async_session_factory", factory)
+    yield engine
+    engine.sync_engine.dispose()

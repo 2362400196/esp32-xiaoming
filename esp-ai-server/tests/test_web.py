@@ -454,6 +454,13 @@ class TestLifespan:
     async def test_lifespan_startup_and_shutdown(self, mock_settings, tmp_path):
         """lifespan 应正常启动和关闭"""
         app = FastAPI()
+        # mkdir 在下方被整体 patch 掉，而 lifespan 会以 check_dir=True 挂载
+        # data/admin_wallpapers 与 data/ui_wallpapers：本机已有目录所以能过，
+        # 全新检出（CI）下必须先建好
+        from src.infrastructure import web as _web
+        _data = Path(_web.__file__).resolve().parents[2] / "data"
+        (_data / "admin_wallpapers").mkdir(parents=True, exist_ok=True)
+        (_data / "ui_wallpapers").mkdir(parents=True, exist_ok=True)
 
         with patch("src.infrastructure.web.get_settings", return_value=mock_settings), \
              patch("src.infrastructure.concurrency.init_concurrency_control"), \

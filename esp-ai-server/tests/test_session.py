@@ -1513,7 +1513,12 @@ class TestSessionStartAsrEdgeCases:
 # Session — start_auto_conversation 内部回调
 # ════════════════════════════════════════════════════════════
 class TestSessionAutoConversationCallbacks:
-    """start_auto_conversation / _start_next_cycle 内部回调测试"""
+    """start_auto_conversation / _start_next_cycle 内部回调测试
+
+    isolated_db：回调链路会写全局 DB（diaries/devices 等），用临时库隔离。
+    """
+
+    pytestmark = pytest.mark.usefixtures("isolated_db")
 
     async def test_auto_conv_on_text_updates_runtime(self):
         # on_text 回调更新 asr_full_text 和 asr_last_result_time

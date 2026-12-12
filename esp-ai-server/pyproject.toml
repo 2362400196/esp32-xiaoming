@@ -21,6 +21,7 @@ dependencies = [
     "pillow>=12.2.0",
     "packaging>=26.2",
     "pyogg==0.6.14a1; sys_platform == 'win32'",  # PyOgg 仅发布 Windows wheel，Linux 由 xiaozhi codec 懒加载兜底
+    "lupa==2.8",  # Lua 运行时：app_factory 的 Lua 应用试跑（lua_check worker 子进程）必需
     "sqlalchemy>=2.0.0",
     "aiosqlite>=0.20.0",
     "passlib>=1.7.4",
