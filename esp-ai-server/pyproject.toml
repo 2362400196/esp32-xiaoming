@@ -20,7 +20,7 @@ dependencies = [
     "prometheus-fastapi-instrumentator>=7.0",
     "pillow>=12.2.0",
     "packaging>=26.2",
-    "pyogg==0.6.14a1",
+    "pyogg==0.6.14a1; sys_platform == 'win32'",  # PyOgg 仅发布 Windows wheel，Linux 由 xiaozhi codec 懒加载兜底
     "sqlalchemy>=2.0.0",
     "aiosqlite>=0.20.0",
     "passlib>=1.7.4",
@@ -71,7 +71,7 @@ dependencies = [
     "pydantic==2.13.3",
     "pydantic-core==2.46.3",
     "python-multipart==0.0.27",
-    "pywin32==311",
+    "pywin32==311; sys_platform == 'win32'",  # Windows 专用，Linux CI/部署跳过
     "pyyaml==6.0.3",
     "referencing==0.37.0",
     "requests==2.33.1",

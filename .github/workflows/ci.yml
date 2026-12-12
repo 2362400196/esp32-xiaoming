@@ -13,10 +13,10 @@ jobs:
       run:
         working-directory: esp-ai-server
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: 安装 uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.11"
 
@@ -24,7 +24,19 @@ jobs:
         run: uv sync --extra dev
 
       - name: 运行测试
-        run: uv run pytest -q
+        run: |
+          set -o pipefail
+          uv run pytest -q 2>&1 | tee pytest_out.txt
+
+      - name: 失败时把日志尾部写进 Run Summary
+        if: failure()
+        run: |
+          {
+            echo "### pytest 失败输出（尾部 80 行）"
+            echo '```'
+            tail -80 pytest_out.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   web-build:
     name: Web 控制台构建
@@ -33,9 +45,9 @@ jobs:
       run:
         working-directory: esp-ai-web
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 20
           cache: npm
@@ -45,4 +57,16 @@ jobs:
         run: npm ci
 
       - name: 构建
-        run: npm run build
+        run: |
+          set -o pipefail
+          npm run build 2>&1 | tee build_out.txt
+
+      - name: 失败时把日志尾部写进 Run Summary
+        if: failure()
+        run: |
+          {
+            echo "### vite build 失败输出（尾部 80 行）"
+            echo '```'
+            tail -80 build_out.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
