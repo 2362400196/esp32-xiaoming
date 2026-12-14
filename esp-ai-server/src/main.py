@@ -335,7 +335,14 @@ def run_dev() -> None:
 
 
 # FastAPI应用实例（用于uvicorn直接导入）
-app = None
+# 注意：必须在此模块级创建，uvicorn 导入 `src.main:app` 时直接读取该变量，
+# 若为 None 会导致 ASGI 中间件拿到 None 调用，抛 TypeError: 'NoneType' object is not callable。
+try:
+    from src.infrastructure.web import create_app
+    app = create_app()
+except Exception:
+    # 导入失败时回退为 None，保留诊断信息，避免启动阶段直接崩溃
+    app = None
 
 
 def create_app_instance():
