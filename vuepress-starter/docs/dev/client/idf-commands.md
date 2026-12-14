@@ -1,6 +1,6 @@
 # 固件指令参考
 
-客户端固件的所有服务端指令都走同一套 **注册表 + 三层分发** 机制：在 `commands/` 下新建 `.c` 文件即可扩展，核心代码零改动。本文列出当前全部 50 条指令，并说明新增指令的完整步骤。
+客户端固件的所有服务端指令都走同一套 **注册表 + 三层分发** 机制：在 `commands/` 下新建 `.c` 文件即可扩展，核心代码零改动。本文列出指令的注册机制与新增步骤；每条指令还会带上**能力等级**与**占用资源**，设备连上时会把整份清单上报给服务端（见文末「能力等级与清单上报」）。
 
 ## 分发架构
 
@@ -25,6 +25,8 @@ typedef struct command_entry {
     const char *command_id;            // 如 "on_iat_cb"
     esp_err_t (*handler)(cJSON *json); // 处理函数
     const char *description;           // 调试用描述
+    uint8_t cap;                       // 能力等级 CMD_CAP_*（未填 → 注册时归一为常规）
+    const char *resource;              // 占用资源（display/audio/storage/mic/gpio/net），可空
     struct command_entry *next;
 } command_entry_t;
 ```
@@ -206,7 +208,8 @@ void register_my_commands(void)
 {
     static command_entry_t entries[] = {
         {.type = "instruct", .command_id = "my_hello",
-         .handler = cmd_my_hello, .description = "示例指令"},
+         .handler = cmd_my_hello, .description = "示例指令",
+         .cap = CMD_CAP_STANDARD},        // 不填也是常规，显式标注意图更清楚
     };
     for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); i++) {
         command_registry_add(&entries[i]);
@@ -235,3 +238,49 @@ await send_device_command(tool_mgr, "my_hello", "小明")
 串口里调用 `commands_list()` 可打印所有已注册指令（type / command_id / description），确认新指令是否注册成功。
 
 > 约定：`command_id` 用下划线小写；查询类指令请沿用 `device_state_result` 回执格式，方便服务端统一解析。
+
+---
+
+## 能力等级与清单上报
+
+### 三个等级
+
+注册时用 `.cap = CMD_CAP_*` 标注后果可逆性，Lua 与服务端都以它为准：
+
+| 宏 | 对外等级 | 含义 | 例子 |
+|----|---------|------|------|
+| `CMD_CAP_READONLY` | 0 | 只看不动 | `get_volume`、`sd_list`、`clear_screen` |
+| `CMD_CAP_STANDARD` | 1 | 可逆的日常操作（**默认**） | `set_volume`、`show_card`、`sd_write` |
+| `CMD_CAP_TRUSTED` | 2 | 不可逆或影响可用性 | `restart`、`factory_reset`、`ota_update`、`sd_delete` |
+
+**忘记标注 = 常规**。结构体存储值用「对外等级 + 1」，`0` 专门留给"未指定"，注册时由 `command_registry_add()` 归一化到常规 —— 这样漏标既不会把写操作错当只读放行，也不会把日常指令锁死在可信级。
+
+### 占用资源
+
+`.resource = CMD_RES_DISPLAY` 等，用于脚本的 `device.claim()` 冲突检测：
+
+| 宏 | 值 |
+|----|----|
+| `CMD_RES_DISPLAY` | `display` |
+| `CMD_RES_AUDIO` | `audio` |
+| `CMD_RES_STORAGE` | `storage` |
+| `CMD_RES_MIC` | `mic` |
+| `CMD_RES_GPIO` | `gpio` |
+| `CMD_RES_NET` | `net` |
+
+### 清单只有一个来源
+
+`command_registry_export_json("instruct")` 会把注册表导出成数组，设备连上后以 `device_commands` 消息上报：
+
+```json
+{"type":"device_commands","data":[
+  {"id":"set_volume","lv":1,"res":"audio","desc":"设置音量"},
+  {"id":"restart","lv":2,"desc":"重启设备"}
+]}
+```
+
+服务端收到后以它为准（能力页已下线，但 Agent 的 `device_command` 工具、HTTP `invoke` 接口的校验都来自这份清单）；设备不在线或老固件不上报时回退到服务端内置兜底清单。
+
+**这意味着新增一条指令只需改固件一处**：Lua 的 `device.list()` 与调用鉴权、服务端的指令校验都会自动跟上，不用再去别处同步第二份表。
+
+设备端脚本怎么用这些指令，见 [设备能力调用（device 模块）](/lua/lua-device)。

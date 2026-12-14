@@ -73,7 +73,7 @@ local at = __event.triggered_at  -- 定时触发的时刻（ISO 字符串）
 
 ## 二、可用模块总览
 
-固件启动时注册以下 **25 个模块**（`lua_commands.c` 的 `register_lua_modules`）：
+固件启动时注册以下 **26 个模块**（`lua_commands.c` 的 `register_lua_modules`）：
 
 | 模块 | `require` 名 | 能力 |
 |------|-------------|------|
@@ -102,6 +102,7 @@ local at = __event.triggered_at  -- 定时触发的时刻（ISO 字符串）
 | 触摸 | `touch` | 电容触摸按键（S3 支持） |
 | 电机 PWM | `mcpwm` | MCPWM 电机控制（舵机/直流/无刷） |
 | 网络下载 | `net` | 服务器地址查询、在线状态、HTTP 下载到内存/文件 |
+| 设备指令 | `device` | 调用固件注册表里**全部** instruct 指令（音量/屏幕/表情/SD/音乐/应用…），含等级校验、资源锁、事件订阅、常驻脚本 —— 详见 [设备能力调用](/lua/lua-device) |
 
 ::: warning 源码里还有模块文件，但未注册
 `main/lua/modules/` 下还有 `display`、`ir`、`knob` 三个模块文件未注册，`require` 会报 `module not found`：
@@ -845,6 +846,22 @@ sound.beep(880, 50)                 -- 自定义蜂鸣：880Hz，50ms
 |------|------|
 | `sound.play(id)` | 播放内置音效，返回 `true`/`false`。内置 8 种：`score`（得分）、`key`（按键）、`jump`（跳跃）、`miss`（失误）、`hit`（受击）、`over`（游戏结束）、`start`（开始）、`level`（升级） |
 | `sound.beep(freq, ms)` | 自定义蜂鸣，`freq` 默认 880Hz、`ms` 默认 50ms，返回 `true`/`false` |
+
+---
+
+### 26. `device` — 设备指令桥
+
+把固件注册表里的**全部 instruct 指令**暴露给脚本，不必为每个功能记一套参数：`lua_capabilities` 里那些 `lvgl`/`gpio` 模块负责"底层绘制与硬件"，`device` 负责"设备自身功能"（音量、屏幕、表情、SD、音乐、应用安装…）。
+
+```lua
+device.volume(60)                       -- 常用封装
+device.command("set_rotation", { rotate = 180 })   -- 通用调用
+for id, c in pairs(device.list()) do    -- 查全部指令（注意 pairs）
+  print(id, c.level, c.allowed)
+end
+```
+
+完整清单（56 条，按只读/常规/可信分级）、参数格式规则、事件订阅、资源锁、常驻脚本与排错，见 **[设备能力调用（device 模块）](/lua/lua-device)**。
 
 ---
 

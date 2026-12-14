@@ -133,6 +133,7 @@ export default defineUserConfig({
           collapsed: false,
           items: [
             { text: 'Lua 能力总览', link: '/lua/lua-support' },
+            { text: '设备能力调用（device 模块）', link: '/lua/lua-device' },
             { text: 'Lua 示例合集（可直接测试）', link: '/lua/lua-examples' },
             { text: '模块 API 参考', link: '/lua/lua-capabilities' },
           ],
