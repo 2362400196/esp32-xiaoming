@@ -104,6 +104,7 @@ vuepress-starter/docs/.vuepress/dist_*/
 /_t3.txt
 /_ws_probe.txt
 .tmp-build/
+.tmpbuild/
 .tmp-*
 tmp_shots/
 tmpn8qbdlki/
