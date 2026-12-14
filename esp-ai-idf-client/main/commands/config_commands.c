@@ -232,13 +232,16 @@ void register_config_commands(void)
 
     static command_entry_t cmd_update_config_entry = {
         .type = "instruct", .command_id = "update_config",
-        .handler = cmd_update_config, .description = "更新设备配置"
+        .handler = cmd_update_config, .description = "更新设备配置",
+        .cap = CMD_CAP_TRUSTED, .data_kind = CMD_DATA_JSON
     };
     command_registry_add(&cmd_update_config_entry);
 
     static command_entry_t cmd_config_updated_entry = {
         .type = "instruct", .command_id = "config_updated",
-        .handler = cmd_config_updated, .description = "配置已变更,自动重连使新配置生效"
+        .handler = cmd_config_updated, .description = "配置已变更,自动重连使新配置生效",
+        /* 会断开并重连 WebSocket，属于影响可用性 → 可信档 */
+        .cap = CMD_CAP_TRUSTED, .data_kind = CMD_DATA_NONE
     };
     command_registry_add(&cmd_config_updated_entry);
 }

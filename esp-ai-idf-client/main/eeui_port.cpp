@@ -154,6 +154,24 @@ static void card_clear_objects(void);
 
 static const char *TAG = "eeui_port";
 
+// ==================== show_card 卡片生命周期 ====================
+// 卡片铺在桌面之上，一旦没有清除路径，屏幕就会一直黑着（实测只有重新上电才恢复）。
+// 因此卡片必须有到期时间：默认 CARD_DEFAULT_TTL_MS 后自动清除，
+// 参数 ttl(ms) 可覆盖，ttl:0 表示常驻（由 clear_screen / 唤醒边界清除）。
+#define CARD_DEFAULT_TTL_MS 20000
+static int64_t s_card_hide_at_us = 0;   // 0 = 不自动清除
+static int s_card_ttl_ms = 0;           // 仅用于日志
+
+/* 到点自动清卡片（由 LVGL 任务在持锁时调用，见 lvgl_task） */
+static void card_ttl_poll_locked(void)
+{
+    if (s_card_hide_at_us == 0) return;
+    if (esp_timer_get_time() < s_card_hide_at_us) return;
+    s_card_hide_at_us = 0;
+    card_clear_objects();
+    ESP_LOGI(TAG, "show_card 到期（%d ms）自动清除，恢复桌面", s_card_ttl_ms);
+}
+
 struct EmotionEntry { const char *name; const lv_img_dsc_t *img; };
 // 仅保留配网二维码（无服务器时必须可显示）；对话/系统表情全部走服务器下载
 //（SPIFFS 缓存 → RAM，见 gif_downloader.cpp），未下载到时显示留空
@@ -341,6 +359,7 @@ static void lvgl_task(void *arg)
             }
             ui_pending_poll_locked();
             paint_hold_poll_locked();
+            card_ttl_poll_locked();
             /* 整屏重绘耗时观测：切页卡不卡就看这个数。只打慢帧，1 秒最多一条，
                正常交互不会刷屏；刷机后看日志即可判断优化是否生效。 */
             int64_t _t0 = esp_timer_get_time();
@@ -636,10 +655,20 @@ esp_err_t eeui_port_init(void)
     ESP_ERROR_CHECK(esp_timer_create(&sig_args, &s_signal_timer));
     ESP_ERROR_CHECK(esp_timer_start_periodic(s_signal_timer, 1000000));
 
-    // LVGL 任务（双核 Core 1 / 单核 Core 0, 优先级 1）
+    // LVGL 任务（绑 CORE_0，不与音频抢核）
     // memfix30：16384 → 8192。GIF 渲染/解码循环均为迭代实现无深递归，
     // 实测栈水位远低于 8KB；内部 RAM 枯竭治理最大单项收益（省 8KB）。
-    BaseType_t ret = xTaskCreatePinnedToCore(lvgl_task, "LVGL", 8192, NULL, 3, NULL, BOARD_TASK_CORE_1);
+    //
+    // 【为什么从 CORE_1 迁到 CORE_0】旧配置下 LVGL(优先级 3) 与 spk_task(8)、
+    // network_audio_task(5) 全挤在 CORE_1。音频两者都不是「占满 CPU」型任务：
+    // i2s_channel_write / esp_http_client_read 遇到缓冲满或 socket 无数据就让出
+    // CPU，恰好是 LVGL 的抢占窗口。实测 Lua 音乐播放时「[刷新] 单帧」从 55ms
+    // 涨到 132ms，同时 I2S 写入间隔出现 8891ms / 9649ms（DMA 饿死）——刷屏
+    // 抢走了本该喂音频的时间片。CORE_0 上现在只有 wakenet(优先级 7，常驻且
+    // 运行态固定在关键路径) 和 lua_exec(3)，LVGL(3) 优先级不高于它们，
+    // 唤醒词检测不受影响；触屏/动画在 CORE_0 渲染，音频在 CORE_1 独立跑。
+    // 注意单核板（BOARD_TASK_CORE_1 被定义为 0）两核同号，行为不变。
+    BaseType_t ret = xTaskCreatePinnedToCore(lvgl_task, "LVGL", 8192, NULL, 3, NULL, BOARD_TASK_CORE_0);
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "创建 LVGL 任务失败");
         // 清理已创建的资源：timers、display buffers、LCD panel、mutex
@@ -1344,6 +1373,16 @@ void eeui_port_clear_tool_status(void)
 extern "C" lv_obj_t *eeui_port_get_container(void)
 {
     return s_container;
+}
+
+extern "C" int eeui_port_get_screen_width(void)
+{
+    return s_screen_width;
+}
+
+extern "C" int eeui_port_get_screen_height(void)
+{
+    return s_screen_height;
 }
 
 // ==================== 背光 ====================
@@ -2386,23 +2425,70 @@ void eeui_port_show_card(const char *json_str)
         return;
     }
 
-    // 1. 全屏背景（默认黑，覆盖旧卡片/旧 Lua 绘制）
-    lv_obj_t *bg = lv_obj_create(lv_scr_act());
-    lv_obj_remove_flag(bg, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(bg, s_screen_width, s_screen_height);
-    lv_obj_set_pos(bg, 0, 0);
-    lv_obj_set_style_bg_color(bg, card_color(cJSON_GetStringValue(cJSON_GetObjectItem(root, "bg"))), 0);
-    lv_obj_set_style_bg_opa(bg, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(bg, 0, 0);
-    lv_obj_set_style_pad_all(bg, 0, 0);
-    lv_obj_set_style_radius(bg, 0, 0);
-    lv_obj_move_foreground(bg);
-    card_track_obj(bg);
+    // 0. 先清掉上一张卡片（同一张卡不再叠加对象，避免超过 MAX_CARD_OBJS 后泄漏）
+    card_clear_objects();
+
+    cJSON *card = cJSON_GetObjectItem(root, "card");
+    cJSON *items = cJSON_GetObjectItem(root, "items");
+
+    // 0.1 兼容简化协议：{"type":"text","title":"Hi"}，或外层再包一层 card。
+    //     固件协议 v1 要 card+items，但控制台/插件历史上发的是简化写法；
+    //     旧版不认识时只会铺一张全屏黑底 → 屏幕全黑且没有恢复路径（只能重新上电）。
+    bool simple = (!card && !items);
+    if (card && cJSON_IsObject(card)) {
+        bool has_layout = cJSON_GetObjectItem(card, "w") || cJSON_GetObjectItem(card, "h") ||
+                          cJSON_GetObjectItem(card, "items");
+        if (!has_layout && (cJSON_GetObjectItem(card, "type") ||
+                            cJSON_GetObjectItem(card, "title") ||
+                            cJSON_GetObjectItem(card, "text"))) {
+            simple = true;
+        }
+    }
+
+    // 1. 全屏背景：只在显式给了 bg 时才铺。
+    //    默认【不再】铺不透明全屏黑底 —— 它会盖住整个桌面，一旦漏清就是"黑屏"。
+    const char *bg_hex = cJSON_GetStringValue(cJSON_GetObjectItem(root, "bg"));
+    if (bg_hex) {
+        lv_obj_t *bg = lv_obj_create(lv_scr_act());
+        lv_obj_remove_flag(bg, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_size(bg, s_screen_width, s_screen_height);
+        lv_obj_set_pos(bg, 0, 0);
+        lv_obj_set_style_bg_color(bg, card_color(bg_hex), 0);
+        lv_obj_set_style_bg_opa(bg, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(bg, 0, 0);
+        lv_obj_set_style_pad_all(bg, 0, 0);
+        lv_obj_set_style_radius(bg, 0, 0);
+        lv_obj_move_foreground(bg);
+        card_track_obj(bg);
+    }
 
     // 2. 卡片容器
-    cJSON *card = cJSON_GetObjectItem(root, "card");
     lv_obj_t *container = NULL;
-    if (card) {
+    if (simple) {
+        // 简化卡片：居中一块圆角卡片 + 一行文字（不铺全屏、不留黑底）
+        const char *title = cJSON_GetStringValue(cJSON_GetObjectItem(card ? card : root, "title"));
+        const char *text  = cJSON_GetStringValue(cJSON_GetObjectItem(card ? card : root, "text"));
+        if (!title) title = text;
+        container = lv_obj_create(lv_scr_act());
+        lv_obj_remove_flag(container, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_size(container, s_screen_width * 78 / 100, LV_SIZE_CONTENT);
+        lv_obj_set_style_bg_color(container, lv_color_make(0x1E, 0x1E, 0x1E), 0);
+        lv_obj_set_style_bg_opa(container, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(container, 12, 0);
+        lv_obj_set_style_border_width(container, 1, 0);
+        lv_obj_set_style_border_color(container, lv_color_make(0x44, 0x44, 0x44), 0);
+        lv_obj_set_style_pad_all(container, 16, 0);
+        lv_obj_center(container);
+        card_track_obj(container);
+
+        lv_obj_t *lbl = lv_label_create(container);
+        lv_obj_set_style_text_font(lbl, &font_puhui_16_4, 0);
+        lv_obj_set_style_text_color(lbl, lv_color_white(), 0);
+        lv_label_set_text(lbl, (title && title[0]) ? title : "");
+        lv_obj_center(lbl);
+        card_track_obj(lbl);
+        ESP_LOGI(TAG, "show_card 简化协议: text='%s'", title ? title : "(空)");
+    } else if (card && cJSON_IsObject(card)) {
         lv_coord_t cw = card_num(card, "w", 200);
         lv_coord_t ch = card_num(card, "h", 150);
         container = lv_obj_create(lv_scr_act());
@@ -2418,9 +2504,8 @@ void eeui_port_show_card(const char *json_str)
         card_track_obj(container);
     }
 
-    // 3. items
-    cJSON *items = cJSON_GetObjectItem(root, "items");
-    if (items && cJSON_IsArray(items)) {
+    // 3. items（简化协议不解析 items）
+    if (!simple && items && cJSON_IsArray(items)) {
         int n = cJSON_GetArraySize(items);
         for (int i = 0; i < n; i++) {
             cJSON *it = cJSON_GetArrayItem(items, i);
@@ -2494,6 +2579,21 @@ void eeui_port_show_card(const char *json_str)
         }
     }
 
+    // 4. 生命周期：默认 20s 后自动清除，避免卡片永久盖住桌面
+    if (s_card_object_count == 0) {
+        ESP_LOGW(TAG, "show_card: 协议里没有可渲染内容（无 bg/card/items），已忽略");
+        s_card_hide_at_us = 0;
+    } else {
+        int ttl_ms = (int)card_num(root, "ttl", CARD_DEFAULT_TTL_MS);
+        if (ttl_ms < 0) ttl_ms = 0;
+        s_card_ttl_ms = ttl_ms;
+        s_card_hide_at_us = ttl_ms > 0
+            ? esp_timer_get_time() + (int64_t)ttl_ms * 1000
+            : 0;
+        ESP_LOGI(TAG, "show_card 显示 %d 个对象，%s", s_card_object_count,
+                 ttl_ms > 0 ? "到期自动清除" : "常驻（等 clear_screen/唤醒清除）");
+    }
+
     cJSON_Delete(root);
     lvgl_unlock();
     ESP_LOGI(TAG, "show_card 渲染完成");
@@ -2506,7 +2606,24 @@ void eeui_port_clear_cards(void)
     if (!s_lvgl_mutex || s_display == NULL) return;  // 无屏/未初始化（C3 headless）
     if (!lvgl_lock(200)) return;
     card_clear_objects();
+    s_card_hide_at_us = 0;   // 手动清除后不再走到期逻辑
     lvgl_unlock();
+}
+
+// 清除屏幕上的临时绘制（clear_screen 指令）：卡片 + Lua 绘图。
+// 不能“删 scr 下除 s_container 外的全部子对象”——桌面菜单 s_launcher 也是
+// scr 的直接子对象，会被一起删掉，屏幕变成只剩壁纸/空白（实测黑屏）。
+void eeui_port_clear_overlays(void)
+{
+    if (!s_lvgl_mutex || s_display == NULL) return;
+    if (!lvgl_lock(300)) return;
+    card_clear_objects();
+    s_card_hide_at_us = 0;
+#if defined(CONFIG_ENABLE_LUA) && CONFIG_ENABLE_LUA
+    lua_lvgl_reset();   // 只删 Lua 自己跟踪的对象（内部另有锁与执行中保护）
+#endif
+    lvgl_unlock();
+    ESP_LOGI(TAG, "已清除临时绘制（卡片 + Lua 对象），保留桌面/状态栏");
 }
 
 // ==================== 机器人模式 ====================

@@ -662,30 +662,14 @@ static esp_err_t cmd_music_gen_ing(cJSON *json)
 
 // ==================== 注册指令 ====================
 
-// clear_screen: 清空屏幕上的 Lua 绘图
+// clear_screen: 清空屏幕上的临时绘制（show_card 卡片 + Lua 绘图）
 static esp_err_t cmd_clear_screen(cJSON *json)
 {
-    ESP_LOGI(TAG, "清空 Lua 绘图");
-
-    // 所有 LVGL 操作必须通过 eeui_port_lvgl_lock/unlock 加锁保护
-    if (!eeui_port_lvgl_lock(pdMS_TO_TICKS(200))) {
-        ESP_LOGW(TAG, "LVGL lock timeout, skip clear_screen");
-        return ESP_ERR_TIMEOUT;
-    }
-
-    // 遍历 scr 的子对象，只保留系统容器 s_container
-    // Lua 脚本在 scr 上创建的对象会被删除
-    lv_obj_t *scr = lv_scr_act();
-    lv_obj_t *container = eeui_port_get_container();
-    uint32_t child_cnt = lv_obj_get_child_count(scr);
-    for (int32_t i = (int32_t)child_cnt - 1; i >= 0; i--) {
-        lv_obj_t *child = lv_obj_get_child(scr, i);
-        if (child && child != container) {
-            lv_obj_delete(child);
-        }
-    }
-
-    eeui_port_lvgl_unlock();
+    ESP_LOGI(TAG, "清空临时绘制");
+    // 走 eeui_port 的统一入口：只清卡片 + Lua 跟踪的对象。
+    // 旧实现在这里遍历 lv_scr_act() 删除除 s_container 外的全部子对象，
+    // 会把桌面菜单 s_launcher 一并删掉 -> 屏幕空白，只能重启恢复。
+    eeui_port_clear_overlays();
 
     display_show_text("");
     return ESP_OK;
@@ -708,13 +692,13 @@ void register_callback_commands(void)
     }
 
     static command_entry_t entries[] = {
-        {.type = "instruct", .command_id = "on_iat_cb",      .handler = cmd_on_iat_cb,      .description = "ASR 识别结果回调"},
-        {.type = "instruct", .command_id = "on_llm_cb",      .handler = cmd_on_llm_cb,      .description = "LLM 回复回调"},
-        {.type = "instruct", .command_id = "tts_duration",   .handler = cmd_tts_duration,   .description = "TTS 时长同步"},
-        {.type = "instruct", .command_id = "tts_subtitle",   .handler = cmd_tts_subtitle,   .description = "TTS 字级时间戳"},
-        {.type = "instruct", .command_id = "on_tool_status", .handler = cmd_on_tool_status, .description = "工具调用状态"},
-        {.type = "instruct", .command_id = "music_gen_ing",  .handler = cmd_music_gen_ing,  .description = "音乐创作中状态"},
-        {.type = "instruct", .command_id = "clear_screen",   .handler = cmd_clear_screen,   .description = "清空屏幕字幕"},
+        {.type = "instruct", .command_id = "on_iat_cb",      .handler = cmd_on_iat_cb,      .description = "ASR 识别结果回调", .cap = CMD_CAP_READONLY, .data_kind = CMD_DATA_JSON },
+        {.type = "instruct", .command_id = "on_llm_cb",      .handler = cmd_on_llm_cb,      .description = "LLM 回复回调", .cap = CMD_CAP_READONLY, .data_kind = CMD_DATA_JSON },
+        {.type = "instruct", .command_id = "tts_duration",   .handler = cmd_tts_duration,   .description = "TTS 时长同步", .cap = CMD_CAP_READONLY, .data_kind = CMD_DATA_STRING },
+        {.type = "instruct", .command_id = "tts_subtitle",   .handler = cmd_tts_subtitle,   .description = "TTS 字级时间戳", .cap = CMD_CAP_READONLY, .data_kind = CMD_DATA_JSON },
+        {.type = "instruct", .command_id = "on_tool_status", .handler = cmd_on_tool_status, .description = "工具调用状态", .cap = CMD_CAP_READONLY, .data_kind = CMD_DATA_JSON },
+        {.type = "instruct", .command_id = "music_gen_ing",  .handler = cmd_music_gen_ing,  .description = "音乐创作中状态", .cap = CMD_CAP_READONLY, .data_kind = CMD_DATA_STRING },
+        {.type = "instruct", .command_id = "clear_screen",   .handler = cmd_clear_screen,   .description = "清空屏幕字幕", .cap = CMD_CAP_READONLY, .data_kind = CMD_DATA_NONE },
     };
     for (int i = 0; i < sizeof(entries) / sizeof(entries[0]); i++) {
         command_registry_add(&entries[i]);

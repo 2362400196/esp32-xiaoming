@@ -48,7 +48,8 @@ void register_network_commands(void)
 
     static command_entry_t cmd_get_ip_entry = {
         .type = "instruct", .command_id = "get_ip",
-        .handler = cmd_get_ip, .description = "查询设备 IP/网络信息"
+        .handler = cmd_get_ip, .description = "查询设备 IP/网络信息",
+        .cap = CMD_CAP_READONLY, .data_kind = CMD_DATA_NONE
     };
     command_registry_add(&cmd_get_ip_entry);
 }

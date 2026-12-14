@@ -15,6 +15,7 @@
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "commands/command_registry.h"
+#include <stdlib.h>   /* malloc/free：握手时上报指令清单 */
 #include "ota_update.h"
 #include "gif_downloader.h"
 #include "device_id.h"
@@ -1112,6 +1113,31 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
             snprintf(info_msg, sizeof(info_msg), "{\"type\":\"device_info\",\"data\":%s}", board_get_info_json());
             websocket_send_text(info_msg);
         }
+        // 上报指令清单（含能力等级 / 占用资源 / 参数形态）
+        //
+        // 这是「指令清单单一来源」的落地：服务端的目录/能力页/Agent 工具都以
+        // 本机注册表为准，不再手抄一份。老服务端不认识这条消息会直接忽略，
+        // 回退到它的内置兜底清单，所以新旧搭配都能跑。
+        // 清单约 3~4KB，只在连上时发一次；发失败不影响后续链路。
+        // 其中 "param" 是参数形态（0 无/1 数值/2 字符串/3 JSON）：服务端必须靠
+        // 它编码 data，靠「参数有几个键」去猜会静默猜错（曾致黑屏、音量爆满）。
+        {
+            char *cmds_json = command_registry_export_json("instruct");
+            if (cmds_json) {
+                size_t need = strlen(cmds_json) + 48;
+                char *msg = malloc(need);
+                if (msg) {
+                    snprintf(msg, need, "{\"type\":\"device_commands\",\"data\":%s}", cmds_json);
+                    esp_err_t werr = websocket_send_text(msg);
+                    ESP_LOGI(TAG, "上报指令清单: %d 字节, err=%s",
+                             (int)strlen(msg), esp_err_to_name(werr));
+                    free(msg);
+                }
+                cJSON_free(cmds_json);  /* cJSON_Print* 分配的字符串按 cJSON 约定释放 */
+            } else {
+                ESP_LOGW(TAG, "指令清单导出失败，服务端将使用内置兜底清单");
+            }
+        }
         // 首次连接时检查 OTA 升级（与 Arduino on_ready → auto_update 一致）
         websocket_trigger_ota_check();
         // 若仍处于待绑定：5 秒后仍在线则说明服务端已接纳，清除待绑定标记
@@ -1545,6 +1571,12 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
                             char ack_buf[384];
                             // 1. 先走注册指令表（commands/ 目录）
                             esp_err_t cmd_ret = commands_dispatch("instruct", command_id->valuestring, json);
+                            /* 上行事件转给 Lua 脚本（只入队，不跨任务调 Lua）：
+                               device.on("device_state_result", fn) 就能拿到指令结果。 */
+                            {
+                                extern void lua_module_device_dispatch_event(const char *, const char *, const void *);
+                                lua_module_device_dispatch_event("instruct", command_id->valuestring, json);
+                            }
                             if (cmd_ret == ESP_ERR_NOT_FOUND) {
                                 // 2. 兜底转发给板型扩展组件（extras）：各板子的专属
                                 //    功能（LED/传感器/灯带等）通过 handle_command 响应
@@ -1993,6 +2025,19 @@ bool websocket_link_fresh(void)
 bool websocket_is_music_streaming(void)
 {
     return s_music_streaming;
+}
+
+/* Lua music.play 走的是「设备自己 HTTP 拉流」通路，不经过服务端 play_audio，
+ * 因此上面那条 tts_task_id=="play_music" 的判定永远不会命中，s_music_streaming
+ * 恒为 false —— 音乐数据就走进了 audio_spk_write() 的**普通 TTS 分支**：
+ * 1000ms 超长阻塞 + 溢出时 send_flow_control()（音乐场景服务端根本不在推流，
+ * 这次流控是白发，还白白拖慢拉流任务）。而 network_audio_task 一旦被阻塞
+ * 1 秒就停止读 socket，流缓冲立刻抽干 → I2S 写入间隔 8.9s/9.6s（DMA 饿死）。
+ * 这里由 network_audio_play()/stop() 在播放生命周期内直接置位，让本地拉流
+ * 也享受 500ms 短阻塞 + 反压 + 静默丢弃那套策略。 */
+void websocket_set_music_streaming(bool on)
+{
+    s_music_streaming = on;
 }
 
 // 获取服务器 HTTP 基础地址（用于表情下载等 HTTP 请求）

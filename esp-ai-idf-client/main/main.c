@@ -395,9 +395,13 @@ void app_main(void)
             }
             nvs_close(h);
         }
-        if (bl_level >= 0 && bl_level <= 100) {
+        // 只恢复 1..100 的有效亮度。0 是「临时关屏」的残留（旧固件曾把非法参数
+        // 写成 0），若照它点亮，用户看到的就是「开机就黑屏、什么都没显示」。
+        if (bl_level > 0 && bl_level <= 100) {
             display_set_brightness((int)bl_level);
             ESP_LOGI(TAG, "从 NVS 恢复屏幕亮度: %d%%", (int)bl_level);
+        } else if (bl_level == 0) {
+            ESP_LOGW(TAG, "NVS 亮度为 0（临时关屏残留），保持默认亮度开机");
         }
     }
 

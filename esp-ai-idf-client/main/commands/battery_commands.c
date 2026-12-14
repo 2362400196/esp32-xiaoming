@@ -43,7 +43,8 @@ void register_battery_commands(void)
 
     static command_entry_t cmd_get_battery_entry = {
         .type = "instruct", .command_id = "get_battery",
-        .handler = cmd_get_battery, .description = "查询电池电量"
+        .handler = cmd_get_battery, .description = "查询电池电量",
+        .cap = CMD_CAP_READONLY, .data_kind = CMD_DATA_NONE
     };
     command_registry_add(&cmd_get_battery_entry);
 }

@@ -310,9 +310,10 @@ void register_lyric_commands(void)
     }
 
     static command_entry_t cmds[] = {
-        {.type = "instruct", .command_id = "music_meta", .handler = cmd_music_meta, .description = "音乐元数据"},
-        {.type = "instruct", .command_id = "lyric_line", .handler = cmd_lyric_line, .description = "歌词行"},
-        {.type = "instruct", .command_id = "music_end", .handler = cmd_music_end, .description = "音乐播放结束"},
+        {.type = "instruct", .command_id = "music_meta", .handler = cmd_music_meta, .description = "音乐元数据", .cap = CMD_CAP_READONLY, .data_kind = CMD_DATA_JSON },
+        {.type = "instruct", .command_id = "lyric_line", .handler = cmd_lyric_line, .description = "歌词行", .cap = CMD_CAP_READONLY, .data_kind = CMD_DATA_JSON },
+        /* 播完收尾：清歌词/进度并回待机，不抢 audio 锁（此时流已结束） */
+        {.type = "instruct", .command_id = "music_end", .handler = cmd_music_end, .description = "音乐播放结束", .cap = CMD_CAP_STANDARD, .data_kind = CMD_DATA_NONE },
     };
     for (int i = 0; i < 3; i++) {
         command_registry_add(&cmds[i]);

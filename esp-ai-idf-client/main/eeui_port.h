@@ -246,6 +246,17 @@ void eeui_port_show_card(const char *json_str);
 void eeui_port_clear_cards(void);
 
 /**
+ * 清除屏幕上的临时绘制：show_card 卡片 + Lua 脚本创建的对象。
+ * 保留 s_container / s_launcher 等系统级对象（桌面菜单与状态栏不能用
+ * 「删掉 scr 下除 container 外的全部子对象」这种方式清，那会把桌面一起删掉）。
+ */
+void eeui_port_clear_overlays(void);
+
+/** 当前屏幕逻辑宽/高（无屏板型返回 0），供旋转等指令判断是否需要交换窗口 */
+int eeui_port_get_screen_width(void);
+int eeui_port_get_screen_height(void);
+
+/**
  * 设置机器人模式（只显示表情，隐藏所有文字/图标/横条）
  * @param enabled true=机器人模式（纯表情），false=正常模式
  */

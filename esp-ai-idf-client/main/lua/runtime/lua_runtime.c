@@ -38,6 +38,27 @@ static const char *TAG = "lua_rt";
    直接拒掉，现场只看到 "invalid script size: N bytes"、屏幕一片空白。 */
 #define LUA_RUNTIME_MAX_SCRIPT_SIZE (64 * 1024)
 #define LUA_RUNTIME_DEFAULT_TIMEOUT 60000
+#define LUA_RUNTIME_MAX_MODULE_NAME 64
+
+/* ==================== 文件模块（require 自己的 .lua）====================
+
+   【为什么必须有】之前 require 只能命中固件内置的 C 模块，写一点规模就要把
+   全部代码塞进 main.lua。app_factory 的 guide.md 甚至把"不能 require 别的
+   .lua"写成铁律，42 个退役游戏全是单文件几百行。开发者没法拆模块、没法复用
+   别人写好的库 —— 这是"自由度"上最硬的一堵墙，而它其实只是**文档层面的**
+   限制：loadlib.c 与 liolib.c 本来就编译进了固件，luaL_dofile 也一直能读文件。
+
+   【做法】不动 Lua 本体，只做三件事：
+     1. 把脚本同目录 + <脚本目录>/lib/ 塞进 package.path（本来就有，补 lib/）
+     2. 放行脚本目录下的文件（默认 package.searchpath 找到就 loadfile，能跑）
+     3. 加一道**根目录白名单**：解析后的真实路径必须落在 /sdcard、/spiffs
+        之内。为什么要这道闸：require 的模块名来自脚本（可能来自 AI 生成），
+        package.path 里写了 "../../.." 时 searchpath 会照找不误，能读到任意
+        路径的 .lua。设备上没有任何需要越界的正当理由，一律挡掉。
+
+   【代价】文件被改动后 package.loaded 里的旧实现不会刷新（Lua 语义）。
+   发布/覆盖安装走的是重新 load 脚本、lua_State 不复用的路径，不受影响。 */
+static const char *const s_module_roots[] = { "/sdcard", "/spiffs" };
 
 /* ==================== 执行上下文 ==================== */
 
@@ -110,7 +131,12 @@ size_t lua_runtime_get_module_count(void)
     luaL_requiref 预注册的 C 模块，走 package.loaded 直接命中，不经过文件搜索器。
     gamekit.lua 是第一个真正的"文件模块"。
 
-    做法：path = "<脚本目录>?.lua;" .. 原 path，只加一项，不影响别处。 ]]
+    做法：path = "<脚本目录>?.lua;<脚本目录>lib/?.lua;" .. 原 path。
+    只加这两项：脚本同目录（main.lua 旁边的 util.lua）与同目录 lib/ 子目录
+    （想放几个公用模块时不必和 main.lua 挤在一起）。
+
+    注：真正的越界防护不在这里 —— package.path 是可被脚本读取/改写的普通全局，
+    所以下面 lua_searchpath_in_roots() 在**加载时**按真实路径再校验一次。
 */
 static void lua_push_script_dir_to_path(lua_State *L, const char *script_path)
 {
@@ -130,13 +156,16 @@ static void lua_push_script_dir_to_path(lua_State *L, const char *script_path)
 
     size_t dir_len = (size_t)(sep - script_path) + 1;   /* 含结尾分隔符 */
 
+    /* "?.lua;" + "lib/?.lua;" 共 16 字节 */
     char prefix[192];
-    if (dir_len + sizeof("?.lua;") > sizeof(prefix)) {
+    if (dir_len + 16 + 1 > sizeof(prefix)) {
         ESP_LOGW(TAG, "脚本路径过长，跳过 package.path 注入: %s", script_path);
         return;
     }
     memcpy(prefix, script_path, dir_len);
-    memcpy(prefix + dir_len, "?.lua;", sizeof("?.lua;"));   /* 含结尾 '\0' */
+    memcpy(prefix + dir_len, "?.lua;", sizeof("?.lua;") - 1);
+    memcpy(prefix + dir_len + 6, "lib/?.lua;", sizeof("lib/?.lua;") - 1);
+    prefix[dir_len + 16] = '\0';
 
     lua_getglobal(L, "package");
     if (!lua_istable(L, -1)) {
@@ -151,6 +180,280 @@ static void lua_push_script_dir_to_path(lua_State *L, const char *script_path)
                     (old_path && old_path[0]) ? old_path : "./?.lua");
     lua_setfield(L, -3, "path");    /* package.path = new（弹出 new） */
     lua_pop(L, 2);                  /* 弹出 package 与旧的 path */
+}
+
+/* 把路径规范化：折叠 //、解析 . 与 ..，结果写回 out。
+ *
+ * 为什么不用 realpath()：ESP-IDF/newlib 上 realpath 未必存在（还要逐步 resolve
+ * 每一级目录、依赖 VFS mount 语义），而这里要防的是**字符串层面的**越界
+ * （"../../etc/x.lua"），自己按段折叠就够，且行为在任何工具链上都一样。
+ *
+ * 返回 false 表示路径非法/过长（例如 ".." 越过了根）。 */
+static bool lua_path_normalize(const char *in, char *out, size_t out_size)
+{
+    if (!in || !out || out_size < 2 || in[0] != '/') {
+        return false;
+    }
+    size_t w = 0;
+    out[w++] = '/';
+    const char *p = in;
+    while (*p) {
+        while (*p == '/') {
+            p++;
+        }
+        if (!*p) {
+            break;
+        }
+        const char *seg = p;
+        while (*p && *p != '/') {
+            p++;
+        }
+        size_t seg_len = (size_t)(p - seg);
+
+        if (seg_len == 1 && seg[0] == '.') {
+            continue;
+        }
+        if (seg_len == 2 && seg[0] == '.' && seg[1] == '.') {
+            if (w <= 1) {
+                return false;       /* 已经越过根 */
+            }
+            /* 回退一段：去掉结尾 '/' 后删到上一个 '/' */
+            if (out[w - 1] == '/') {
+                w--;
+            }
+            while (w > 1 && out[w - 1] != '/') {
+                w--;
+            }
+            continue;
+        }
+        if (w + seg_len + 2 > out_size) {
+            return false;
+        }
+        if (out[w - 1] != '/') {
+            out[w++] = '/';
+        }
+        memcpy(out + w, seg, seg_len);
+        w += seg_len;
+    }
+    if (w >= out_size) {
+        return false;
+    }
+    out[w] = '\0';
+    return true;
+}
+
+/* 真实路径是否落在允许的根目录内（/sdcard、/spiffs） */
+static bool lua_path_in_roots(const char *real_path)
+{
+    if (!real_path || real_path[0] != '/') {
+        return false;
+    }
+    for (size_t i = 0; i < sizeof(s_module_roots) / sizeof(s_module_roots[0]); i++) {
+        size_t n = strlen(s_module_roots[i]);
+        if (strncmp(real_path, s_module_roots[i], n) == 0 &&
+                (real_path[n] == '\0' || real_path[n] == '/')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* 在 package.path 里查模块，但只返回落在白名单根目录内的文件。
+ *
+ * 用 Lua 自己的 package.searchpath（5.2+ 提供，本固件是 5.4），不自己拼路径：
+ * 别人改过 package.path / 用了 ?; 分号列表也只是多几次查找，语义始终一致。
+ *
+ * 返回：找到并放行 → 真实路径（写入 out）；找不到 → NULL 且 *err=0；
+ *       找到但越界 → NULL 且 *err=1（调用方据此报错，不静默当"没找到"）。
+ */
+static const char *lua_searchpath_in_roots(lua_State *L, const char *name,
+                                           char *out, size_t out_size, int *err)
+{
+    *err = 0;
+    if (!L || !name || !out || out_size == 0) {
+        return NULL;
+    }
+
+    lua_getglobal(L, "package");
+    if (!lua_istable(L, -1)) {
+        lua_pop(L, 1);
+        return NULL;
+    }
+    lua_getfield(L, -1, "searchpath");
+    if (!lua_isfunction(L, -1)) {
+        lua_pop(L, 2);
+        return NULL;
+    }
+    lua_pushstring(L, name);
+    lua_pushstring(L, ".lua");
+    lua_getfield(L, -3, "path");
+    const char *path = lua_tostring(L, -1);
+    lua_pushstring(L, (path && path[0]) ? path : "./?.lua");
+
+    if (lua_pcall(L, 3, 1, 0) != LUA_OK) {
+        /* searchpath 本身就失败（path 被写坏等）：当没找到，让 require 走原逻辑报错。
+           此时栈上是 [package, searchpath, 错误信息] 三项，一个都不能留——
+           早先只弹 2 项，错误信息会一直堆在栈上，跑久了栈就满。 */
+        lua_pop(L, 3);
+        return NULL;
+    }
+
+    const char *found = lua_tostring(L, -1);
+    if (!found) {
+        lua_pop(L, 3);              /* 结果 + searchpath + package */
+        return NULL;
+    }
+    /* searchpath 返回的已把 ? 替换成实参；再规范化一次，把 "../" 折叠掉，
+       否则 "/sdcard/apps/x/../../../../etc.lua" 这种能靠字符串前缀蒙过白名单 */
+    char norm[256];
+    if (!lua_path_normalize(found, norm, sizeof(norm))) {
+        lua_pop(L, 3);
+        *err = 0;                   /* 路径非法 = 当作找不到，别把怪路径回显出去 */
+        ESP_LOGW(TAG, "模块路径非法，忽略: %s -> %s", name, found);
+        return NULL;
+    }
+    /* 规范化后还要真的存在（防止 path 里出现不存在的项导致的假命中） */
+    struct stat st;
+    if (stat(norm, &st) != 0) {
+        lua_pop(L, 3);
+        return NULL;
+    }
+    if (strlen(norm) >= out_size) {
+        lua_pop(L, 3);
+        return NULL;
+    }
+    snprintf(out, out_size, "%s", norm);
+    lua_pop(L, 3);                  /* 结果 + searchpath + package */
+
+    if (!lua_path_in_roots(out)) {
+        *err = 1;
+        ESP_LOGW(TAG, "模块路径越界被拒绝: %s -> %s", name, out);
+        return NULL;
+    }
+    return out;
+}
+
+/* require searcher：把"脚本目录里的 .lua"变成一个可 require 的模块。
+ *
+ * Lua 5.4 的 searcher 协议：栈顶是模块名；返回 loader 函数（+ 可选额外参数），
+ * 返回 nil 表示本 searcher 不认；返回一个字符串表示报错信息。
+ *
+ * 返回 loader 时把文件路径通过 lua_pushstring 作为 upvalue 之外的第二个返回值：
+ * loadfile 把它编译成 chunk，path 由 require 当作额外参数传给 loader，
+ * 这样模块内 debug.getinfo 的 source 就是真实文件名，报错能指到行。 */
+static int lua_searcher_device_file(lua_State *L)
+{
+    const char *name = luaL_checkstring(L, 1);
+    char path[256];
+    int err = 0;
+
+    if (!lua_searchpath_in_roots(L, name, path, sizeof(path), &err)) {
+        if (err) {
+            lua_pushfstring(L, "\n\tmodule '%s' refused: path outside /sdcard or /spiffs", name);
+            return 1;               /* 报错信息，不是 nil */
+        }
+        lua_pushnil(L);             /* 交给下一个 searcher */
+        return 1;
+    }
+
+    /* 大小闸：单个模块文件也得受脚本上限约束，防止误投巨型文件 */
+    struct stat st;
+    if (stat(path, &st) != 0 || st.st_size <= 0 ||
+            st.st_size > LUA_RUNTIME_MAX_SCRIPT_SIZE) {
+        lua_pushfstring(L, "\n\tmodule '%s': bad file size (%s)", name, path);
+        return 1;
+    }
+
+    if (luaL_loadfile(L, path) != LUA_OK) {
+        /* 语法错：把编译器原文带出去，比 "no file" 有用得多 */
+        lua_pushfstring(L, "\n\tmodule '%s' failed to load: %s", name,
+                        lua_tostring(L, -1) ? lua_tostring(L, -1) : "?");
+        return 1;
+    }
+    lua_pushstring(L, path);        /* loader 的额外参数：模块文件路径 */
+    return 2;
+}
+
+/* 把我们的 searcher 插到 package.searchers 的第 2 位
+ * （第 1 位是 preload：先让内置模块和 package.preload 命中，保持原行为；
+ *  排在 .lua 文件搜索之前，避免被某个奇怪的 path 项抢先）。
+ *
+ * 已经存在同名 searcher 时不重复插入 —— lua_runtime_new_state() 每次跑脚本
+ * 都会建新 state，但持久 state（lua_runtime_init_persistent）会复用，
+ * 重复插入会让 package.searchers 越滚越长。 */
+static void lua_install_module_searcher(lua_State *L)
+{
+    if (!L) {
+        return;
+    }
+    lua_getglobal(L, "package");
+    if (!lua_istable(L, -1)) {
+        lua_pop(L, 1);
+        return;
+    }
+    lua_getfield(L, -1, "searchers");
+    if (!lua_istable(L, -1)) {
+        lua_pop(L, 2);
+        return;
+    }
+
+    /* 去重：遍历现有 searcher，找我们那个（用 C 函数指针比较） */
+    lua_Integer n = (lua_Integer)lua_rawlen(L, -1);
+    for (lua_Integer i = 1; i <= n; i++) {
+        lua_rawgeti(L, -1, i);
+        bool same = lua_iscfunction(L, -1) &&
+                    lua_tocfunction(L, -1) == lua_searcher_device_file;
+        lua_pop(L, 1);
+        if (same) {
+            lua_pop(L, 2);
+            return;
+        }
+    }
+
+    /* 往后挪一位，把位置 2 让出来。直接操作真表（-1 就是 searchers）：
+       早先这里先 lua_pushvalue 复制了一份，结果整个搬移都发生在副本上，
+       真表没动，最后 searchers[2] = 我们 等于把标准 package.path 搜索器
+       顶掉了——require 的内置模块没受影响，但路径搜索的语义和报错信息
+       都跟着变了。搬移必须落在真表上。 */
+    for (lua_Integer i = n; i >= 2; i--) {
+        lua_rawgeti(L, -1, i);      /* push searchers[i] */
+        lua_rawseti(L, -2, i + 1);  /* searchers[i+1] = it（弹出） */
+    }
+
+    lua_pushcfunction(L, lua_searcher_device_file);
+    lua_rawseti(L, -2, 2);
+
+    lua_pop(L, 2);                  /* searchers + package */
+    ESP_LOGI(TAG, "已启用文件模块搜索器（/sdcard、/spiffs 内的 .lua 可 require）");
+}
+
+/* 给不给脚本路径都能找到模块：预置一组"全局可及"的搜索目录。
+ *
+ * 场景：execute_lua 只给一段代码字符串，没有脚本文件，也就没有"同目录"。
+ * 这类脚本仍然需要能 require 已装好的库（/sdcard/lib/net_util.lua 之类），
+ * 否则"开放 require"只对文件脚本生效，对 AI 现场生成的片段失效 —— 而后者
+ * 恰是最常见的入口。
+ *
+ * 顺序：先 /sdcard/lib、再 /spiffs/lib（共用库的习惯位置），
+ * 最后兜底 /sdcard/?.lua 让 require("apps.x.util") 这种点号路径可用。
+ * 全部落在白名单根目录内，加载时仍要过 lua_searchpath_in_roots()。 */
+static void lua_prepend_global_module_path(lua_State *L)
+{
+    if (!L) {
+        return;
+    }
+    lua_getglobal(L, "package");
+    if (!lua_istable(L, -1)) {
+        lua_pop(L, 1);
+        return;
+    }
+    lua_getfield(L, -1, "path");
+    const char *old_path = lua_tostring(L, -1);
+
+    lua_pushfstring(L, "/sdcard/lib/?.lua;/spiffs/lib/?.lua;/sdcard/?.lua;%s",
+                    (old_path && old_path[0]) ? old_path : "./?.lua");
+    lua_setfield(L, -3, "path");
+    lua_pop(L, 2);
 }
 
 static void load_registered_modules(lua_State *L)
@@ -457,6 +760,11 @@ lua_State *lua_runtime_new_state(void)
     }
 
     luaL_openlibs(L);
+    /* 顺序：先铺全局库目录，再装 searcher（searcher 依赖 package.path 已就位）。
+       load_registered_modules 放最后：内置模块走 preload/loaded 直接命中，
+       不经过我们的 searcher，所以不会互相干扰。 */
+    lua_prepend_global_module_path(L);
+    lua_install_module_searcher(L);
     s_module_locked = true;
     load_registered_modules(L);
     return L;

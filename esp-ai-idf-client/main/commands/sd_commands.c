@@ -595,23 +595,35 @@ void register_sd_commands(void)
 
     static command_entry_t cmd_sd_list_entry = {
         .type = "instruct", .command_id = "sd_list",
-        .handler = cmd_sd_list, .description = "列出 SD 卡目录内容"
+        .handler = cmd_sd_list, .description = "列出 SD 卡目录内容",
+        .cap = CMD_CAP_READONLY, .data_kind = CMD_DATA_STRING
     };
     static command_entry_t cmd_sd_read_entry = {
         .type = "instruct", .command_id = "sd_read",
-        .handler = cmd_sd_read, .description = "读取 SD 卡文本文件"
+        .handler = cmd_sd_read, .description = "读取 SD 卡文本文件",
+        .cap = CMD_CAP_READONLY, .data_kind = CMD_DATA_STRING
     };
+    /* 【sd_write 原先是漏标的，"漏标 = 常规"让它对任何脚本开放。
+       它能覆盖 /sdcard 下任意文件——包括 AI 现场做的应用脚本本身，
+       等于给了脚本一个改自己/改别人的写入口。改为可信档。 */
     static command_entry_t cmd_sd_write_entry = {
         .type = "instruct", .command_id = "sd_write",
-        .handler = cmd_sd_write, .description = "写入 SD 卡文本文件"
+        .handler = cmd_sd_write, .description = "写入 SD 卡文本文件",
+        .cap = CMD_CAP_TRUSTED, .data_kind = CMD_DATA_JSON,
+        .resource = CMD_RES_STORAGE
     };
+    /* sd_download 同理：能从远端拉文件落盘，且占带宽 */
     static command_entry_t cmd_sd_download_entry = {
         .type = "instruct", .command_id = "sd_download",
-        .handler = cmd_sd_download, .description = "从服务器下载文件到 SD 卡"
+        .handler = cmd_sd_download, .description = "从服务器下载文件到 SD 卡",
+        .cap = CMD_CAP_TRUSTED, .data_kind = CMD_DATA_JSON,
+        .resource = CMD_RES_STORAGE
     };
     static command_entry_t cmd_sd_delete_entry = {
         .type = "instruct", .command_id = "sd_delete",
-        .handler = cmd_sd_delete, .description = "删除 SD 卡文件或目录（递归）"
+        .handler = cmd_sd_delete, .description = "删除 SD 卡文件或目录（递归）",
+        .cap = CMD_CAP_TRUSTED, .data_kind = CMD_DATA_STRING,
+        .resource = CMD_RES_STORAGE
     };
     command_registry_add(&cmd_sd_list_entry);
     command_registry_add(&cmd_sd_read_entry);

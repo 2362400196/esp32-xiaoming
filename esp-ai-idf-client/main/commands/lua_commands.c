@@ -16,6 +16,7 @@ bool lua_commands_start_file(const char *path, bool game) { (void)path; (void)ga
 #else
 
 #include "command_registry.h"
+#include "lua_module_device.h"
 #include "config.h"
 #include "board_compat.h"
 #include "esp_heap_caps.h"
@@ -62,6 +63,9 @@ bool lua_commands_start_file(const char *path, bool game) { (void)path; (void)ga
 
 // lua_lvgl 声明在 lua_runtime.h 中已有 lua_lvgl_reset()
 extern int luaopen_lvgl(lua_State *L);
+/* canvas 与 lvgl 同源（同一份实现、同一个 userdata metatable），
+   只是单独开一个模块名方便 require("canvas")。见 lua_lvgl.c 末尾注释。 */
+extern int luaopen_canvas(lua_State *L);
 
 // 用于上报 Lua 执行结果到服务器
 extern esp_err_t websocket_send_text(const char *text);
@@ -254,6 +258,10 @@ static void register_lua_modules(void)
     lua_runtime_register_module("gpio",   luaopen_gpio);
     lua_runtime_register_module("led",    luaopen_led);
     lua_runtime_register_module("lvgl",   luaopen_lvgl);
+    /* 画布：脚本自己逐图元绘制，每帧重绘不新建 LVGL 对象（见 lua_lvgl.c 的
+       canvas 段落）。lvgl.img 只能读成品裸位图文件，AI 现场生成的脚本用不了，
+       canvas 才是"脚本画图"的正路。 */
+    lua_runtime_register_module("canvas", luaopen_canvas);
     lua_runtime_register_module("environmental_sensor", luaopen_environmental_sensor);
     lua_runtime_register_module("adc",    luaopen_adc);
     lua_runtime_register_module("ledc",   luaopen_ledc);
@@ -271,13 +279,15 @@ static void register_lua_modules(void)
     lua_runtime_register_module("thread", luaopen_thread);
     lua_runtime_register_module("ai",    luaopen_ai);
     lua_runtime_register_module("music", luaopen_music);
+    /* 通用设备指令桥：脚本用 device.command(id, params) 控制全部 instruct 指令 */
+    lua_runtime_register_module("device", luaopen_lua_module_device);
 #if CONFIG_IDF_TARGET_ESP32 || CONFIG_IDF_TARGET_ESP32S2 || CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32C2 || CONFIG_IDF_TARGET_ESP32C6
     lua_runtime_register_module("touch",  luaopen_touch);
 #endif
 #if CONFIG_IDF_TARGET_ESP32 || CONFIG_IDF_TARGET_ESP32S2 || CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32C6 || CONFIG_IDF_TARGET_ESP32P4
     lua_runtime_register_module("mcpwm",  luaopen_mcpwm);
 #endif
-    ESP_LOGI(TAG, "Lua 模块注册完成: delay, system, json, gpio, led, lvgl, environmental_sensor, adc, ledc, storage, i2c, button, keys, sound, uart, pcnt, rmt, http, net, sci, thread, ai, music, touch, mcpwm");
+    ESP_LOGI(TAG, "Lua 模块注册完成: delay, system, json, gpio, led, lvgl, canvas, environmental_sensor, adc, ledc, storage, i2c, button, keys, sound, uart, pcnt, rmt, http, net, sci, thread, ai, music, touch, mcpwm");
 }
 
 // execute_lua: 执行 Lua 代码（异步到独立 task）
@@ -356,6 +366,33 @@ static esp_err_t cmd_stop_lua(cJSON *json)
     return ESP_OK;
 }
 
+// lua_dev_level: 外部给 Lua 脚本授权能力等级（0 只读 / 1 常规 / 2 可信）
+// data = "0"/"1"/"2"。这是 cap 栅栏的唯一提权入口：脚本自己调
+// device.set_level(2) 会失败，必须由服务端下发本条指令或用户按键确认。
+static esp_err_t cmd_lua_dev_level(cJSON *json)
+{
+    cJSON *data = cJSON_GetObjectItem(json, "data");
+    int lv = 1;
+    if (data && cJSON_IsString(data)) {
+        lv = atoi(data->valuestring);
+    } else if (data && cJSON_IsNumber(data)) {
+        lv = (int)data->valuedouble;
+    }
+    if (lv < LUA_DEV_LEVEL_READONLY) lv = LUA_DEV_LEVEL_READONLY;
+    if (lv > LUA_DEV_LEVEL_TRUSTED) lv = LUA_DEV_LEVEL_TRUSTED;
+
+    extern void lua_module_device_grant_level(int level);
+    lua_module_device_grant_level(lv);
+
+    char reply[128];
+    snprintf(reply, sizeof(reply),
+             "{\"type\":\"instruct\",\"command_id\":\"device_state_result\","
+             "\"data\":\"lua_dev_level=%d\"}", lv);
+    extern esp_err_t websocket_send_text(const char *text);
+    websocket_send_text(reply);
+    return ESP_OK;
+}
+
 // game_mode: 服务端切换游戏模式，data = "on" / "off" / "toggle"
 static esp_err_t cmd_game_mode(cJSON *json)
 {
@@ -386,6 +423,15 @@ void register_lua_commands(void)
 {
     // 首次使用时注册模块
     register_lua_modules();
+
+    // 常驻脚本指令（daemon_start/stop/list）
+    // 以前只在 luaopen_lua_module_device 里注册，代价是「从没用过 Lua 的设备」
+    // 注册表里根本没有这三条 —— 服务端目录/能力页也就看不到它们。
+    // 挪到开机注册，让「注册表 = 完整指令清单」这个前提真正成立。
+    {
+        extern void register_lua_daemon_commands(void);
+        register_lua_daemon_commands();
+    }
 
     // 创建 Lua 执行队列和 task，避免阻塞 WebSocket 事件回调
     s_lua_queue = xQueueCreate(4, sizeof(lua_exec_req_t));
@@ -421,29 +467,52 @@ void register_lua_commands(void)
     static command_entry_t cmds[] = {
         {
             .type = "instruct", .command_id = "execute_lua",
-            .handler = cmd_execute_lua, .description = "执行 Lua 代码"
+            .handler = cmd_execute_lua, .description = "执行 Lua 代码",
+            /* 【为什么可信档】任意代码执行等于把设备完全交给脚本：
+               可写 SD、可改 NVS、可调其它指令。这是权限模型的地基——
+               若它自己只是"常规"，Lua 的等级栅栏就毫无意义（任何脚本
+               都能用 device.command("execute_lua", ...) 越权）。 */
+            .cap = CMD_CAP_TRUSTED, .data_kind = CMD_DATA_STRING
         },
         {
             .type = "instruct", .command_id = "execute_lua_file",
-            .handler = cmd_execute_lua_file, .description = "执行 Lua 文件"
+            .handler = cmd_execute_lua_file, .description = "执行 Lua 文件",
+            .cap = CMD_CAP_TRUSTED, .data_kind = CMD_DATA_STRING
         },
         {
             .type = "instruct", .command_id = "stop_lua",
-            .handler = cmd_stop_lua, .description = "停止 Lua 执行"
+            .handler = cmd_stop_lua, .description = "停止 Lua 执行",
+            /* 停止是安全方向操作，常规档，且不抢显示锁（否则正在跑的
+               脚本占着 display 时连"停"都停不掉） */
+            .cap = CMD_CAP_STANDARD, .data_kind = CMD_DATA_NONE
         },
         {
             .type = "instruct", .command_id = "game_mode",
-            .handler = cmd_game_mode, .description = "进入/退出游戏模式"
+            .handler = cmd_game_mode, .description = "进入/退出游戏模式",
+            /* 会整屏切换到游戏并锁定交互 → 持续独占 display */
+            .cap = CMD_CAP_TRUSTED, .data_kind = CMD_DATA_STRING,
+            .resource = CMD_RES_DISPLAY
         },
         {
             .type = "instruct", .command_id = "lua_ai_response",
-            .handler = cmd_lua_ai_response, .description = "Lua ai 模块服务端应答"
+            .handler = cmd_lua_ai_response, .description = "Lua ai 模块服务端应答",
+            /* 内部回环指令：唤醒脚本里阻塞中的 ai.ask，常规档 */
+            .cap = CMD_CAP_STANDARD, .data_kind = CMD_DATA_JSON
+        },
+        {
+            .type = "instruct", .command_id = "lua_dev_level",
+            .handler = cmd_lua_dev_level, .description = "给 Lua 脚本授权能力等级 0/1/2",
+            /* 本条是 cap 栅栏的**提权入口**本身：若它只是常规档，任何脚本
+               都能 device.command("lua_dev_level", 2) 给自己提权，栅栏等于不存在。
+               必须是可信档——也就是只有已授权（或服务端）才能调用。 */
+            .cap = CMD_CAP_TRUSTED, .data_kind = CMD_DATA_STRING
         },
     };
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++) {
         command_registry_add(&cmds[i]);
     }
-    ESP_LOGI(TAG, "Lua 指令注册完成: execute_lua, execute_lua_file, stop_lua, game_mode, lua_ai_response");
+    ESP_LOGI(TAG, "Lua 指令注册完成: execute_lua, execute_lua_file, stop_lua, "
+                  "game_mode, lua_ai_response, lua_dev_level");
 }
 
 #endif /* CONFIG_ENABLE_LUA */

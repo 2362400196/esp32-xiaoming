@@ -54,11 +54,17 @@ void register_audio_commands(void)
     static command_entry_t cmds[] = {
         {
             .type = "instruct", .command_id = "play_music",
-            .handler = cmd_play_music, .description = "播放网络音乐"
+            .handler = cmd_play_music, .description = "播放网络音乐",
+            /* 播放会长时间独占音频链路 → 保留 audio 资源锁，可信档
+               （URL 由服务端下发，脚本调它等于让设备变成播放器） */
+            .cap = CMD_CAP_TRUSTED, .data_kind = CMD_DATA_STRING,
+            .resource = CMD_RES_AUDIO
         },
         {
             .type = "instruct", .command_id = "stop_music",
-            .handler = cmd_stop_music, .description = "停止网络音乐播放"
+            .handler = cmd_stop_music, .description = "停止网络音乐播放",
+            /* 停止是安全方向的操作，常规档即可，不需要抢锁 */
+            .cap = CMD_CAP_STANDARD, .data_kind = CMD_DATA_NONE
         },
     };
     for (int i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++) {

@@ -159,11 +159,17 @@ void register_bt_speaker_commands(void)
     extern void command_registry_add(command_entry_t *entry);
     static command_entry_t cmd_connect_entry = {
         .type = "instruct", .command_id = "bt_speaker_connect",
-        .handler = cmd_bt_speaker_connect, .description = "连接蓝牙音箱"
+        .handler = cmd_bt_speaker_connect, .description = "连接蓝牙音箱",
+        /* 蓝牙连接会挤压 WiFi（实测 S31 上能把 WiFi 挤瘫），且断开后需重连
+           → 可信档；连接期间独占音频输出链路，标 audio 资源 */
+        .cap = CMD_CAP_TRUSTED, .data_kind = CMD_DATA_STRING,
+        .resource = CMD_RES_AUDIO
     };
     static command_entry_t cmd_disconnect_entry = {
         .type = "instruct", .command_id = "bt_speaker_disconnect",
-        .handler = cmd_bt_speaker_disconnect, .description = "断开蓝牙音箱"
+        .handler = cmd_bt_speaker_disconnect, .description = "断开蓝牙音箱",
+        /* 断开是恢复本地 I2S 输出的安全方向操作，常规档 */
+        .cap = CMD_CAP_STANDARD, .data_kind = CMD_DATA_NONE
     };
     command_registry_add(&cmd_connect_entry);
     command_registry_add(&cmd_disconnect_entry);

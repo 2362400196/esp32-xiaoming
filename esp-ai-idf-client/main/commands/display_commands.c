@@ -70,26 +70,33 @@ void display_apply_rotation(int angle)
 
     // SPI 寄存器操作与 LVGL 刷新共享同一 SPI 总线，需纳入 LVGL 锁保护范围，
     // 防止与 LVGL 渲染任务的 SPI 传输竞态
-    if (eeui_port_lvgl_lock(pdMS_TO_TICKS(200))) {
+    if (eeui_port_lvgl_lock(pdMS_TO_TICKS(300))) {
         if (io) {
-            // 重新初始化 LCD 控制器，确保 MADCTL 写入生效
-            // 某些 ST7789 在多角度切换后需要重新 init
-            esp_err_t ret1 = esp_lcd_panel_io_tx_param(io, 0x11, NULL, 0);  // SLPOUT
-            if (ret1 != ESP_OK) {
-                ESP_LOGW(TAG, "SLPOUT 命令发送失败: %s", esp_err_to_name(ret1));
+            // 只写 MADCTL(0x36)。
+            // 旧实现先发 SLPOUT(0x11) 再发 MADCTL，但 ST7789 数据手册要求
+            // SLPOUT 后等 120ms 才能接后续命令，代码只等了 10ms → MADCTL 经常被
+            // 面板丢掉，实测就是「旋转不生效」。而且 SLPOUT 会让屏短暂熄灭（黑一下）。
+            esp_err_t ret = esp_lcd_panel_io_tx_param(io, 0x36, (uint8_t[]){madctl}, 1);
+            if (ret != ESP_OK) {
+                ESP_LOGW(TAG, "MADCTL 命令发送失败: %s", esp_err_to_name(ret));
             }
             vTaskDelay(pdMS_TO_TICKS(10));
-            esp_err_t ret2 = esp_lcd_panel_io_tx_param(io, 0x36, (uint8_t[]){madctl}, 1);
-            if (ret2 != ESP_OK) {
-                ESP_LOGW(TAG, "MADCTL 命令发送失败: %s", esp_err_to_name(ret2));
-            }
-            vTaskDelay(pdMS_TO_TICKS(50));
         }
 
-        // LVGL 保持 0°，因为 MADCTL 硬件已处理旋转
+        // LVGL 保持 0°（面板硬件已旋转）。240x240 方形屏旋转后分辨率不变，
+        // CASET/RASET 窗口仍然合法；非方形屏的 90/270 需要交换窗口，这里只提示。
+        int sw = eeui_port_get_screen_width();
+        int sh = eeui_port_get_screen_height();
+        if (sw != sh && (angle == 90 || angle == 270)) {
+            ESP_LOGW(TAG, "非方形屏(%dx%d) 的 90/270 需交换显示窗口，当前仅硬件旋转，画面可能错位",
+                     sw, sh);
+        }
         if (disp) {
             lv_display_set_rotation(disp, LV_DISPLAY_ROTATION_0);
+            // 旋转后 GRAM 里全是旧方向的像素：整屏标脏并立刻重绘，
+            // 否则要等下一次局部刷新才看得出变化（用户感知就是「没反应」）。
             lv_obj_invalidate(lv_scr_act());
+            lv_refr_now(NULL);
         }
         eeui_port_lvgl_unlock();
     }
@@ -132,6 +139,9 @@ static esp_err_t cmd_set_rotation(cJSON *json)
 
     angle = angle % 360;
     if (angle < 0) angle += 360;
+    // 非 90 倍数四舍五入到最近的 90°：历史上示例写的是 {"rotate": 0}，
+    // 用户改成 1 想转 90° 时会被旧逻辑静默归零（1/90*90=0）→ 看起来「不生效」。
+    angle = ((angle + 45) / 90 * 90) % 360;
 
     // 保存到 NVS
     nvs_handle_t h;
@@ -153,6 +163,9 @@ void display_restore_rotation(void)
         nvs_get_i32(h, NVS_KEY_ROTATION, &angle);
         nvs_close(h);
     }
+    // 归一：旧固件可能存过非 90 倍数的脏值（如 1）
+    angle = ((angle % 360 + 360) % 360 + 45) / 90 * 90;
+    angle = angle % 360;
     if (angle != 0) {
         vTaskDelay(pdMS_TO_TICKS(500));  // 等 LVGL 初始化完成
         display_apply_rotation((int)angle);
@@ -165,7 +178,27 @@ static esp_err_t cmd_set_brightness(cJSON *json)
     cJSON *data = cJSON_GetObjectItem(json, "data");
     int level = 100;
     if (data && cJSON_IsString(data)) {
-        level = atoi(data->valuestring);
+        // 严格数字校验：历史上服务端把 {"brightness": 60} 整串 JSON 当 data 下发，
+        // atoi 解析成 0 并写进 NVS(bl_level)，之后 get_brightness 永远回 0、屏幕一直黑。
+        // 参数不是纯数字时直接忽略，绝不用 0 污染持久化值。
+        const char *s = data->valuestring;
+        char *end = NULL;
+        long v = strtol(s, &end, 10);
+        if (end == s || (end && *end != '\0')) {
+            // 整串 JSON（{"brightness":80}）兼容：旧行为是直接忽略，屏幕毫无变化。
+            cJSON *obj = (s[0] == '{') ? cJSON_Parse(s) : NULL;
+            cJSON *bn = obj ? cJSON_GetObjectItem(obj, "brightness") : NULL;
+            if (bn && cJSON_IsNumber(bn)) {
+                level = (int)bn->valuedouble;
+                cJSON_Delete(obj);
+            } else {
+                if (obj) cJSON_Delete(obj);
+                ESP_LOGW(TAG, "set_brightness 参数不是数字（%s），已忽略", s);
+                return ESP_OK;
+            }
+        } else {
+            level = (int)v;
+        }
     }
     if (level < 0) level = 0;
     if (level > 100) level = 100;
@@ -176,6 +209,13 @@ static esp_err_t cmd_set_brightness(cJSON *json)
     }
 
     // 亮度持久化到 NVS（键 "bl_level"），开机自动恢复（main.c 启动时读取）
+    // 关键：0 不写入 NVS。0 是「临时关屏」的即时生效值，一旦持久化，
+    // 下次开机 main.c 会按 0 点亮 → 用户看到的就是「莫名其妙黑屏、看不到画面」。
+    // 只把 1..100 的有效亮度存成开机值。
+    if (level == 0) {
+        ESP_LOGI(TAG, "亮度 0%%：仅即时生效，不写入 NVS（保留上次开机亮度）");
+        return ESP_OK;
+    }
     nvs_handle_t h;
     if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h) == ESP_OK) {
         esp_err_t nvs_ret = nvs_set_i32(h, "bl_level", level);
@@ -194,16 +234,11 @@ static esp_err_t cmd_set_brightness(cJSON *json)
 static esp_err_t cmd_get_brightness(cJSON *json)
 {
     extern esp_err_t websocket_send_text(const char *text);
-    int level = 100;
-    // 亮度由 set_brightness 指令持久化到 NVS（bl_level），未设置过默认 100
-    nvs_handle_t h;
-    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
-        int32_t v = -1;
-        if (nvs_get_i32(h, "bl_level", &v) == ESP_OK && v >= 0 && v <= 100) {
-            level = (int)v;
-        }
-        nvs_close(h);
-    }
+    // 优先报当前实际背光；被 screen_off 等临时关成 0 时，报用户保存的亮度
+    // （NVS bl_level 缺失 / 0 / 越界都由 display_read_saved_brightness 归一到 100），
+    // 避开旧版把非法参数写成 0 后永久报 brightness=0 的问题。
+    int level = display_get_brightness();
+    if (level <= 0) level = display_read_saved_brightness();
     char reply[96];
     snprintf(reply, sizeof(reply),
              "{\"type\":\"instruct\",\"command_id\":\"device_state_result\",\"data\":\"brightness=%d\"}",
@@ -256,7 +291,7 @@ static esp_err_t cmd_status_led(cJSON *json)
     return ESP_OK;
 }
 
-// refresh_emo: 服务端切换表情包后通知设备重新下载
+// refresh_emo: 服务端切换表情包后通知设备重新下载（不改当前表情）
 static esp_err_t cmd_refresh_emo(cJSON *json)
 {
     ESP_LOGI(TAG, "收到刷新表情包指令");
@@ -267,6 +302,23 @@ static esp_err_t cmd_refresh_emo(cJSON *json)
         return ESP_OK;
     }
     refresh_gifs();
+    return ESP_OK;
+}
+
+// set_emotion: 立即切换表情（data 为表情名，如 "快乐"）
+// 旧版只有 refresh_emo（重新下载表情包），导致控制台想「切换表情」时
+// 触发的却是下载，屏幕上什么都不变。名字取自 gif_downloader 的映射表：
+// 联网中/请配网/发生错误/聆听中/说话中/休息中/唱歌中/无情绪/快乐/伤心/愤怒/意外/否定
+static esp_err_t cmd_set_emotion(cJSON *json)
+{
+    cJSON *data = cJSON_GetObjectItem(json, "data");
+    if (!data || !cJSON_IsString(data) || !data->valuestring[0]) {
+        ESP_LOGW(TAG, "set_emotion: data 缺失或为空（应传表情名，如 快乐）");
+        return ESP_OK;
+    }
+    const char *name = data->valuestring;
+    ESP_LOGI(TAG, "切换表情: %s", name);
+    eeui_port_render_emotion(name);
     return ESP_OK;
 }
 
@@ -296,41 +348,71 @@ static esp_err_t cmd_refresh_launcher(cJSON *json)
 // set_rotation: 旋转屏幕方向 0/90/180/270
 void register_display_commands(void)
 {
+    /* 【等级与资源标注原则】本文件是 cap 漏标重灾区（旧版 10 条里只有
+     * get_brightness 标了只读，其余全靠"漏标 = 常规"的默认值放行，而那
+     * 默认值又正好等于 Lua 脚本的默认档位 → 栅栏全程失效）。这里逐一补齐：
+     *   只读查询        → CMD_CAP_READONLY
+     *   可逆日常调整    → CMD_CAP_STANDARD
+     *   影响可用性/不可逆 → CMD_CAP_TRUSTED（转反屏幕、重下表情包、重建桌面）
+     * 资源锁只在**持续独占**时才标：set_brightness / status_led 是一次性
+     * 设置，不标注，否则脚本 A 占着 display 时脚本 B 连调亮度都做不到。
+     * screen_off/screen_on 会长期改变屏幕可见性，保留 display 占用。 */
     static command_entry_t cmd_brightness = {
         .type = "instruct", .command_id = "set_brightness",
-        .handler = cmd_set_brightness, .description = "设置屏幕亮度"
+        .handler = cmd_set_brightness, .description = "设置屏幕亮度",
+        .cap = CMD_CAP_STANDARD, .data_kind = CMD_DATA_NUMBER
     };
     static command_entry_t cmd_get_brightness_entry = {
         .type = "instruct", .command_id = "get_brightness",
-        .handler = cmd_get_brightness, .description = "查询当前屏幕亮度"
+        .handler = cmd_get_brightness, .description = "查询当前屏幕亮度",
+        .cap = CMD_CAP_READONLY, .data_kind = CMD_DATA_NONE
     };
     static command_entry_t cmd_screen_off_entry = {
         .type = "instruct", .command_id = "screen_off",
-        .handler = cmd_screen_off, .description = "关屏（关闭背光）"
+        .handler = cmd_screen_off, .description = "关屏（关闭背光）",
+        .cap = CMD_CAP_STANDARD, .data_kind = CMD_DATA_NONE,
+        .resource = CMD_RES_DISPLAY
     };
     static command_entry_t cmd_screen_on_entry = {
         .type = "instruct", .command_id = "screen_on",
-        .handler = cmd_screen_on, .description = "亮屏（恢复关屏前亮度）"
+        .handler = cmd_screen_on, .description = "亮屏（恢复关屏前亮度）",
+        .cap = CMD_CAP_STANDARD, .data_kind = CMD_DATA_NONE,
+        .resource = CMD_RES_DISPLAY
     };
     static command_entry_t cmd_status_led_entry = {
         .type = "instruct", .command_id = "status_led",
-        .handler = cmd_status_led, .description = "状态灯总开关 on/off"
+        .handler = cmd_status_led, .description = "状态灯总开关 on/off",
+        .cap = CMD_CAP_STANDARD, .data_kind = CMD_DATA_STRING
     };
     static command_entry_t cmd_show_card_entry = {
         .type = "instruct", .command_id = "show_card",
-        .handler = cmd_show_card, .description = "通用卡片渲染（JSON 协议）"
+        .handler = cmd_show_card, .description = "通用卡片渲染（JSON 协议）",
+        /* 卡片会长期占据屏幕，是典型的"独占显示"场景，保留资源锁 */
+        .cap = CMD_CAP_STANDARD, .data_kind = CMD_DATA_JSON,
+        .resource = CMD_RES_DISPLAY
     };
     static command_entry_t cmd_refresh = {
         .type = "instruct", .command_id = "refresh_emo",
-        .handler = cmd_refresh_emo, .description = "刷新表情包"
+        .handler = cmd_refresh_emo, .description = "重新下载表情包（不改当前表情）",
+        /* 会触发一次整套表情包的网络下载，耗时且可能失败 → 可信档 */
+        .cap = CMD_CAP_TRUSTED, .data_kind = CMD_DATA_NONE
+    };
+    static command_entry_t cmd_set_emotion_entry = {
+        .type = "instruct", .command_id = "set_emotion",
+        .handler = cmd_set_emotion, .description = "切换表情（表情名）",
+        .cap = CMD_CAP_STANDARD, .data_kind = CMD_DATA_STRING
     };
     static command_entry_t cmd_rotation = {
         .type = "instruct", .command_id = "set_rotation",
-        .handler = cmd_set_rotation, .description = "旋转屏幕 0/90/180/270"
+        .handler = cmd_set_rotation, .description = "旋转屏幕 0/90/180/270",
+        /* 转到 180 后 UI 倒置、物理按键提示全反，用户很难自己转回来 → 可信档 */
+        .cap = CMD_CAP_TRUSTED, .data_kind = CMD_DATA_STRING
     };
     static command_entry_t cmd_refresh_launcher_entry = {
         .type = "instruct", .command_id = "refresh_launcher",
-        .handler = cmd_refresh_launcher, .description = "重读应用注册表并重建桌面"
+        .handler = cmd_refresh_launcher, .description = "重读应用注册表并重建桌面",
+        /* 重建桌面会打断用户正在打开的应用，且异步不可撤销 → 可信档 */
+        .cap = CMD_CAP_TRUSTED, .data_kind = CMD_DATA_NONE
     };
     command_registry_add(&cmd_brightness);
     command_registry_add(&cmd_get_brightness_entry);
@@ -339,7 +421,8 @@ void register_display_commands(void)
     command_registry_add(&cmd_status_led_entry);
     command_registry_add(&cmd_show_card_entry);
     command_registry_add(&cmd_refresh);
+    command_registry_add(&cmd_set_emotion_entry);
     command_registry_add(&cmd_rotation);
     command_registry_add(&cmd_refresh_launcher_entry);
-    ESP_LOGI(TAG, "显示指令注册完成: set_brightness, get_brightness, screen_off, screen_on, status_led, show_card, refresh_emo, set_rotation, refresh_launcher");
+    ESP_LOGI(TAG, "显示指令注册完成: set_brightness, get_brightness, screen_off, screen_on, status_led, show_card, set_emotion, refresh_emo, set_rotation, refresh_launcher");
 }

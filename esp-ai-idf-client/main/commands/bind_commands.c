@@ -270,31 +270,43 @@ void register_bind_commands(void)
     static command_entry_t entries[] = {
         {
             .type = "instruct", .command_id = "show_bind_code",
-            .handler = cmd_show_bind_code, .description = "显示设备绑定码"
+            .handler = cmd_show_bind_code, .description = "显示设备绑定码",
+            .cap = CMD_CAP_STANDARD, .data_kind = CMD_DATA_STRING,
+            .resource = CMD_RES_DISPLAY
         },
         {
             .type = "instruct", .command_id = "show_wx_qrcode",
-            .handler = cmd_show_wx_qrcode, .description = "显示微信二维码"
+            .handler = cmd_show_wx_qrcode, .description = "显示微信二维码",
+            .cap = CMD_CAP_STANDARD, .data_kind = CMD_DATA_JSON,
+            .resource = CMD_RES_DISPLAY
         },
         {
             .type = "instruct", .command_id = "show_wx_bind_qr",
-            .handler = cmd_show_wx_bind_qr, .description = "微信绑定二维码数据"
+            .handler = cmd_show_wx_bind_qr, .description = "微信绑定二维码数据",
+            .cap = CMD_CAP_STANDARD, .data_kind = CMD_DATA_JSON,
+            .resource = CMD_RES_DISPLAY
         },
         {
             .type = "instruct", .command_id = "wechat_msg",
-            .handler = cmd_wechat_msg, .description = "显示微信消息"
+            .handler = cmd_wechat_msg, .description = "显示微信消息",
+            .cap = CMD_CAP_STANDARD, .data_kind = CMD_DATA_JSON,
+            .resource = CMD_RES_DISPLAY
         },
         {
             .type = "instruct", .command_id = "wechat_bind_success",
-            .handler = cmd_wechat_bind_success, .description = "微信绑定成功通知"
+            .handler = cmd_wechat_bind_success, .description = "微信绑定成功通知",
+            .cap = CMD_CAP_STANDARD, .data_kind = CMD_DATA_JSON,
+            .resource = CMD_RES_DISPLAY
         },
         {
             .type = "instruct", .command_id = "factory_reset",
-            .handler = cmd_factory_reset, .description = "恢复出厂设置"
+            .handler = cmd_factory_reset, .description = "恢复出厂设置",
+            .cap = CMD_CAP_TRUSTED, .data_kind = CMD_DATA_NONE
         },
         {
             .type = "instruct", .command_id = "restart",
-            .handler = cmd_restart, .description = "重启设备"
+            .handler = cmd_restart, .description = "重启设备",
+            .cap = CMD_CAP_TRUSTED, .data_kind = CMD_DATA_NONE
         },
     };
     for (int i = 0; i < sizeof(entries) / sizeof(entries[0]); i++) {

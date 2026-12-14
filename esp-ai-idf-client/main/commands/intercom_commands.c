@@ -28,6 +28,9 @@ void register_intercom_commands(void)
         .command_id = "intercom_iat_result",
         .handler = cmd_intercom_iat_result,
         .description = "好友口述消息的语音识别结果（听写模式）",
+        /* 服务端下发的识别结果，设备侧只做展示/播报，常规档 */
+        .cap = CMD_CAP_STANDARD, .data_kind = CMD_DATA_STRING,
+        .resource = CMD_RES_MIC,
     };
     command_registry_add(&cmd_intercom_iat_entry);
 }

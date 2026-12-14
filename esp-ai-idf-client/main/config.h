@@ -179,6 +179,11 @@ bool websocket_link_fresh(void);
 // 思考和播放期间 paused 都是 false。
 bool websocket_is_awaiting_reply(void);
 bool websocket_is_music_streaming(void);
+/* 音乐流标志外部置位入口：Lua music.play / 设备本地 HTTP 拉流不走服务端
+ * play_audio，需自己标记音乐流，让 audio_spk_write 用短阻塞+反压策略
+ * 而不是普通 TTS 的 1000ms 长阻塞（后者会拖死拉流任务 → DMA 饿死卡顿）。
+ * 由 network_audio_play/stop 管理，成对调用。 */
+void websocket_set_music_streaming(bool on);
 void websocket_cache_clear(void);
 bool websocket_cache_get_tone(const uint8_t **data, size_t *len);
 bool websocket_cache_get_greeting(const uint8_t **data, size_t *len);

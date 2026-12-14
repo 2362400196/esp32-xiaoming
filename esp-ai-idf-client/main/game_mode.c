@@ -520,11 +520,13 @@ void register_game_commands(void)
     static command_entry_t cmds[] = {
         {
             .type = "instruct", .command_id = "uninstall_app",
-            .handler = cmd_uninstall_app, .description = "远程卸载设备应用"
+            .handler = cmd_uninstall_app, .description = "远程卸载设备应用",
+            .resource = CMD_RES_STORAGE
         },
         {
             .type = "instruct", .command_id = "install_app",
-            .handler = cmd_install_app, .description = "远程安装设备应用"
+            .handler = cmd_install_app, .description = "远程安装设备应用",
+            .resource = CMD_RES_STORAGE
         },
     };
     for (int i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++) {

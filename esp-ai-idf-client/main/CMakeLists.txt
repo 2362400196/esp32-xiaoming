@@ -86,6 +86,7 @@ if(_LUA_ENABLED)
         "lua/modules/cap_lua_jobs.c"
         "lua/modules/lua_module_ai.c"
         "lua/modules/lua_module_music.c"
+        "lua/modules/lua_module_device.c"
         ${LUA_PCNT_SRCS}
         ${EXTRA_LUA_DRIVER_SRCS}
     )

@@ -120,11 +120,6 @@ static void network_audio_task(void *pvParameters)
     ESP_LOGI(TAG, "HTTP 连接成功, 状态码=%d, 内容长度=%d 字节",
              esp_http_client_get_status_code(client), content_length);
 
-    // 启动音频播放管道（I2S + MP3 解码）
-    audio_spk_stop();   // 先停止当前播放（TTS 等）
-    vTaskDelay(pdMS_TO_TICKS(50));
-    audio_spk_play();
-
     // 流式读取并写入解码器
     // 读缓冲优先放 PSRAM（16KB 内部 RAM 放不下）；无 PSRAM 的板子回退内部 RAM
     char *buf = heap_caps_malloc(HTTP_READ_BUF, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -136,7 +131,37 @@ static void network_audio_task(void *pvParameters)
         goto cleanup;
     }
 
+    /* 【起播顺序：先拉一包数据，再启播放管道】旧实现是「audio_spk_play() → 再读」，
+     * 而 audio_spk_play() 一进去就把 s_spk_prebuffer=true 并开始 800ms 超时计时。
+     * 那 800ms 实际全耗在 HTTP 首包 RTT + 16KB 缓冲分配上，等数据真到了预缓冲
+     * 早已超时（实测串口："预缓冲超时，直接开始播放: 0 bytes"）——预缓冲从来没
+     * 在音乐路径上生效过，首包一到就直接解码，缓冲是空的，随后 I2S 写入间隔
+     * 8.9s/9.6s（DMA 饿死）。这里改成：先读首包攒进预取缓冲，再 audio_spk_play()，
+     * 然后立刻把首包灌进流缓冲，预缓冲计时从「已有数据」那一刻才开始跑。
+     * 首包读取失败仍调用 play（走原来的空缓冲路径），不影响短音频/错误兜底。 */
+    int first_len = esp_http_client_read(client, buf, HTTP_READ_BUF);
+    if (first_len <= 0) {
+        if (first_len == 0) {
+            ESP_LOGW(TAG, "首包为空（音频长度 0），按空流处理");
+        } else {
+            ESP_LOGE(TAG, "首包读取错误: %d", first_len);
+        }
+        first_len = 0;
+    }
+
+    // 启动音频播放管道（I2S + MP3 解码）
+    audio_spk_stop();   // 先停止当前播放（TTS 等）
+    vTaskDelay(pdMS_TO_TICKS(50));
+    audio_spk_play();
+
     int total_read = 0;
+    if (first_len > 0) {
+        // 首包立即写入：让预缓冲从「已有 16KB」这一状态开始判断，
+        // 通常首包就超过 SPK_PREBUFFER_BYTES，spk_task 一圈内即可完成预缓冲。
+        audio_spk_write((const uint8_t *)buf, (size_t)first_len);
+        total_read += first_len;
+    }
+
     // 代次检查：被新播放顶替时立即退出，避免新旧两个任务同时写音频管道
     while (s_playing && s_generation == my_gen) {
         int read_len = esp_http_client_read(client, buf, HTTP_READ_BUF);
@@ -190,6 +215,15 @@ cleanup:
     if (s_generation == my_gen) {
         // 本任务仍是当前播放：正常收尾共享状态
         s_playing = false;
+        /* 音乐流标志必须在这里统一下掉，而不是只在「正常结束」分支：
+         * 上面 HTTP 打开失败/首包失败都会直接 goto cleanup 跳到这里，
+         * 若不在此清理，标志会一直为 true，之后所有的 TTS 播放都会
+         * 误走 500ms 短阻塞 + 静默丢弃分支（音质变差、断句丢帧）。
+         * 续播（should_continue）时保持 true 是有意的：两首之间的
+         * 残留帧也应继续走短阻塞，直到下一首重新 network_audio_play。 */
+        if (!should_continue) {
+            websocket_set_music_streaming(false);
+        }
 
         if (should_continue) {
             // 自动续播：重置歌词和进度条（清空旧歌词、停止进度定时器、进度归零），
@@ -284,6 +318,15 @@ esp_err_t network_audio_play(const char *url)
 
     s_playing = true;
 
+    /* 标记音乐流：本通路是设备自己 HTTP 拉流，不经过服务端 play_audio，
+     * websocket 内部那条 tts_task_id=="play_music" 判定永远不会命中。
+     * 不置位的话 audio_spk_write() 会走普通 TTS 分支（1000ms 超长阻塞 +
+     * 白发流控），拉流任务一卡就是 1 秒，流缓冲抽干 → I2S DMA 饿死
+     * （实测写入间隔 8.9s/9.6s）。置位后走 500ms 短阻塞 + 反压 + 静默丢弃，
+     * 与 cmd_play_music 的服务端推流路径行为一致。
+     * 必须在任务创建前置位，首包 audio_spk_write 才会命中正确分支。 */
+    websocket_set_music_streaming(true);
+
     // 激活电源管理：退出 WiFi modem sleep。Lua music.play 直通本函数，
     // 不像服务端 play_audio 路径那样经过 websocket 激活；若不激活，
     // WiFi 停在待机省电（MIN_MODEM），拉流延迟抖动大导致播放卡顿。
@@ -304,6 +347,9 @@ esp_err_t network_audio_play(const char *url)
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "创建播放任务失败");
         s_playing = false;
+        // 任务没起来就没人会清音乐流标志，必须在这里回滚，
+        // 否则后续所有 TTS 音频都会走 500ms 短阻塞 + 静默丢弃分支
+        websocket_set_music_streaming(false);
         free(params->url);
         free(params);
         s_current_url = NULL;
@@ -319,6 +365,9 @@ esp_err_t network_audio_stop(void)
         // 即使没有在播放，也要清除自动续播标志
         // 场景：歌曲刚结束、正在等待服务端响应下一首时用户唤醒
         s_auto_continue = false;
+        // 兜底：异常路径（任务创建失败、代次冲突）可能没清掉音乐流标志。
+        // 留着会让后续 TTS 走短阻塞+静默丢弃分支，宁可多清一次。
+        websocket_set_music_streaming(false);
         return ESP_OK;
     }
 
@@ -331,6 +380,9 @@ esp_err_t network_audio_stop(void)
     }
     s_playing = false;
     s_auto_continue = false;  // 用户主动停止，清除自动续播
+    // 音乐流标志先清：audio_spk_stop() 之后不应再有音乐数据写入，
+    // 若残留标志会让宇下的 TTS 走短阻塞分支
+    websocket_set_music_streaming(false);
     audio_spk_stop();
 
     // 等待任务真正退出：使用任务通知替代固定 vTaskDelay

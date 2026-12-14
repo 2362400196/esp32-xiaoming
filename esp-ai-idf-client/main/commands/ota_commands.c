@@ -94,6 +94,9 @@ void register_ota_commands(void)
         .command_id = "ota_update",
         .handler = cmd_ota_update,
         .description = "OTA 强制升级（服务端下发固件 URL）",
+        /* 不可逆（换固件）、会重启整机 → 可信档最高优先级；
+           URL 是字符串形态 */
+        .cap = CMD_CAP_TRUSTED, .data_kind = CMD_DATA_STRING,
     };
     command_registry_add(&cmd_ota_update_entry);
 }
