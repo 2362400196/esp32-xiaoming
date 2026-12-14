@@ -208,8 +208,16 @@ idf_component_register(
              esp_driver_gpio esp_driver_i2s esp_driver_spi esp_driver_ledc esp_driver_rmt esp_driver_uart
              esp_driver_usb_serial_jtag
              esp_ringbuf
-             ${EXTRA_LUA_DRIVER_REQS} ${LUA_PCNT_REQS} ${DHT_REQUIRES} esp_driver_i2c
+             ${EXTRA_LUA_DRIVER_REQS} ${DHT_REQUIRES} esp_driver_i2c
             )
+
+# PCNT 驱动组件：仅目标芯片支持 PCNT 外设时加入 REQUIRES。
+# 直接写在 REQUIRES 列表外，用条件追加 —— idf_component_register 的
+# REQUIRES 参数在 script 模式下不展开变量，${LUA_PCNT_REQS} 会被当成
+# 字面量字符串而不是组件名，导致 esp_driver_pcnt 不被识别、头文件找不到。
+if(IDF_TARGET MATCHES "^(esp32|esp32s2|esp32s3|esp32s31|esp32p4)$")
+    idf_component_set_property(${COMPONENT_NAME} REQUIRES_APPEND esp_driver_pcnt)
+endif()
 
 # Kconfig.gen 由 gen_boards.py 自动生成，通过 Kconfig.projbuild source 引入
 
