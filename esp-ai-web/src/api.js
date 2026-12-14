@@ -327,6 +327,16 @@ export const api = {
     adminCreateScheduledTask: (data) => request('/api/v1/admin/scheduled-tasks', 'POST', data),
     adminDeleteScheduledTask: (taskId) => request('/api/v1/admin/scheduled-tasks/' + encodeURIComponent(taskId), 'DELETE'),
     adminDeleteEmojiFile: (packName, filename) => request('/api/v1/admin/emojis/' + encodeURIComponent(packName) + '/emoji/' + encodeURIComponent(filename), 'DELETE'),
+    // Agent 管理（管理后台 · 导航页，仅管理员）
+    agents: () => request('/api/v1/agents'),
+    agentsCatalog: () => request('/api/v1/agents/catalog'),    // 设备能力（控制台「能力」页）
+
+    agentTasks: (deviceId = '') => request('/api/v1/agents/tasks'
+      + (deviceId ? '?device_id=' + encodeURIComponent(deviceId) : '')),
+    createAgent: (data) => request('/api/v1/agents', 'POST', data),
+    updateAgent: (id, data) => request('/api/v1/agents/' + encodeURIComponent(id), 'PUT', data),
+    deleteAgent: (id) => request('/api/v1/agents/' + encodeURIComponent(id), 'DELETE'),
+    resetAgents: () => request('/api/v1/agents/reset', 'POST'),
     // 网站设置
     siteSettings: () => request('/api/v1/site/settings'),
     adminSiteSettings: () => request('/api/v1/admin/site-settings'),

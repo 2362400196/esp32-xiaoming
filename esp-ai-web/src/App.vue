@@ -6,7 +6,7 @@
 
     <!-- 未登录时不显示导航栏（登录页保持干净）；开发者编辑器打开时隐藏导航栏（带过渡动画） -->
     <Transition name="nav">
-      <NavBar v-if="loggedIn && !editorOpen && tab !== 'admin'" :active="tab" :items="navItems" :is-admin="isAdmin" :site-name="siteName" @switch="switchTab" />
+      <NavBar v-if="loggedIn && !editorOpen && tab !== 'admin'" :active="tab" :items="visibleNavItems" :is-admin="isAdmin" :site-name="siteName" @switch="switchTab" />
     </Transition>
 
     <main class="stage">
@@ -27,6 +27,8 @@
           <LuaTriggerView v-else-if="tab === 'automation'" :key="'automation'" :current-device="currentDevice"
             :devices="devices"
             @toast="toast" @select-device="selectDevice" />
+          <AgentView v-else-if="tab === 'agents' && isAdmin" :key="'agents'" @toast="toast" />
+
           <EmotionView v-else-if="tab === 'emotion'" :key="'emotion'" :current-device="currentDevice"
             :devices="devices"
             @toast="toast" @select-device="selectDevice" />
@@ -61,6 +63,7 @@ import AppStoreView from './views/AppStoreView.vue'
 import DeveloperView from './views/DeveloperView.vue'
 import ControlView from './views/ControlView.vue'
 import LuaTriggerView from './views/LuaTriggerView.vue'
+import AgentView from './views/AgentView.vue'
 import EmotionView from './views/EmotionView.vue'
 import WallpaperView from './views/WallpaperView.vue'
 import FriendsView from './views/FriendsView.vue'
@@ -132,17 +135,24 @@ async function loadUiSettings() {
   } catch { /* 背景图失败不影响主流程 */ }
 }
 
-const navItems = ref([  { id: 'devices', label: '设备' },
+const navItems = ref([
+  { id: 'devices', label: '设备' },
   { id: 'store', label: '插件商店' },
   { id: 'apps', label: '应用商店' },
   { id: 'developer', label: '开发者' },
   { id: 'control', label: '控制' },
   { id: 'automation', label: '自动化' },
+  { id: 'agents', label: 'Agent' },
+
   { id: 'emotion', label: '表情' },
   { id: 'wallpaper', label: '壁纸' },
   { id: 'friends', label: '好友' },
   { id: 'tool', label: '工具' },
 ])
+
+// Agent 页全服共享配置，仅管理员可见（后端路由同样 require_admin）
+const visibleNavItems = computed(() =>
+  isAdmin.value ? navItems.value : navItems.value.filter(i => i.id !== 'agents'))
 
 function syncAdminNav() {
   // 管理入口已移至头像下拉菜单，无需操作导航栏
@@ -202,6 +212,8 @@ const musicConfigured = computed(() => {
 })
 
 function switchTab(t) {
+  // Agent 页仅管理员（后端 require_admin）；非管理员手推到该 tab 时退回设备页
+  if (t === 'agents' && !isAdmin.value) t = 'devices'
   if (t !== 'developer') {
     clearTimeout(editorCloseTimer)
     editorOpen.value = false

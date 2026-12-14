@@ -10,25 +10,28 @@
         <template v-for="item in items" :key="item.id">
           <!-- 有子项的折叠菜单 -->
           <div v-if="item.children?.length" class="nav-dropdown-wrap">
-            <button class="nav-item" :class="{ active: dropdownOpen === item.id }"
-              @click.stop="toggleDropdown(item.id)">
+            <button class="nav-item" :class="{ active: dropdownOpen === item.id || (item.children || []).some(c => c.id === active) }" :title="item.label"
+              @click.stop="toggleDropdown(item.id, $event)">
               <span class="nav-icon" v-html="icons[item.icon || item.id] || ''"></span>
               <span class="nav-label">{{ item.label }}</span>
               <span class="nav-chevron" :class="{ open: dropdownOpen === item.id }">▾</span>
             </button>
-            <Transition name="drop">
-              <div v-if="dropdownOpen === item.id" class="nav-dropdown" @click.stop>
-                <button v-for="child in item.children" :key="child.id"
-                  class="nav-dropdown-item" :class="{ active: active === child.id }"
-                  @click="selectChild(child.id)">
-                  <span class="nav-icon" v-html="icons[child.icon || child.id] || ''"></span>
-                  <span class="nav-label">{{ child.label }}</span>
-                </button>
-              </div>
-            </Transition>
+            <!-- 下拉面板挂到 body 根层：nav-menu 的 overflow-x 会裁剪 absolute 面板，Teleport + fixed 定位彻底脱离 -->
+            <Teleport to="body">
+              <Transition name="drop">
+                <div v-if="dropdownOpen === item.id" class="nav-dropdown" :style="ddStyle" @click.stop>
+                  <button v-for="child in item.children" :key="child.id"
+                    class="nav-dropdown-item" :class="{ active: active === child.id }"
+                    @click="selectChild(child.id)">
+                    <span class="nav-icon" v-html="icons[child.icon || child.id] || ''"></span>
+                    <span class="nav-label">{{ child.label }}</span>
+                  </button>
+                </div>
+              </Transition>
+            </Teleport>
           </div>
           <!-- 普通导航项 -->
-          <button v-else class="nav-item" :class="{ active: active === item.id }"
+          <button v-else class="nav-item" :class="{ active: active === item.id }" :title="item.label"
             @click="$emit('switch', item.id)">
             <span class="nav-icon" v-html="icons[item.icon || item.id] || ''"></span>
             <span class="nav-label">{{ item.label }}</span>
@@ -78,6 +81,8 @@ const emit = defineEmits(['switch'])
 
 const dropdownOpen = ref(null)
 const userMenuOpen = ref(false)
+// 下拉面板定位（fixed，Teleport 到 body 后按触发按钮实时坐标计算）
+const ddStyle = ref({})
 
 // 品牌名：默认 小明同学，末段（最后一个空格后）用薄荷绿强调
 const brandName = computed(() => props.siteName?.trim() || '小明同学')
@@ -90,8 +95,21 @@ const brandAccent = computed(() => {
   return i > 0 ? brandName.value.slice(i + 1) : ''
 })
 
-function toggleDropdown(id) {
-  dropdownOpen.value = dropdownOpen.value === id ? null : id
+function toggleDropdown(id, e) {
+  if (dropdownOpen.value === id) { dropdownOpen.value = null; return }
+  const rect = e?.currentTarget?.getBoundingClientRect()
+  if (rect) {
+    const center = rect.left + rect.width / 2
+    // 左右夹紧，防止边缘项的面板超出视口
+    const left = Math.min(Math.max(center, 100), window.innerWidth - 100)
+    ddStyle.value = {
+      position: 'fixed',
+      top: (rect.bottom + 8) + 'px',
+      left: left + 'px',
+      transform: 'translateX(-50%)',
+    }
+  }
+  dropdownOpen.value = id
   userMenuOpen.value = false
 }
 
@@ -115,8 +133,17 @@ function handleClickOutside() {
   userMenuOpen.value = false
 }
 
-onMounted(() => document.addEventListener('click', handleClickOutside))
-onUnmounted(() => document.removeEventListener('click', handleClickOutside))
+onMounted(() => {
+  document.addEventListener('click', handleClickOutside)
+  // 面板是 fixed 定位：页面滚动/缩放会导致面板脱离触发按钮，直接关闭
+  window.addEventListener('scroll', handleClickOutside, true)
+  window.addEventListener('resize', handleClickOutside)
+})
+onUnmounted(() => {
+  document.removeEventListener('click', handleClickOutside)
+  window.removeEventListener('scroll', handleClickOutside, true)
+  window.removeEventListener('resize', handleClickOutside)
+})
 
 const loggedIn = computed(() => isLoggedIn())
 const userName = computed(() => getUser()?.nickname || getUser()?.email?.split('@')[0] || '用户')
@@ -128,6 +155,8 @@ const icons = {
   developer: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>',
   control: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg>',
   automation: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>',
+  agents: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 8V4"/><circle cx="12" cy="3" r="1.2"/><circle cx="9" cy="13" r="0.6" fill="currentColor"/><circle cx="15" cy="13" r="0.6" fill="currentColor"/><path d="M9 16.5h6"/></svg>',
+  more: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="19" cy="12" r="1.4"/></svg>',
   emotion: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg>',
   wallpaper: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>',
   friends: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
@@ -201,14 +230,30 @@ const icons = {
 }
 .brand-name { font-size: 18px; font-weight: 800; letter-spacing: 0.5px; }
 
-.nav-menu { display: flex; gap: 4px; flex: 1; justify-content: center; }
+.nav-menu {
+  display: flex; gap: 2px; flex: 1;
+  min-width: 0;
+  overflow-x: auto; scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+/* 均分铺满：每个导航项占一个等宽格子（flex-grow 均分剩余空间），
+   内容在格内居中——项目均匀分散到整条导航，不再挤在中间。
+   min-width:max-content 保证文字永不被裁；放不下时从左完整开始滚动 */
+.nav-menu > button.nav-item,
+.nav-menu > .nav-dropdown-wrap {
+  flex: 1 1 0;
+  min-width: max-content;
+  justify-content: center;
+}
+.nav-dropdown-wrap { display: flex; }
+.nav-menu::-webkit-scrollbar { display: none; }
 .nav-item {
   display: flex;
   align-items: center;
   gap: 6px;
   border: none;
   background: transparent;
-  padding: 8px 16px;
+  padding: 8px 12px;
   font-size: 13px;
   color: var(--text-sub);
   cursor: pointer;
@@ -216,6 +261,7 @@ const icons = {
   transition: all 0.3s var(--ease);
   position: relative;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 .nav-item:hover {
   color: var(--text-main);
@@ -251,6 +297,7 @@ const icons = {
   top: calc(100% + 8px);
   left: 50%;
   transform: translateX(-50%);
+  z-index: 500; /* Teleport 到 body 后必须高于内容区(.stage z-index:1)，否则被页面盖住 */
   min-width: 160px;
   background: rgba(255, 255, 255, 0.88);
   backdrop-filter: var(--glass-blur);
@@ -330,19 +377,26 @@ const icons = {
 }
 .nav-login { padding: 8px 22px; }
 
+@media (max-width: 1499px) {
+  /* 13 个导航项带文字约需 1500px+ 才有分散空间：以下切纯图标模式，
+     全部可见、零溢出、零裁切，悬停看 tooltip */
+  .nav-label { display: none; }
+  .nav-item { padding: 8px 10px; gap: 0; }
+  .nav-item .nav-chevron { margin-left: -6px; }
+  .nav-menu > button.nav-item,
+  .nav-menu > .nav-dropdown-wrap { min-width: 0; }
+}
 @media (max-width: 720px) {
   .navbar { top: 8px; padding: 0 12px; height: 56px; }
   .nav-inner { height: 56px; padding: 0 12px; gap: 10px; border-radius: 16px; }
   .nav-item { padding: 8px 10px; }
   .nav-label { font-size: 12px; }
   .user-name { display: none; }
-  .nav-dropdown { left: 0; transform: none; }
-  .drop-enter-from, .drop-leave-to { transform: translateY(-6px); }
 }
 @media (min-width: 1600px) {
   .navbar { padding: 0 var(--page-gutter-wide); }
   .nav-inner { padding: 0 28px; }
-  .nav-item { padding: 8px 20px; font-size: 14px; }
+  .nav-item { padding: 8px 16px; font-size: 14px; }
 }
 @media (max-width: 480px) {
   .nav-menu { gap: 2px; }

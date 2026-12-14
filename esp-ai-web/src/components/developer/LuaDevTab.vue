@@ -27,6 +27,7 @@
               <span class="ld-script-name">{{ s.name }}</span>
               <span class="ld-script-id">{{ s.id }}</span>
             </span>
+            <span v-if="s.kind === 'script'" class="ld-kind-badge" title="能力脚本：无界面，可被 Agent 调用">能力</span>
             <span class="ld-dot" :class="{ on: s.published }" :title="s.published ? '已上架' : '未上架'"></span>
           </button>
           <div v-if="!scripts.length && !loadError" class="ld-side-empty">还没有脚本<br>点左上角「＋」新建</div>
@@ -43,6 +44,13 @@
               <option value="tool">工具</option>
               <option value="reader">阅读</option>
               <option value="other">其他</option>
+            </select>
+            <select v-model="form.kind" class="ld-input ld-kind" @change="dirty = true"
+                    :title="form.kind === 'script'
+                      ? '能力脚本：无界面，只执行动作，可被 Agent / 语音调用'
+                      : '应用：有界面，装到设备后桌面出图标，点开进入'">
+              <option value="app">应用（有界面）</option>
+              <option value="script">能力脚本（无界面）</option>
             </select>
             <span v-if="sel && !creating" class="ld-pub" :class="{ on: published }">{{ published ? '已上架' : '未上架' }}</span>
           </template>
@@ -143,7 +151,7 @@ const emit = defineEmits(['toast'])
 const scripts = ref([])
 const sel = ref(null)            // 当前脚本 id（null=未选择）
 const creating = ref(false)      // 新建模式
-const form = ref({ name: '', category: 'other' })
+const form = ref({ name: '', category: 'other', kind: 'app' })
 const code = ref('')
 const savedCode = ref('')
 const published = ref(false)
@@ -236,7 +244,7 @@ function doSelect(id) {
   api.luaDevScript(id).then(async res => {
     const s = await unwrap(res)
     sel.value = s.id
-    form.value = { name: s.name, category: s.category || 'other' }
+    form.value = { name: s.name, category: s.category || 'other', kind: s.kind || 'app' }
     code.value = s.code || ''
     savedCode.value = code.value
     published.value = !!s.published
@@ -261,9 +269,9 @@ async function select(id) {
 function startNew() {
   creating.value = true
   sel.value = null
-  form.value = { name: '', category: 'other' }
+  form.value = { name: '', category: 'other', kind: 'app' }
   curDeviceFlat.value = true
-  code.value = `-- 小明同学 Lua 脚本：代码从上往下直接执行\n-- 模块文档：https://dev/client/lua-capabilities\n-- 写完点「▶ 运行」看输出，满意后点「发布」上架应用商店\n\nprint("hello 小明")\nprint("屏幕尺寸:", lvgl.disp_hor_res(), "x", lvgl.disp_ver_res())\n`
+  code.value = `-- 小明同学 Lua 脚本：代码从上往下直接执行\n-- 文档：/lua/lua-device（设备指令） ｜ /lua/lua-capabilities（模块 API）\n-- 写完点「▶ 运行」看输出，满意后点「发布」上架应用商店\n\nprint("hello 小明")\nprint("屏幕尺寸:", lvgl.disp_hor_res(), "x", lvgl.disp_ver_res())\n`
   savedCode.value = ''
   published.value = false
   dirty.value = false
@@ -278,6 +286,7 @@ async function save() {
         name: form.value.name,
         desc: '',
         category: form.value.category,
+        kind: form.value.kind,
         code: code.value,
       }))
       creating.value = false
@@ -288,6 +297,7 @@ async function save() {
       await unwrap(api.luaDevUpdate(sel.value, {
         name: form.value.name,
         category: form.value.category,
+        kind: form.value.kind,
         code: code.value,
       }))
       savedCode.value = code.value
@@ -300,6 +310,7 @@ async function save() {
         name: '未命名脚本',
         desc: '',
         category: 'other',
+        kind: form.value.kind,
         code: code.value,
       }))
       await load()
@@ -370,7 +381,13 @@ async function togglePublish() {
     const res = unwrap(await api.luaDevUpdate(sel.value, { published: !published.value }))
     published.value = !!res.published
     await load()
-    emit('toast', published.value ? '已发布到应用商店，其他设备可以安装了' : '已下架')
+    if (published.value) {
+      emit('toast', form.value.kind === 'script'
+        ? '已上架：商店「能力」分组可见，也可在 Agent 工具箱里挂载'
+        : '已发布到应用商店，其他设备可以安装了')
+    } else {
+      emit('toast', '已下架')
+    }
   } catch (e) {
     emit('toast', (published.value ? '下架' : '发布') + '失败：' + (e.message || e))
   }
@@ -441,6 +458,11 @@ onMounted(load)
 .ld-input { border: 1px solid var(--border, #e5e7eb); border-radius: 8px; padding: 6px 10px; font-size: 13px; background: var(--surface, #fff); color: var(--text, #333); }
 .ld-name { width: auto; flex: 1; min-width: 90px; }
 .ld-cat { width: 88px; flex-shrink: 0; }
+.ld-kind { width: 132px; flex-shrink: 0; }
+.ld-kind-badge {
+  font-size: 10px; padding: 1px 6px; border-radius: 99px; flex-shrink: 0;
+  background: rgba(14, 165, 233, 0.12); color: #0284c7; white-space: nowrap;
+}
 .ld-newtip { font-size: 13px; color: var(--text-sub, #999); }
 .ld-scratch-tip { font-size: 12.5px; color: var(--mint, #10b981); }
 .ld-pub { font-size: 11.5px; padding: 3px 10px; border-radius: 99px; background: var(--bg-tint, #f0f0f0); color: var(--text-sub, #888); }

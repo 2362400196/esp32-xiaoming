@@ -49,6 +49,7 @@
               <p class="app-name">{{ a.title }}</p>
               <span v-if="installedMap[a.id]" class="badge installed">已安装</span>
               <span v-if="a.featured" class="badge featured">推荐</span>
+              <span v-if="a.kind === 'script'" class="badge kind-script" title="无界面能力脚本：执行动作，可被 Agent 调用">能力</span>
               <span v-if="isAdminUser && a.store_meta && !a.store_meta.published" class="badge unpublished">未上架</span>
             </div>
             <p class="app-desc">{{ a.desc || '暂无简介' }}</p>
@@ -201,6 +202,9 @@ const categories = [
   { key: 'game', label: '游戏' },
   { key: 'tool', label: '工具' },
   { key: 'reader', label: '阅读' },
+  // 「能力」不是 manifest.category，而是脚本形态（kind=script）：
+  // 无界面、只执行动作的脚本。单独一栏，避免和图形应用混在一起。
+  { key: 'capability', label: '能力' },
   { key: 'other', label: '其他' },
 ]
 
@@ -248,11 +252,13 @@ async function loadInstalled() {
 
 watch(deviceKey, () => { loadInstalled() })
 
-const filteredApps = computed(() =>
-  category.value ? apps.value.filter(a => a.category === category.value) : apps.value
-)
+const filteredApps = computed(() => {
+  if (category.value === 'capability') return apps.value.filter(a => a.kind === 'script')
+  return category.value ? apps.value.filter(a => a.category === category.value) : apps.value
+})
 
 function countByCategory(key) {
+  if (key === 'capability') return apps.value.filter(a => a.kind === 'script').length
   return key ? apps.value.filter(a => a.category === key).length : apps.value.length
 }
 
@@ -458,6 +464,7 @@ onMounted(() => {
   font-size: 10px; padding: 2px 8px; border-radius: 999px; font-weight: 600;
 }
 .badge.featured { background: var(--mint-soft); color: var(--mint); }
+.badge.kind-script { background: rgba(14, 165, 233, 0.14); color: #0284c7; }
 .badge.installed { background: rgba(56, 189, 248, 0.14); color: var(--sky); }
 .badge.unpublished { background: var(--glass-bg-strong); color: var(--text-sub); border: 1px solid var(--glass-border); }
 .app-desc {

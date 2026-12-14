@@ -184,6 +184,17 @@
               <input class="input" type="number" min="1" max="50" placeholder="20" v-model.number="form.llm_memory_max" />
             </div>
           </div>
+          <div class="block">
+            <div class="toggle-row">
+              <div class="toggle-label">
+                <p class="toggle-title">Agent 模式</p>
+                <p class="toggle-sub">开启后 AI 自主使用全部工具；做应用、装游戏等耗时任务会派发给对应 Agent 后台执行，完成后主动播报结果</p>
+              </div>
+              <button class="ios-toggle" :class="{ on: agentModeOn }" @click="toggleAgentMode">
+                <span class="knob"></span>
+              </button>
+            </div>
+          </div>
         </section>
 
         <!-- ============ TTS ============ -->
@@ -507,6 +518,31 @@
 
           <div class="block-divider"></div>
 
+          <!-- 硬件档案：DIY 板因人而异，AI 生成应用时按这份档案适配屏幕/按键 -->
+          <div class="block">
+            <p class="block-label">硬件档案（AI 做应用时按这份适配）</p>
+            <div class="input-wrap" style="margin-top:6px;">
+              <input class="input" type="text" placeholder="屏幕，如：240x240 / 2.8寸 240x320"
+                v-model="hwScreen" spellcheck="false" />
+            </div>
+            <div class="input-wrap" style="margin-top:8px;">
+              <input class="input" type="text" placeholder="按键，如：A/B/BOOT长按；DIY 5键：上/下/左/右/OK"
+                v-model="hwKeys" spellcheck="false" />
+            </div>
+            <div class="input-wrap" style="margin-top:8px;">
+              <textarea class="input" rows="2" placeholder="其他硬件备注（可选）：传感器型号、指示灯、特殊接线等"
+                v-model="hwExtra" style="resize:vertical;"></textarea>
+            </div>
+            <p class="form-tip" style="margin-top:8px;">AI 给这台设备写 Lua 应用时会自动把这份档案注入写法指南；留空则按通用默认（240x240、A/B 两键）处理</p>
+            <div style="margin-top:10px;">
+              <button class="btn-ghost" :disabled="hwSaving" @click="saveHwProfile">
+                {{ hwSaving ? '保存中…' : '保存硬件档案' }}
+              </button>
+            </div>
+          </div>
+
+          <div class="block-divider"></div>
+
           <div class="block">
             <div class="toggle-row">
               <div class="toggle-label">
@@ -572,6 +608,18 @@ const asrPoolOpen = ref(false)
 const ttsPoolOpen = ref(false)
 const customPrompt = ref(false)
 const memoryOn = ref(false)
+// Agent 模式（设备级开关）：开启后全量工具自主决策 + 耗时任务后台派发
+const agentModeOn = ref(false)
+// 设备库里是否已存过显式值（"1"/"0"）。没存过就表示沿用服务端默认，
+// 此时保存其他设置不能顺手把 agent_mode 写成 "0"——那会永久覆盖全局开关。
+const agentModeSaved = ref(null)
+// 用户本次是否真的拨过开关
+const agentModeDirty = ref(false)
+
+function toggleAgentMode() {
+  agentModeOn.value = !agentModeOn.value
+  agentModeDirty.value = true
+}
 const activeTab = ref('asr')
 const showKey = ref({ volcengine: false, tencent: false, deepseek: false, tts: false, volcAk: false, volcSk: false })
 const asrEngine = ref('volcengine')
@@ -585,6 +633,11 @@ const cloneVoiceError = ref('')
 const robotMode = ref(false)
 const screensaverEnabled = ref(true)
 const screensaverTimeout = ref(30)
+// 硬件档案（设备级，DIY 板因人而异，AI 生成应用时注入写法指南）
+const hwScreen = ref('')
+const hwKeys = ref('')
+const hwExtra = ref('')
+const hwSaving = ref(false)
 const powerSaveEnabled = ref(false)
 const powerSaveDimSec = ref(30)
 const powerSaveOffSec = ref(60)
@@ -802,6 +855,11 @@ async function load() {
     // 记住已保存的全量分块，供切换引擎时回填
     savedAsrBlocks.value = asrCfg
     savedTtsBlocks.value = ttsAll
+    // Agent 模式：设备级开关（"1"/"0"，未设置视为关）
+    agentModeOn.value = cfg.agent_mode === '1'
+    agentModeSaved.value = cfg.agent_mode === undefined || cfg.agent_mode === null
+      ? null : String(cfg.agent_mode)
+    agentModeDirty.value = false
     // 非内置引擎的配置整体交给 schema 表单渲染：字段名由插件自己声明，
     // 前端不认识也不需要认识（腾讯是 app_id/secret_id/secret_key，别家又不同）
     asrExtra.value = (asrEngine.value === 'volcengine' || asrEngine.value === 'tencent')
@@ -815,6 +873,11 @@ async function load() {
     robotMode.value = cfg.robot_mode === 'true' || cfg.robot_mode === true
     screensaverEnabled.value = cfg.screensaver_enabled === undefined || cfg.screensaver_enabled === 'true' || cfg.screensaver_enabled === true
     screensaverTimeout.value = cfg.screensaver_timeout ? parseInt(cfg.screensaver_timeout) : 30
+    // 硬件档案
+    const hw = cfg.hw_profile || {}
+    hwScreen.value = hw.screen || ''
+    hwKeys.value = hw.keys || ''
+    hwExtra.value = hw.extra || ''
     powerSaveEnabled.value = cfg.power_save_enabled === 'true' || cfg.power_save_enabled === true
     powerSaveDimSec.value = cfg.power_save_dim_sec ? parseInt(cfg.power_save_dim_sec) : 30
     powerSaveOffSec.value = cfg.power_save_off_sec !== undefined && cfg.power_save_off_sec !== null
@@ -920,6 +983,25 @@ async function togglePowerSave() {
   } else {
     emit('toast', enabled ? '省电模式已开启' : '省电模式已关闭')
   }
+}
+
+async function saveHwProfile() {
+  if (!props.device?.mac || hwSaving.value) return
+  hwSaving.value = true
+  try {
+    const profile = {
+      screen: hwScreen.value.trim(),
+      keys: hwKeys.value.trim(),
+      extra: hwExtra.value.trim(),
+    }
+    const res = await api.saveConfig(props.device.mac, { hw_profile: profile })
+    if (res.status === 200 && res.data?.code === 0) {
+      emit('toast', '硬件档案已保存，AI 生成应用时自动适配')
+    } else {
+      emit('toast', res.data?.message || res.data?.detail || '保存失败')
+    }
+  } catch { emit('toast', '保存失败') }
+  hwSaving.value = false
 }
 
 async function savePowerSave() {
@@ -1087,6 +1169,12 @@ async function save() {
     wakeup_play_enabled: form.value.wakeup_play_enabled,
     wakeup_audio_source: form.value.wakeup_audio_source || 'tts',
     wakeup_play_on_next_round: form.value.wakeup_play_on_next_round,
+  }
+  // Agent 模式只在"用户真的拨过开关"或"设备已有显式值"时提交：
+  // 否则每次改任何设置都会把 agent_mode 写成 "0"，永久覆盖服务端默认开关。
+  // 后端对 None 字段是跳过不写的（_apply_config_update）。
+  if (agentModeDirty.value || agentModeSaved.value !== null) {
+    body.agent_mode = agentModeOn.value ? '1' : '0'
   }
   const res = await api.saveConfig(props.device.mac, body)
   saving.value = false

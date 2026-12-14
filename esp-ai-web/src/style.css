@@ -16,7 +16,7 @@
   --amber: #f59e0b;
 
   /* 页面布局：导航条与内容区共用，保证两者宽度完全一致 */
-  --page-max: 1400px;
+  --page-max: 1600px;
   --page-gutter: 20px;
   --page-gutter-wide: 32px;
 
