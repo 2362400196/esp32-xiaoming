@@ -116,3 +116,16 @@ sdkconfig.old
 sdkconfig.save_*
 sdkconfig.*.bak
 !esp-ai-web/src/data/ttsVoices.js
+
+# ========== 调试临时文件（2026-12-14） ==========
+# 日志偏移量游标、增量盯日志脚本、CI 任务查询结果
+.logbase
+.chk_base
+.watch.py
+.watch.log
+_ci_ids.txt
+_ci_jobs.txt
+# AI 工具学习缓存目录
+.loomy-skill-learned-*/
+# 绘本插件的离线预览产物（preview.py 生成，调试用）
+_preview/
