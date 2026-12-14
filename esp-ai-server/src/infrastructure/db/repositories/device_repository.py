@@ -116,6 +116,10 @@ def _dict_to_model_fields(device_id: str, config: dict) -> dict:
         "enabled_plugins": config.get("enabled_plugins"),
         "plugin_configs": config.get("plugin_configs") or {},
         "has_display": config.get("has_display"),
+        # 设备硬件档案（DIY 板因人而异：屏幕/按键/备注）
+        "hw_profile": config.get("hw_profile") or {},
+        # Agent 模式开关（设备级，"1"/"0"/None）
+        "agent_mode": config.get("agent_mode"),
         # 设备连接的服务器地址（空 = 沿用设备配网地址）
         "server_url": config.get("server_url", "") or "",
         # 屏幕显示配置
@@ -210,6 +214,10 @@ def _model_to_dict(model: DeviceModel) -> dict:
         "enabled_plugins": model.enabled_plugins,
         "plugin_configs": dict(model.plugin_configs or {}),
         "has_display": model.has_display,
+        # 设备硬件档案（DIY 板因人而异：屏幕/按键/备注）
+        "hw_profile": dict(model.hw_profile or {}),
+        # Agent 模式开关（设备级，"1"/"0"/None）
+        "agent_mode": model.agent_mode,
         # 设备连接的服务器地址（空 = 沿用设备配网地址）
         "server_url": model.server_url or "",
         # 屏幕显示配置

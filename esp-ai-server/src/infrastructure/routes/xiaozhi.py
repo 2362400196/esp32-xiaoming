@@ -213,6 +213,8 @@ async def _load_user_config(device_key: str):
         enabled_plugins=cfg.get("enabled_plugins"),
         plugin_configs=dict(cfg.get("plugin_configs") or {}),
         has_display=cfg.get("has_display"),
+        hw_profile=dict(cfg.get("hw_profile") or {}),
+        agent_mode=cfg.get("agent_mode"),
         robot_mode=cfg.get("robot_mode") or "false",
         screensaver_enabled=cfg.get("screensaver_enabled") or "true",
         screensaver_timeout=cfg.get("screensaver_timeout") or "30",

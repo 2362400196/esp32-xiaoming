@@ -386,6 +386,8 @@ async def handle_websocket(websocket: WebSocket):
                     enabled_plugins=list(model.enabled_plugins or []),
                     plugin_configs=dict(model.plugin_configs or {}),
                     has_display=model.has_display,
+                    hw_profile=dict(model.hw_profile or {}),
+                    agent_mode=model.agent_mode,
                     disabled_tools=list(model.disabled_tools or []),
                     disabled_mcp_servers=list(model.disabled_mcp_servers or []),
                     disabled_mcp_tools=dict(model.disabled_mcp_tools or {}),

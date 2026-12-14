@@ -181,6 +181,11 @@ class Session:
         # 当前是否有已下发、尚未收到 client_out_audio_over 的音频播放。
         # 用于过滤迟到的/意外的播放完成上报，防止误取消新一轮 pipeline。
         self._pending_out_audio_over = False
+        # 最近一次下发 session_end 的时间（0 = 从没发过）。
+        # 设备收到 session_end 后要关麦、停喇叭、重启唤醒检测、降频省电，
+        # 这段拆解动作期间塞音频只会播出前几个字就断（06:58 事故）。
+        # 后台任务播报前靠它判断要不要留静默期。
+        self._last_session_end_at = 0.0
 
         # 通过构造函数注入会话记忆仓储（由接口层负责提供具体实现）
         repository = memory_repository
@@ -1080,6 +1085,7 @@ class Session:
         await self.fsm.set(SessionState.IDLE)
         await self.channel.send_json({"type": "session_status", "status": "session_end"})
         await self.channel.send_text("session_end")
+        self._last_session_end_at = time.time()
         logger.info(f"[Session:{self.session_id}] 会话结束消息已发送")
 
     async def start_auto_conversation(self):

@@ -1,0 +1,17 @@
+{
+    "id": "ai_hot",
+    "name": "AI 热榜",
+    "version": "1.0.0",
+    "author": "system",
+    "description": "AIHOT 今日/本周 AI 热榜，语音播报 + 屏幕卡片",
+    "api_version": "1.0",
+    "optional": false,
+    "icon": "🔥",
+    "requires": [],
+    "config_fields": [],
+    "permissions": [
+        "network",
+        "device",
+        "kv"
+    ]
+}

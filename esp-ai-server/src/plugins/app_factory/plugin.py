@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import importlib.util
 import json
@@ -19,7 +20,11 @@ import sys
 from pathlib import Path
 
 from src.use_cases._plugin_helpers import (
-    get_logger, request_device_result, resolve_device_key, send_device_command,
+    get_device_registry,
+    get_logger,
+    request_device_result,
+    resolve_device_key,
+    send_device_command,
 )
 from src.use_cases.tools_system import tool
 
@@ -225,10 +230,53 @@ def _split_bytes(text: str, limit: int) -> list[str]:
     return out or [""]
 
 
+def _live_tm(tool_manager):
+    """取设备**当前**会话的 tool_manager。
+
+    派发那一刻捕获的句柄在设备重连之后就死了：channel 已经关闭，
+    `request_device_result` 把 future 注册在一个没人会去 resolve 的对象上，
+    只能眼睁睁等满超时（表现为"设备没响应"，很容易误判成存储坏了）。
+
+    现场（2026-12-14 22:45 装 AI 新闻）：
+        "f6c408/main.lua 第 0 块失败：timeout/None"
+    而 3 分钟前同一台设备上绘本的 sd_write 全部成功 —— 中间设备换过一次
+    会话（cbd6d7e9 → e701a29e）。device_apps.py 一直用 resolve 取活的，
+    plugin.py 这条路径漏了。
+    """
+    try:
+        device_id = resolve_device_key(None, tool_manager) or ""
+        if not device_id:
+            device_id = getattr(tool_manager, "device_id", "") or ""
+        if device_id:
+            registry = get_device_registry()
+            entry = registry.resolve(device_id) if registry else None
+            if isinstance(entry, dict):
+                live = entry.get("tool_manager")
+                if live is not None:
+                    return live
+    except Exception as e:
+        logger.debug("[app_factory] 取当前会话失败，沿用原句柄: %s", e)
+    return tool_manager
+
+
+def _channel_alive(tool_manager) -> bool:
+    """通道还在不在。不看这个的话，设备离线时每次都要白等满 15 秒超时。"""
+    ch = getattr(tool_manager, "channel", None)
+    return ch is not None and bool(getattr(ch, "connected", True))
+
+
 async def _write_text(tool_manager, path: str, content: str) -> bool:
-    """分块写文本文件，整文件失败重试一次。"""
+    """分块写文本文件，整文件失败重试。"""
     chunks = _split_bytes(content, SD_WRITE_MAX)
-    for _attempt in range(2):
+    for attempt in range(3):
+        # 每次重试都重新取当前会话：设备可能刚重连，旧句柄发出去的指令
+        # 落在已关闭的 websocket 上，等不到任何回执。
+        tm = _live_tm(tool_manager)
+        if not _channel_alive(tm):
+            logger.warning("[app_factory] 设备不在线，%s 暂时写不了（第 %d 次）",
+                           path, attempt + 1)
+            await asyncio.sleep(1.0)
+            continue
         ok = True
         for i, chunk in enumerate(chunks):
             payload = json.dumps(
@@ -236,7 +284,7 @@ async def _write_text(tool_manager, path: str, content: str) -> bool:
                 ensure_ascii=False,
             )
             result, status, _ = await request_device_result(
-                tool_manager, "sd_write", "_pending_device_state_future",
+                tm, "sd_write", "_pending_device_state_future",
                 timeout=15.0, data=payload,
             )
             if not (status == "ok" and str(result).startswith("sd_write=ok")):
@@ -245,14 +293,16 @@ async def _write_text(tool_manager, path: str, content: str) -> bool:
                 break
         if ok:
             return True
+        await asyncio.sleep(0.6)
     return False
 
 
 async def _download_file(tool_manager, url: str, path: str) -> bool:
     """让设备自己 HTTP 拉文件（二进制走这条路，sd_write 只能写文本）。"""
     payload = json.dumps({"url": url, "path": path}, ensure_ascii=False)
+    tm = _live_tm(tool_manager)
     result, status, detail = await request_device_result(
-        tool_manager, "sd_download", "_pending_device_state_future",
+        tm, "sd_download", "_pending_device_state_future",
         timeout=60.0, data=payload,
     )
     if status == "ok" and str(result).startswith("sd_download=ok"):
@@ -269,7 +319,7 @@ async def _refresh_launcher(tool_manager) -> None:
     时静默失败，主流程照常走。
     """
     try:
-        err = await send_device_command(tool_manager, "refresh_launcher", "")
+        err = await send_device_command(_live_tm(tool_manager), "refresh_launcher", "")
         if err:
             logger.debug("[app_factory] 刷新桌面失败: %s", err)
         else:
@@ -295,7 +345,7 @@ async def _ensure_dir(tool_manager, device_dir: str) -> None:
 
 async def _list_dir(tool_manager, path: str) -> dict[str, int]:
     result, status, _ = await request_device_result(
-        tool_manager, "sd_list", "_pending_device_state_future",
+        _live_tm(tool_manager), "sd_list", "_pending_device_state_future",
         timeout=8.0, data=path,
     )
     if status != "ok" or not isinstance(result, str) or result.startswith("sd_list=un"):
@@ -314,8 +364,43 @@ async def _list_dir(tool_manager, path: str) -> dict[str, int]:
 #  工具
 # ============================================================
 
-@tool(cache=True)
-async def read_app_guide(topic: str = "") -> str:
+def _device_hw_section(tool_manager) -> str:
+    """生成"本机硬件档案"段：从设备配置的 hw_profile 取（DIY 板因人而异），
+    未登记时给安全兜底说明。硬件事实以每台设备自己的档案为准，
+    guide.md 里的通用描述与本节冲突时以本节为准。
+    """
+    prof: dict = {}
+    try:
+        device_id = getattr(tool_manager, "device_id", "") or ""
+        if device_id:
+            from src.use_cases.device_config import load_devices
+            cfg = load_devices().devices.get(device_id)
+            if cfg is not None:
+                prof = dict(getattr(cfg, "hw_profile", None) or {})
+    except Exception as e:
+        logger.warning(f"[app_factory] 读取设备硬件档案失败（用兜底说明）: {e}")
+
+    screen = str(prof.get("screen") or "").strip()
+    keys = str(prof.get("keys") or "").strip()
+    extra = str(prof.get("extra") or "").strip()
+    lines = ["## 本机硬件档案（设备真实硬件以此为准）"]
+    if screen:
+        lines.append(f"- 屏幕：{screen}")
+    else:
+        lines.append("- 屏幕：未登记。常见为 240x240 或 240x320；不确定时按 240x240 设计，"
+                     "界面布局避免硬编码宽度，两种分辨率都能正常显示")
+    if keys:
+        lines.append(f"- 按键：{keys}")
+    else:
+        lines.append("- 按键：未登记。默认 A/B 两个游戏键 + BOOT 长按退出（keys.poll() 返回 \"a\"/\"b\"）；"
+                     "用户描述里有别的按键时以用户描述为准")
+    if extra:
+        lines.append(f"- 其他硬件：{extra}")
+    return "\n".join(lines)
+
+
+@tool(cache=False)
+async def read_app_guide(topic: str = "", tool_manager=None) -> str:
     """写设备端 Lua 应用之前先读这份说明：可用模块、按键写法、常见坑，
     末尾有一个能直接跑的完整示例。
 
@@ -324,13 +409,18 @@ async def read_app_guide(topic: str = "") -> str:
     """
     p = Path(__file__).resolve().parent / "guide.md"
     if not p.is_file():
-        return "说明文件缺失，直接按 make_app 的约束写：单文件、主循环 delay.delay_ms、只用内置模块"
-    return p.read_text("utf-8")
+        body = "说明文件缺失，直接按 make_app 的约束写：单文件、主循环 delay.delay_ms、只用内置模块"
+    else:
+        body = p.read_text("utf-8")
+    # 硬件档案是每台设备自己的（DIY 板屏幕/按键各不相同），必须动态注入，
+    # 所以本工具不能开缓存（缓存会串设备）
+    return body + "\n\n" + _device_hw_section(tool_manager)
 
 
 @tool(cache=False)
 async def make_app(name: str, code: str, description: str = "",
-                   icon_char: str = "", app_id: str = "", tool_manager=None) -> str:
+                   icon_char: str = "", app_id: str = "", files: str = "",
+                   tool_manager=None) -> str:
     """用户想要一个现在还没有的东西时，用这个工具现场写出来并装到桌面。
 
     用户说"帮我写个游戏""做个记账本""能不能加个计时器""想要个计算器"
@@ -342,6 +432,9 @@ async def make_app(name: str, code: str, description: str = "",
     description: 一句话说明这个应用是干什么的
     icon_char: 图标上的那一个字，留空取 name 的首字
     app_id: 要覆盖的已有应用 id（改应用时传，先调 list_my_apps 拿 id）
+    files: 可选。应用自带的其它 .lua 模块，JSON 对象 {"util": "源码", "lib/x": "源码"}。
+           给了之后 main.lua 里可以 require("util")、require("lib.x")。
+           小应用不要用——单文件更省事，也少一轮设备写入。
 
     改已有应用（用户说"改一下/不满意/重做/换个样子/加个功能"）：
     - 先调 list_my_apps 看现有应用，把它的 id 传进 app_id → 原地覆盖，
@@ -352,12 +445,16 @@ async def make_app(name: str, code: str, description: str = "",
 
     写 code 的硬性要求（违反会被校验直接退回）：
     - 第一次写之前先调 read_app_guide()，里面是真实可用的函数名、参数和完整示例
-    - 单文件、自包含：只能 require 固件内置的 23 个模块（lvgl/keys/delay/system/
-      storage/json/sound/net/http/gpio/led/ledc/adc/i2c/uart/pcnt/rmt/mcpwm/
-      button/touch/environmental_sensor/sci/thread），不能 require 自己写的 .lua
+    - 可以 require 固件内置模块（lvgl/keys/delay/system/storage/json/sound/
+      net/http/gpio/led/ledc/adc/i2c/uart/pcnt/rmt/mcpwm/button/touch/
+      environmental_sensor/sci/thread/ai/music/device/canvas），
+      也可以用 files 带上自己的 .lua 模块后 require 它们
     - 主循环里必须调用 delay.delay_ms(30~50)，否则设备看门狗会重启
-    - 交互只靠三个键：keys.poll() 返回 "a"/"b"，keys.down() 长按检测
-    - 屏幕 240x240（或 240x320），界面用 lvgl 模块自己画，不要假设有现成 UI
+    - 交互按键以 read_app_guide 末尾《本机硬件档案》为准（默认 A/B 游戏键，
+      keys.poll() 返回 "a"/"b"；DIY 板可能不同）
+    - 屏幕分辨率以《本机硬件档案》为准（常见 240x240 或 240x320），布局别硬编码宽度
+    - 要画"一帧一帧动的东西"（波形、粒子、动画、像素画）用 canvas 模块，
+      不要每帧 lvgl.obj() 新建对象（几秒就把内存吃光）
     - 用户没说接线就不要猜 GPIO：gpio/led/i2c/uart 这些引脚都是他实际焊的，
       编一个号可能烧外设。做纯界面 + 按键的应用不需要任何硬件模块
     """
@@ -398,7 +495,36 @@ async def make_app(name: str, code: str, description: str = "",
     updating = target is not None
 
     # 1. 校验：语法 → 模块白名单 → 桩跑 90 帧
-    err = lua_check.verify(code)
+    #    多文件应用先把 files 解析出来，让白名单认得这些自带的模块名
+    extra_files: dict[str, str] = {}
+    if (files or "").strip():
+        try:
+            parsed = json.loads(files)
+        except Exception as e:
+            return f"files 不是合法 JSON：{e}。格式：{{\"util\": \"源码\", \"lib/x\": \"源码\"}}"
+        if not isinstance(parsed, dict):
+            return "files 必须是 JSON 对象，键是文件名（不含 .lua），值是源码"
+        for fname, fsrc in parsed.items():
+            key = str(fname).strip().replace("\\", "/").strip("/")
+            if key.endswith(".lua"):
+                key = key[:-4]
+            # 路径安全：只允许字母数字下划线和 /，不许 .. 或绝对路径
+            if (not key or ".." in key.split("/")
+                    or any(seg in ("", ".", "..") for seg in key.split("/"))
+                    or not re.fullmatch(r"[A-Za-z0-9_][\w/\-]*", key)):
+                return (f"files 里的文件名「{fname}」不合法：只能用字母/数字/下划线，"
+                        f"可以用 / 分目录，不能有 .. 或开头斜杠")
+            if not isinstance(fsrc, str) or not fsrc.strip():
+                return f"files 里「{fname}」的源码是空的"
+            # 子模块也要过语法检查，免得装上去才在设备上炸
+            sub_err = lua_check.check_syntax(fsrc)
+            if sub_err:
+                return f"【{key}.lua 语法错误】{sub_err}"
+            extra_files[key] = fsrc
+        if len(extra_files) > 8:
+            return f"files 最多 8 个文件（现在 {len(extra_files)}）"
+
+    err = lua_check.verify(code, known_files=set(extra_files))
     if err:
         return (f"【代码没过校验，改完再调用一次 make_app】\n{err}\n"
                 f"（不用解释，直接给改好的完整 code）")
@@ -415,12 +541,51 @@ async def make_app(name: str, code: str, description: str = "",
     code_dir = _data_dir() / "code"
     code_dir.mkdir(parents=True, exist_ok=True)
     (code_dir / f"{slug}.lua").write_text(code, "utf-8")
+    # 多文件应用：main.lua 存成 <slug>.lua，其余存成 <slug>__<key>.lua
+    # （用扁平名而不是子目录，是因为 _data_dir 里已有按 slug 平铺的历史文件，
+    #  混入目录会让"列出所有代码"的遍历逻辑要分两种情况）
+    for key, fsrc in extra_files.items():
+        flat = key.replace("/", "__")
+        (code_dir / f"{slug}__{flat}.lua").write_text(fsrc, "utf-8")
     icon_gen.save_icon(_icons_dir() / f"{slug}.bin", icon_ch, slug)
 
     # 3. 下发脚本（先补目录链，固件只建一级父目录）
     await _ensure_dir(tool_manager, f"/apps/{slug}")
     if not await _write_text(tool_manager, f"/apps/{slug}/main.lua", code):
         return "脚本写入设备失败（设备存储不可用或已满），稍后再试一次"
+
+    # 3b. 下发自带的模块文件（多文件应用）
+    #     固件 lua_runtime 把「脚本目录」和「脚本目录/lib/」放进了 package.path，
+    #     所以 util.lua 放 /apps/<slug>/ 下 require("util") 直接可用。
+    #     有子目录时先建目录再写，不建就会静默写入失败。
+    if extra_files:
+        for key, fsrc in extra_files.items():
+            if "/" in key:
+                parent = "/".join(key.split("/")[:-1])
+                await _ensure_dir(tool_manager, f"/apps/{slug}/{parent}")
+            target = f"/apps/{slug}/{key}.lua"
+            if not await _write_text(tool_manager, target, fsrc):
+                return (f"模块 {key}.lua 写入设备失败（存储满或不可用），"
+                        f"整个应用没装好，稍后再试一次")
+        logger.info("[app_factory] 「%s」带 %d 个模块文件", name, len(extra_files))
+
+    # 3c. 清掉上一版多出来的模块文件
+    #     不清的后果：新版 main.lua 把 util 改名成 helper，设备上还留着旧
+    #     util.lua，require 得到的是上一版代码，改了行为不变——这种 bug 极难查。
+    #     放在写完之后删，保证任何时刻设备上都不缺文件。
+    if updating:
+        stale = set((target or {}).get("files") or []) - set(extra_files)
+        for key in sorted(stale):
+            _r, _st, _ = await request_device_result(
+                _live_tm(tool_manager), "sd_delete", "_pending_device_state_future",
+                timeout=6.0, data=f"/apps/{slug}/{key}.lua",
+            )
+            if not (_st == "ok" and "not found" not in str(_r or "")
+                    and str(_r or "").startswith("sd_delete=ok")):
+                # 删不掉不算致命：只影响存储整洁，应用本身能跑
+                logger.warning("[app_factory] 旧模块 %s.lua 没删掉：%s/%s", key, _st, _r)
+        if stale:
+            logger.info("[app_factory] 「%s」清理了 %d 个旧模块", name, len(stale))
 
     # 4. 下发图标（二进制走 HTTP 直下）
     icon_ok = await _download_file(
@@ -437,6 +602,10 @@ async def make_app(name: str, code: str, description: str = "",
         "icon": icon_device if icon_ok else _old_icon,
         "script": script_device,
         "desc": (description or "").strip()[:60],
+        # files: 这个应用自带的模块文件（相对 /apps/<slug>/ 的路径，含 .lua）。
+        # 记下来是为了下次覆盖安装能清掉上一版多出来的文件——否则旧模块
+        # 留在设备上，新 main.lua 又 require 不到它，报错信息会很难懂。
+        "files": sorted(extra_files) if extra_files else [],
     })
     if len(data["apps"]) > MAX_APPS:
         data["apps"] = data["apps"][-MAX_APPS:]
@@ -557,7 +726,7 @@ async def remove_app(name: str = "", app_id: str = "", tool_manager=None) -> str
     files_gone = True
     if slug:
         result, status, _ = await request_device_result(
-            tool_manager, "sd_delete", "_pending_device_state_future",
+            _live_tm(tool_manager), "sd_delete", "_pending_device_state_future",
             timeout=6.0, data=f"/apps/{slug}",
         )
         _r = str(result or "")

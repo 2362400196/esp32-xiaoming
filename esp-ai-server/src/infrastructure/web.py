@@ -75,6 +75,20 @@ async def lifespan(app: FastAPI):
     from src.infrastructure.emo_pack import migrate_old_format
     await migrate_old_format()
 
+    # Agent 注册表加载（agents 表 → 进程缓存；失败自动回退内置默认）
+    try:
+        from src.use_cases.agent_registry import load_agent_registry
+        await load_agent_registry()
+    except Exception as e:
+        logger.warning(f"[Startup] Agent 注册表加载失败: {e}")
+
+    # 把开发者写的 Lua 脚本注册成 Agent 工具（lua_script_<id>）
+    try:
+        from src.use_cases.lua_scripts import reload_script_tools
+        reload_script_tools()
+    except Exception as e:
+        logger.warning(f"[Startup] Lua 脚本工具注册失败: {e}")
+
     emos_dir = Path(__file__).parent.parent / "emos"
     if emos_dir.exists():
         app.mount("/emos", StaticFiles(directory=str(emos_dir)), name="emos")
@@ -882,6 +896,13 @@ def _register_routes(app: FastAPI) -> None:
     from src.infrastructure.routes.lua_trigger import router as lua_trigger_router
     app.include_router(lua_trigger_router)
 
+    # Agent 管理（用户控制台导航页，登录用户即可增删改查派发 Agent）
+    from src.infrastructure.routes.agents import router as agents_router
+    app.include_router(agents_router)
+
+
+    from src.infrastructure.routes.capabilities import router as capabilities_router
+    app.include_router(capabilities_router)
 
 def get_server_ips() -> list[str]:
     ips = []

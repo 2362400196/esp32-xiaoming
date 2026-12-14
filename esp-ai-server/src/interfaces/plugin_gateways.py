@@ -174,11 +174,16 @@ class PluginLLMGateway:
             self.last_cache_hit_tokens = _usage_sink.get("cache_hit_tokens", 0)
 
     async def generate(self, messages, **kwargs):
-        """非流式生成 - 收集所有 token 后返回完整文本"""
+        """非流式生成 - 收集所有 token 后返回完整文本。
+
+        nudges=False：不插入"让我想一想 / 还在弄"之类口头安抚。这个方法主要给
+        后台 Agent 代码生成用，安抚话术会被拼进产物（现场事故：Lua 源码开头多出
+        "让我想一想。"，校验白烧两轮）。对话场景走 stream_chat，那边照旧。
+        """
         result = ""
         config = self._build_plugin_config(kwargs.get("user_config"))
         async for token in call_llm_chat(messages, config, self.tool_manager,
-                                         provider=self.provider):
+                                         provider=self.provider, nudges=False):
             if not token.startswith("[LLM"):
                 result += token
         return result or "LLM not configured"

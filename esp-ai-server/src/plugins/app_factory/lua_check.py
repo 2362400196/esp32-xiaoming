@@ -23,10 +23,15 @@ from pathlib import Path
 
 # 固件 main/commands/lua_commands.c 里 lua_runtime_register_module 注册的全部模块
 ALLOWED_MODULES = {
-    "delay", "system", "json", "gpio", "led", "lvgl", "environmental_sensor",
-    "adc", "ledc", "storage", "i2c", "button", "keys", "sound", "uart",
-    "pcnt", "rmt", "http", "net", "sci", "thread", "touch", "mcpwm",
+    "delay", "system", "json", "gpio", "led", "lvgl", "canvas",
+    "environmental_sensor", "adc", "ledc", "storage", "i2c", "button",
+    "keys", "sound", "uart", "pcnt", "rmt", "http", "net", "sci",
+    "thread", "touch", "mcpwm", "ai", "music", "device",
 }
+
+# 允许 require 自己的 .lua 文件（固件 lua_runtime.c 的 lua_searcher_device_file）。
+# 限制：解析后必须落在 /sdcard 或 /spiffs 内，越界会被设备直接拒绝。
+ALLOW_DEVICE_MODULES = True
 
 # 这些模块在桩环境里"任何函数名都接受"：硬件时序类模块各板型差异大，
 # 严格列表反而会误杀。lvgl/keys 保持严格——它们是应用最容易写错的地方。
@@ -50,6 +55,9 @@ LVGL_FUNCS = [
 
 KEYS_FUNCS = ["poll", "flush", "suppressed", "game", "down", "down_b", "set_in_game"]
 
+# 缺 lupa 只警告一次，避免每个应用都刷一遍日志
+_WARNED_NO_LUPA = False
+
 # 这些模块的 new() 返回设备对象，桩环境造不出可用对象：跳过帧试跑，
 # 只保留语法 + 白名单校验。gpio/led/sound 只返回数字/空值，照常试跑。
 DEVICE_MODULES = {
@@ -59,11 +67,22 @@ DEVICE_MODULES = {
 
 
 def check_syntax(code: str) -> str | None:
-    """编译检查。返回错误描述（含行号）或 None。"""
+    """编译检查。返回错误描述（含行号）或 None。
+
+    没装 lupa 时**记一条 warning 后跳过**，不阻断安装：宁可放过一次语法错，
+    也不要因为缺个可选依赖就让"写应用"整个功能不可用。但必须留下日志——
+    曾经因为静默跳过，语法检查形同不存在也没人发现（venv 里其实装了）。
+    """
     try:
         from lupa import LuaRuntime
     except ImportError:
-        return None                       # 没装 lupa 就跳过，不阻断安装
+        global _WARNED_NO_LUPA
+        if not _WARNED_NO_LUPA:
+            _WARNED_NO_LUPA = True
+            import logging
+            logging.getLogger(__name__).warning(
+                "[lua_check] 未安装 lupa，Lua 语法校验已跳过（pip install lupa 可恢复）")
+        return None
     L = LuaRuntime(unpack_returned_tuples=True)
     try:
         L.compile(code)
@@ -77,16 +96,28 @@ def required_modules(code: str) -> set[str]:
     return set(re.findall(r"""require\s*\(?\s*['"]([A-Za-z_][\w.]*)['"]""", code))
 
 
-def check_modules(code: str) -> str | None:
-    """require 白名单检查。返回错误描述或 None。"""
+def check_modules(code: str, known_files: set[str] | None = None) -> str | None:
+    """require 白名单检查。返回错误描述或 None。
+
+    known_files: 这个应用会一起装到设备上的 .lua 文件名（不含扩展名）。
+    传了就把它们当成合法模块名——require("util") 能命中设备上的 util.lua。
+    不传则只允许内置模块（单文件应用）。
+    """
     names = required_modules(code)
-    bad = sorted(n for n in names if n not in ALLOWED_MODULES)
+    # require 用的是点号（lib.gfx），设备上的文件路径是斜杠（lib/gfx），两种都算
+    extra = {n.replace("/", ".") for n in (known_files or set())}
+    bad = sorted(n for n in names
+                 if n not in ALLOWED_MODULES
+                 and not (ALLOW_DEVICE_MODULES and n in extra))
     if bad:
-        return (
-            "用到了设备上没有的模块：" + "、".join(bad)
-            + "。可用的只有：" + "、".join(sorted(ALLOWED_MODULES))
-            + "。应用必须自包含，不能 require 自己的其他 .lua 文件。"
-        )
+        msg = ("用到了设备上没有的模块：" + "、".join(bad)
+               + "。内置模块有：" + "、".join(sorted(ALLOWED_MODULES)) + "。")
+        if extra:
+            msg += "本应用自带的脚本文件：" + "、".join(sorted(extra)) + "。"
+        elif ALLOW_DEVICE_MODULES:
+            msg += ("也可以 require 应用目录下的 .lua 文件，但要用 files 参数"
+                    "把那些文件一起提交（见 make_app 说明）。")
+        return msg
     return None
 
 
@@ -117,21 +148,25 @@ def smoke_run(code: str, frames: int = 90, timeout: float = 15.0) -> str | None:
     return result.get("error") or "试跑失败（未知原因）"
 
 
-def verify(code: str, frames: int = 90, timeout: float = 15.0) -> str | None:
+def verify(code: str, frames: int = 90, timeout: float = 15.0,
+           known_files: set[str] | None = None) -> str | None:
     """完整校验，返回第一处错误或 None。
 
     用到 DEVICE_MODULES 里任何一个模块时只做语法 + 白名单检查，跳过试跑：
     这些模块返回的是"设备对象"（i2c bus/device、uart、adc、pwm…），桩环境
     里没有真实硬件，new() 只能返回空值，脚本里紧跟着的 dev:read() 就变成
     "对 nil 索引"——正确代码会被误判成错误，模型再改也是白改。
+    canvas 同理（桩里造不出位图对象）。
+
+    known_files: 本应用自带的 .lua 模块名（不含 .lua），见 check_modules。
     """
     err = check_syntax(code)
     if err:
         return err
-    err = check_modules(code)
+    err = check_modules(code, known_files)
     if err:
         return err
-    if required_modules(code) & DEVICE_MODULES:
+    if required_modules(code) & (DEVICE_MODULES | {"canvas"}):
         return None
     return smoke_run(code, frames=frames, timeout=timeout)
 

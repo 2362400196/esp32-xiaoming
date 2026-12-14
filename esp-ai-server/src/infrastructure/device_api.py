@@ -451,6 +451,10 @@ class DeviceConfig(BaseModel):
     enabled_plugins: Optional[list[str]] = None
     # 设备是否有屏幕（C3 headless=False，S3=True）；决定屏幕类插件工具是否可用
     has_display: Optional[bool] = None
+    # 设备硬件档案（DIY 板因人而异）：{"screen","keys","extra"}，生成应用时注入写法指南
+    hw_profile: Optional[dict] = None
+    # Agent 模式开关（设备级）：None=未设置（回退服务端默认），"1"=开，"0"=关
+    agent_mode: Optional[str] = None
 
     # ── LLM 子字段（映射到 llm.xxx）──
     llm_api_key: Optional[str] = None
@@ -529,6 +533,8 @@ _CONFIG_FIELD_MAP: dict[str, list[str]] = {
     "disabled_skills": ["disabled_skills"],
     "enabled_plugins": ["enabled_plugins"],
     "has_display": ["has_display"],
+    "hw_profile": ["hw_profile"],
+    "agent_mode": ["agent_mode"],
     # llm.*
     "llm_api_key": ["llm", "api_key"],
     "llm_base_url": ["llm", "base_url"],

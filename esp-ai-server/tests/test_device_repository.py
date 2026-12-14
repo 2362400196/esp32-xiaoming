@@ -725,6 +725,8 @@ class TestDictCompat:
             "wake_sensitivity",
             "vad_barge_in_enabled",
             "server_url",
+            # Agent 模式 + 硬件档案（设备级）
+            "agent_mode", "hw_profile",
         }
         assert set(cfg.keys()) == expected_keys, (
             f"字段不一致: 多出 {set(cfg.keys()) - expected_keys}, "

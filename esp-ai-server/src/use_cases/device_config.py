@@ -65,12 +65,16 @@ class DeviceConfig:
     disabled_mcp_tools: dict = field(default_factory=dict)
     disabled_skills: list[str] = field(default_factory=list)
     skills: list[str] = field(default_factory=list)
+    # Agent 模式开关（设备级）：None=未设置（回退服务端默认），"1"=开，"0"=关
+    agent_mode: str | None = None
     # 插件商店：设备已安装插件列表（None/空 = 未安装任何插件）
     enabled_plugins: list[str] | None = None
     # 插件配置：{插件名: {配置项: 值}}
     plugin_configs: dict = field(default_factory=dict)
     # 设备屏幕能力（None = 未知，回退固件上报/默认有屏）
     has_display: bool | None = None
+    # 设备硬件档案（DIY 板因人而异）：{"screen","keys","extra"}，生成应用时注入写法指南
+    hw_profile: dict = field(default_factory=dict)
     wakeup_config: dict | None = None
     # 显示配置（机器人模式 / 屏保），字符串形式与 DB 列一致
     robot_mode: str = "false"
@@ -234,9 +238,11 @@ def load_devices() -> DeviceManager:
             disabled_mcp_tools=raw.get("disabled_mcp_tools", {}),
             disabled_skills=raw.get("disabled_skills", []),
             skills=raw.get("skills", []),
+            agent_mode=raw.get("agent_mode"),
             enabled_plugins=raw.get("enabled_plugins"),
             plugin_configs=raw.get("plugin_configs") or {},
             has_display=raw.get("has_display"),
+            hw_profile=raw.get("hw_profile") or {},
             wakeup_config=raw.get("wakeup") or raw.get("wakeup_config"),
             robot_mode=raw.get("robot_mode", "false"),
             screensaver_enabled=raw.get("screensaver_enabled", "true"),

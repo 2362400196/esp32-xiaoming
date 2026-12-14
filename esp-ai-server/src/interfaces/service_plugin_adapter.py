@@ -40,6 +40,12 @@ from src.infrastructure.plugin_loader import (
 )
 from src.interfaces.tts_gateways import TTSSynthEvent
 from src.use_cases.tools_system import StopPipeline
+from src.use_cases.agent_tasks import (
+    is_agent_dispatch_key,
+    dispatch_long_task,
+    rewrite_tool_schemas_for_agent,
+)
+from src.infrastructure.config import get_settings
 
 logger = get_logger(__name__)
 
@@ -218,6 +224,12 @@ _SLOW_TOOL_HINTS = {
     "install_ebooks": "好，我这就把书传上去，稍等一下。",
 }
 
+# 静默补播话术：要区分"模型在思考"和"工具/参数在跑"。
+# 原来两处一律说"还在写，稍等一下"——用户只是问个普通问题（模型想得久）
+# 也会被告知"还在写"，听着像个只会写代码的机器，很出戏。
+_NUDGE_THINK = "让我想一想。"
+_NUDGE_WORK = "还在弄，稍等一下。"
+
 # "写应用/做游戏"这类请求的意图识别。
 # 为什么需要它：模型在生成一整段函数调用（含 4KB Lua）之前会长时间不出任何
 # token——实测首 token 21.5 秒，这段时间连 tool_name 都拿不到，等它到了再播
@@ -226,8 +238,13 @@ _SLOW_TOOL_HINTS = {
 _BUILD_VERBS = ("写", "做", "开发", "实现", "弄", "搞", "整")
 _BUILD_OBJECTS = ("游戏", "应用", "小程序", "app", "App", "APP", "脚本", "工具", "软件",
                   "记账", "计算器", "时钟", "番茄钟", "天气", "画板", "贪吃蛇", "俄罗斯")
-# 带这些词的更可能是"问怎么做"而不是"让我做"
-_QUESTION_WORDS = ("怎么", "如何", "什么", "为什么", "能不能", "可以吗", "是不是", "？", "?")
+# 带这些词的更可能是"问怎么做"而不是"让我做"。
+# 2026-12-13 补：原来的表只排"怎么/如何/什么/为什么/能不能/可以吗/是不是"，
+# 漏掉了最常见的句末语气词"吗/呢"，导致"你会做游戏吗""你写过天气应用吗"这类
+# 纯问句被当成"现场做个应用"，先播一句硬编码的"我马上给你做"再回答无关问题。
+# ASR 输出没有标点、"吗"是实词，所以靠"吗"能盖住绝大多数口语问句。
+_QUESTION_WORDS = ("怎么", "如何", "什么", "为什么", "能不能", "可不可", "会不会",
+                   "是不是", "要不要", "可以吗", "吗", "呢", "啥", "哪", "？", "?")
 
 # 对"刚装好的应用"提修改意见时的说法。这类话往往一个 _BUILD_VERBS 都不含
 # （实测："你这个鱼都是用圆圈代替的一点都不像，给我画一个差不多像的鱼"），
@@ -309,6 +326,7 @@ async def call_llm_chat(
     provider: str | None = None,
     usage_sink: dict | None = None,
     progress_hook=None,
+    nudges: bool = True,
 ) -> AsyncIterator[str]:
     """通过 LLM 服务插件流式调用对话，逐 token 产出（含工具调用链）。
 
@@ -321,6 +339,10 @@ async def call_llm_chat(
             input_tokens / output_tokens / cache_hit_tokens
         progress_hook: 进度心跳回调。每次拿到插件返回（哪怕空 token）都调一次，
             让 pipeline 知道"还在推进"，避免长工具调用被 30s 硬超时误杀
+        nudges: 是否插入面向用户的口头安抚文本（"我马上给你做" / "让我想一想" /
+            "还在弄"）。后台代码生成等非对话场景必须传 False——那些话术会和
+            真实产出拼在一起（现场事故："让我想一想。local lvgl = ..." 被当 Lua
+            源码送进校验，白烧两轮、多等 3 分钟）。
 
     Yields:
         逐 token 文本
@@ -330,9 +352,29 @@ async def call_llm_chat(
         yield f"{LLM_ERROR_PREFIX}: LLM not configured (no LLM service plugin installed)"
         return
 
+    # Agent 模式（设备级开关，setup.py 注入 config["agent_mode"]）：
+    # "1"/true → 开启；None/缺省 → 回退服务端全局默认。开启后跳过文本预筛，
+    # 全量注册工具直接交给 LLM 自主决策，并启用耗时任务派发。
+    _agent_raw = (config or {}).get("agent_mode")
+    if _agent_raw is None:
+        try:
+            _agent_raw = getattr(get_settings().llm, "agent_mode", False)
+        except Exception:
+            _agent_raw = False
+    if isinstance(_agent_raw, bool):
+        _agent_mode = _agent_raw
+    else:
+        _agent_mode = str(_agent_raw).strip().lower() in ("1", "true", "on")
+
     # 工具检索：根据用户查询预筛选相关工具，传给插件加入请求
     user_text = _extract_user_text(messages)
-    tools_param = _get_relevant_tools_param(tool_manager, user_text)
+    if _agent_mode:
+        # Agent 模式：跳过预筛全量直给，并把重型工具换成轻量参数
+        # （make_app 等不再要求 LLM 在参数里写完代码，派发秒回）
+        tools_param = rewrite_tool_schemas_for_agent(
+            tool_manager.get_all_tools_schema() if tool_manager else None)
+    else:
+        tools_param = _get_relevant_tools_param(tool_manager, user_text)
     if tools_param:
         config = dict(config or {})
         config["tools"] = tools_param
@@ -364,9 +406,14 @@ async def call_llm_chat(
             pass
 
     def _make_hint(tool_name: str) -> str:
-        """取出过渡语并标记已说过；没命中或已说过返回空串。"""
+        """取出过渡语并标记已说过；没命中、不插话或已说过返回空串。"""
         nonlocal _hint_spoken, _last_speak_ts
-        if _hint_spoken:
+        if not nudges or _hint_spoken:
+            return ""
+        # Agent 模式下派发键（make_app/install_*）是秒回的：服务端立即回一个
+        # "已派发"的 tool result，模型随即用自然话术告知用户。再播一句
+        # "我马上给你做"就和派发确认撞车了（用户实际反馈：两句叠在一起）。
+        if _agent_mode and is_agent_dispatch_key(tool_name):
             return ""
         hint = _SLOW_TOOL_HINTS.get(tool_name or "")
         if not hint:
@@ -384,14 +431,19 @@ async def call_llm_chat(
     # 先播过渡语，用户 1 秒内就能听到"我马上给你做"。
     # 改应用同理：用户说"改一下/不像/重做"时模型也是先重写整段 Lua，
     # 一样会静默十几秒，所以用一套更宽的修改意图判断。
-    if _looks_like_build_request(user_text):
+    #
+    # 但 Agent 模式下这两层都要关：那时 make_app 是轻量参数的后台派发，
+    # 服务端秒回"已派发"，模型紧接着就说"已经交给 XX 了"——从用户说完到听见
+    # 确认不超过 2 秒，根本不需要提前安抚。硬播只会让用户每次派任务都先听到
+    # 一句一模一样的"我马上给你做"（这就是它听起来像硬编码的原因）。
+    if nudges and not _agent_mode and _looks_like_build_request(user_text):
         _early = _SLOW_TOOL_HINTS.get("make_app", "")
         if _early:
             _hint_spoken = True
             _last_speak_ts = time.monotonic()
             logger.info("[PluginLLM] 意图为「现场做应用」，模型出字前先播报过渡语")
             yield _early
-    elif _looks_like_app_edit(user_text, messages):
+    elif nudges and not _agent_mode and _looks_like_app_edit(user_text, messages):
         _hint_spoken = True
         _last_speak_ts = time.monotonic()
         logger.info("[PluginLLM] 意图为「修改已有应用」，模型出字前先播报过渡语")
@@ -399,6 +451,12 @@ async def call_llm_chat(
 
     while round_num < MAX_TOOL_ROUNDS:
         round_num += 1
+
+        # 本轮累积文本。必须在本轮任何 yield/+= 之前初始化：start_chat 等待循环
+        # 静默超 12 秒时会往 full_text 补一句（下面的 _NUDGE_THINK），而原来
+        # 那行 `full_text = ""` 写在 start_chat 之后（拿到 chat_id 才执行）——
+        # 于是思考模型首 token 超 12 秒时直接 NameError，整轮报错收场。
+        full_text = ""
 
         # 1. 开始对话（支持沙箱和内置两种模式）
         #
@@ -433,12 +491,13 @@ async def call_llm_chat(
                     f"[PluginLLM] start_chat 等待中: 已醒 {_sc_wakes} 次"
                     f"/{time.monotonic() - _sc_t0:.0f}s, nudge_left={_nudge_left}"
                 )
-            if (not _start_task.done()
+            if (nudges
+                    and not _start_task.done()
                     and _nudge_left > 0
                     and (time.monotonic() - _last_speak_ts) > 12.0):
                 _nudge_left -= 1
                 _last_speak_ts = time.monotonic()
-                _nudge = "还在写，稍等一下。"
+                _nudge = _NUDGE_THINK
                 full_text += _nudge
                 yield _nudge
                 logger.info("[PluginLLM] start_chat 等待超 12 秒，补播一次等待提示")
@@ -492,7 +551,6 @@ async def call_llm_chat(
             yield f"{LLM_ERROR_PREFIX}: no chat_id returned"
             return
 
-        full_text = ""
         raw_tool_calls: dict[int, dict] = {}
         # 本轮模型输出的思考内容（thinking 模式），随 tool_calls 一起回传
         _last_reasoning = ""
@@ -534,11 +592,12 @@ async def call_llm_chat(
                     # 不要求之前说过话：模型在"想"整段 Lua 时一个字节都不出，
                     # 这段时间连 tool_name 都没有（实测 21 秒），照样是死寂。
                     # 一直在吐字的正常长回复不会触发。
-                    if (_nudge_left > 0
+                    if (nudges
+                            and _nudge_left > 0
                             and (time.monotonic() - _last_speak_ts) > 12.0):
                         _nudge_left -= 1
                         _last_speak_ts = time.monotonic()
-                        _nudge = "还在写，稍等一下。"
+                        _nudge = _NUDGE_WORK if _in_tool_gen else _NUDGE_THINK
                         full_text += _nudge
                         yield _nudge
                         logger.info("[PluginLLM] 静默超过 12 秒，补播一次等待提示")
@@ -592,7 +651,9 @@ async def call_llm_chat(
         #    "敌方的车是凭空出来的"这种说法关键词全漏，但模型照样先调
         #    read_app_guide。等 make_app 参数分片才开口等于让用户先干等
         #    模型想 38 秒（2026-12-05 08:00 实测），所以在这里就 yield。
-        if not _hint_spoken and not full_text.strip():
+        #    Agent 模式除外：§② 说的那些工具里 make_app/install_* 都是秒回的
+        #    派发入口，模型紧接着就会说"已经交给 XX 了"，再补一句"我马上弄"就是重复。
+        if nudges and not _hint_spoken and not full_text.strip():
             _hint_done = False
             for _tc in raw_tool_calls.values():
                 _h = _make_hint(_tc.get("function_name", ""))
@@ -602,7 +663,7 @@ async def call_llm_chat(
                     logger.info(f"[PluginLLM] 工具执行前补播过渡语: {_h}")
                     _hint_done = True
                     break
-            if not _hint_done and any(
+            if not _hint_done and not _agent_mode and any(
                     tc.get("function_name") in _APP_INTENT_TOOLS
                     for tc in raw_tool_calls.values()):
                 _hint_spoken = True
@@ -651,6 +712,7 @@ async def call_llm_chat(
         messages.append(assistant_msg)
 
         # 5. 执行工具，结果追加为 tool 消息
+        _round_dispatched = False  # 本轮是否派发了后台任务（派发轮保留"执行中…"屏显）
         for tc_data in raw_tool_calls.values():
             try:
                 func_args = json.loads(tc_data["arguments"]) if tc_data["arguments"] else {}
@@ -665,6 +727,13 @@ async def call_llm_chat(
             if tool_key in failed_tool_calls:
                 tool_result = ("This operation was already attempted but the service is unavailable, "
                                "please inform the user that this operation cannot be completed and do not try calling this tool again")
+            elif _agent_mode and tool_manager and is_agent_dispatch_key(tc_data["function_name"]):
+                # 耗时任务派发：立即返回派发确认文本作为 tool result，
+                # 实际执行转后台（agent_tasks），完成后主动通知设备
+                _tick()
+                tool_result = await dispatch_long_task(tool_manager, tc_data["function_name"], func_args)
+                _round_dispatched = True
+                _tick()
             elif tool_manager:
                 # 工具执行期间（现场写应用要多次设备往返，可能 20~30 秒）没有任何
                 # 插件返回，心跳会断档，pipeline 的硬超时会把整轮对话砍掉。
@@ -710,7 +779,8 @@ async def call_llm_chat(
             )
 
         # 所有工具执行完毕，清除客户端工具状态显示
-        if tool_manager and getattr(tool_manager, "channel", None):
+        # （本轮派发了后台任务时保留"执行中…"，等完成通知收尾再清）
+        if not _round_dispatched and tool_manager and getattr(tool_manager, "channel", None):
             try:
                 await tool_manager.channel.send_json({
                     "type": "instruct",

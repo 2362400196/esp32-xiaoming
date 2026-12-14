@@ -110,6 +110,14 @@ class MessageLoopMixin:
                             if tool_mgr and tool_mgr._pending_device_state_future and not tool_mgr._pending_device_state_future.done():
                                 tool_mgr._pending_device_state_future.set_result(str(raw_data))
                                 tool_mgr._pending_device_state_future = None
+                            # 控制台「能力」页「试一下」下发的指令在等同一条回执
+                            try:
+                                from src.infrastructure.routes.capabilities import resolve_device_reply
+                                resolve_device_reply(
+                                    self.device_mac or self.device_key or "", raw_data
+                                )
+                            except Exception as reply_err:  # pragma: no cover
+                                logger.debug(f"[Capabilities] 回执分发失败: {reply_err}")
                         elif t == "bt_speaker_result" or (t == "instruct" and data.get("command_id") == "bt_speaker_result"):
                             # 蓝牙音箱连接结果（bt_speaker_connect 工具等待的回执）
                             raw_data = data.get("data", "")
@@ -399,6 +407,24 @@ class MessageLoopMixin:
                                 await session.interrupt()
                             await fsm.set(SessionState.IDLE)
                             await channel.send_json({"type": "session_stop_ack", "session_id": "0001"})
+
+                        elif t == "device_commands":
+                            # 设备握手上报的指令清单（含能力等级/资源）。
+                            # 服务端目录 / 能力页 / Agent 工具以这份为准，
+                            # 不再手抄维护；老固件不上报则回退内置兜底清单。
+                            payload = data.get("data")
+                            if isinstance(payload, list) and payload:
+                                registry = get_device_registry()
+                                if registry:
+                                    registry.set_device_commands(device_key, payload)
+                                logger.info(
+                                    f"[WS] 设备 {device_key[:16]} 上报指令清单 {len(payload)} 条"
+                                )
+                            else:
+                                logger.warning(
+                                    f"[WS] 设备 {device_key[:16]} 的指令清单为空或格式不对，"
+                                    "将用内置兜底清单"
+                                )
 
                         elif t.startswith("intercom_"):
                             await self._handle_intercom(data, channel)

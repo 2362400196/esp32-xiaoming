@@ -105,6 +105,12 @@ async def init_db() -> None:
         await _ensure_column(conn, "devices", "plugin_configs",
             "ALTER TABLE devices ADD COLUMN plugin_configs TEXT",
             devices_cols)
+        await _ensure_column(conn, "devices", "agent_mode",
+            "ALTER TABLE devices ADD COLUMN agent_mode VARCHAR(8)",
+            devices_cols)
+        await _ensure_column(conn, "devices", "hw_profile",
+            "ALTER TABLE devices ADD COLUMN hw_profile TEXT",
+            devices_cols)
         await _ensure_column(conn, "devices", "robot_mode",
             "ALTER TABLE devices ADD COLUMN robot_mode VARCHAR(8) NOT NULL DEFAULT 'false'",
             devices_cols)
@@ -138,6 +144,14 @@ async def init_db() -> None:
         await _ensure_column(conn, "devices", "llm_config",
             "ALTER TABLE devices ADD COLUMN llm_config JSON NOT NULL DEFAULT '{}'",
             devices_cols)
+        # agents 表：Agent 类型（make_app 固定管线 / general 工具循环）与工具箱（JSON 数组字符串）
+        agents_cols = await _existing_columns(conn, "agents")
+        await _ensure_column(conn, "agents", "agent_type",
+            "ALTER TABLE agents ADD COLUMN agent_type VARCHAR(16) NOT NULL DEFAULT 'make_app'",
+            agents_cols)
+        await _ensure_column(conn, "agents", "tools",
+            "ALTER TABLE agents ADD COLUMN tools TEXT NOT NULL DEFAULT '[]'",
+            agents_cols)
         await _ensure_column(conn, "marketplace_plugins", "provides",
             "ALTER TABLE marketplace_plugins ADD COLUMN provides TEXT NOT NULL DEFAULT '[]'",
             marketplace_cols)

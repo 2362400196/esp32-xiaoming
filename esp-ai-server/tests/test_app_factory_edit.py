@@ -30,7 +30,10 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(af, "_icons_dir", lambda: tmp_path)
     monkeypatch.setattr(af, "resolve_device_key", lambda *a, **k: DEV)
 
-    def fake_verify(code: str) -> str:
+    # 签名要跟真实的 lua_check.verify 对齐：make_app 现在会带 known_files
+    # （多文件应用把自带模块名一起传进去），桩少一个参数就直接 TypeError。
+    def fake_verify(code: str, frames: int = 90, timeout: float = 15.0,
+                    known_files=None) -> str:
         return ""
 
     monkeypatch.setattr(af.lua_check, "verify", fake_verify)

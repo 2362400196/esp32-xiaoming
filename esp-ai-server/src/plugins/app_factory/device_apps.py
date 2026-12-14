@@ -26,6 +26,9 @@ logger = get_logger(__name__)
 APPS_DIR = Path(__file__).resolve().parents[3] / "data" / "apps"
 META_FILE = "store_meta.json"
 
+# 全量安装时总结里最多列几个应用名（念出来太长没人听得懂）
+_SUMMARY_NAME_LIMIT = 4
+
 CHUNK_BYTES = 1800        # 设备单次 sd_write 上限 4096 字节，按 UTF-8 字节切分留余量
 BULK_CHUNK_BYTES = 4000   # 书籍等大文件：贴近上限，减少往返次数
 
@@ -38,6 +41,64 @@ NAME_RE = re.compile(r"^[a-z0-9_]{1,24}$")
 
 # 串行化设备写入，避免 sd_write 的 future 槽位互相覆盖
 _install_lock = asyncio.Lock()
+
+# 泛称：用户只是说"装游戏/装应用"（没点名具体哪个）时全量安装，保持旧行为。
+# 注意别把"帮我做个推箱子游戏"当泛称：它有明确对象，必须走精确匹配。
+_GENERIC_WANTS = {
+    "", "游戏", "应用", "游戏们", "应用们", "全部", "所有",
+    "全部游戏", "所有游戏", "全部应用", "所有应用",
+    "商店里的游戏", "商店里的应用", "所有游戏和应用", "全部游戏和应用",
+    "安装游戏", "安装应用", "安装所有游戏", "安装全部游戏",
+}
+
+
+# 别名：商店标题叫法跟用户口语差得远的，补一个入口（只补真正会叫错的）。
+# 不加改标题：标题是设备菜单上显示的，不能为了匹配改用户界面。
+_TITLE_ALIASES = {
+    "snake": ("贪吃蛇",),
+}
+
+
+def _match_apps(apps: list[dict], want: str) -> list[dict]:
+    """按用户需求挑应用：id 或中文标题命中即算。
+
+    空需求 / 纯泛称 → 全量（"安装游戏"的旧行为）。
+    点了名但一个都没命中 → 返回空列表，由调用方给明确失败。
+    绝不默默退回全量：实测事故（2026-12-13 14:29）用户要"推箱子"，商店
+    里根本没有，工具把 20 个游戏全推了一遍，还播报"已安装 20 个应用"。
+    """
+    text = (want or "").strip()
+    if text.lower() in _GENERIC_WANTS:
+        return list(apps)
+    low = text.lower()
+    picked: list[dict] = []
+    for app in apps:
+        aid = str(app.get("id") or "").lower()
+        title = str(app.get("manifest", {}).get("title") or "")
+        aliases = _TITLE_ALIASES.get(aid, ())
+        if ((aid and aid in low) or (title and title in text)
+                or any(al in text for al in aliases)):
+            picked.append(app)
+    return picked
+
+
+def _want_brief(want: str, limit: int = 16) -> str:
+    """把用户的一长串需求压成一句话的前半段，用于"店里没有「XX」"文案。"""
+    first = re.split(r"[，,。；;（(]", (want or "").strip())[0].strip()
+    return (first or (want or "").strip())[:limit]
+
+
+def _missing_want_reply(want: str, items: list[dict]) -> str:
+    """商店没有用户点名要的东西时的拒绝文案（会被当失败播报给用户）。
+
+    带上店内清单，用户下一句就能说对名字；最后一句给出真出路。
+    必须含 _FAIL_MARKS 里的词（"装不了"），否则后台会把失败判成成功。
+    """
+    names = [str(i.get("manifest", {}).get("title") or i.get("id") or "") for i in items]
+    sample = "、".join(n for n in names[:6] if n)
+    more = f" 等 {len(names)} 个" if len(names) > 6 else ""
+    return (f"商店里没有「{_want_brief(want)}」这个应用，装不了。"
+            f"店里现有：{sample}{more}。想要新的可以让我现场做一个。")
 
 
 def _published_apps() -> list[dict]:
@@ -147,6 +208,34 @@ def _resolve_tool_manager(device_id: str):
     except Exception as e:
         logger.warning(f"[device_apps] 解析设备 tool_manager 失败: {e}")
     return None
+
+
+async def _wait_device_idle(tool_manager, max_wait: float) -> None:
+    """设备在说话/聆听时让一下路，再推文件。
+
+    sd_write 和音频走同一条 WS 通道（实测事故 2026-12-13 14:29）：后台边
+    播报边推 20 个应用，设备一边放音一边回 ack，结果是播报卡顿、用户再
+    唤醒时 ASR 采不到声音（日志里一条“5s 无有效语音”）。
+    最多等 max_wait 秒，超时就继续——任务不能因为用户一直在聊就永远挂起。
+    """
+    fsm = getattr(tool_manager, "fsm", None)
+    if fsm is None:
+        return
+    t0 = time.monotonic()
+    waited = False
+    while time.monotonic() - t0 < max_wait:
+        try:
+            if not fsm.is_busy():
+                if waited:
+                    logger.info(
+                        f"[device_apps] 设备已空闲，继续推送（让路 {time.monotonic() - t0:.1f}s）"
+                    )
+                return
+        except Exception:
+            return
+        waited = True
+        await asyncio.sleep(0.2)
+    logger.info(f"[device_apps] 设备忙碌超过 {max_wait:.0f}s，继续推送（不无限等待）")
 
 
 async def _push_lua(tool_manager, name: str, content: str) -> bool:
@@ -304,17 +393,30 @@ async def play_game(game: str, tool_manager=None) -> str:
 
 
 @tool()
-async def install_games(tool_manager=None) -> str:
+async def install_games(description: str = "", tool_manager=None) -> str:
     """把应用商店里的游戏和应用写入设备 SD 卡（会覆盖同名文件）。
+
+    description：用户点名要的应用/游戏名（如"五子棋"、"snake"）；留空表示全部安装。
+    商店里没有用户要的就直接拒绝，不会用全量安装来充数。
     当用户说"安装游戏"、"把游戏放到 SD 卡"时调用。"""
     apps = _flat_apps()
     if not apps:
         return "应用商店里还没有可安装的应用"
 
+    targets = _match_apps(apps, description)
+    if not targets:
+        # 点了名但店里没有：明确失败，绝不默默全量覆盖
+        return _missing_want_reply(description, apps)
+    if len(targets) < len(apps):
+        logger.info(f"[device_apps] 按需求只装 {len(targets)}/{len(apps)} 个应用："
+                    f"{[a['id'] for a in targets]}")
+
     async with _install_lock:
+        # 设备正在播报/聆听时 sd_write 会和音频抢通道，先让一下路
+        await _wait_device_idle(tool_manager, 10.0)
         expect: dict[str, int] = {}
         failed: list[str] = []
-        for app in apps:
+        for idx, app in enumerate(targets, 1):
             try:
                 content = app["path"].read_text("utf-8")
             except Exception:
@@ -323,6 +425,9 @@ async def install_games(tool_manager=None) -> str:
             expect[app["id"] + ".lua"] = len(content.encode("utf-8"))
             if not await _push_lua(tool_manager, app["id"], content):
                 failed.append(app["id"])
+            # 每装 3 个让一次路：一次装很多时不要把通道占满几十秒
+            if idx % 3 == 0 and idx < len(targets):
+                await _wait_device_idle(tool_manager, 5.0)
 
         # 中文名映射（菜单据此显示）
         titles_text = _titles_lua()
@@ -342,20 +447,29 @@ async def install_games(tool_manager=None) -> str:
 
     mismatched = [n for n, sz in expect.items() if n in sizes and sizes[n] != sz]
     missing = [n for n in expect if n not in sizes]
-    ok_count = len(apps) - len([f for f in failed if f != "titles"])
+    ok_count = len(targets) - len([f for f in failed if f != "titles"])
 
     if failed or mismatched:
         names = "、".join(sorted(set(failed) | {n[:-4] for n in mismatched} | {n[:-4] for n in missing}))
-        return f"安装未完成：成功 {ok_count}/{len(apps)}，失败或大小不符：{names}。再说一次\"安装游戏\"可重试"
+        return f"安装未完成：成功 {ok_count}/{len(targets)}，失败或大小不符：{names}。再说一次\"安装游戏\"可重试"
     if missing:
         logger.info(f"[device_apps] 以下文件未出现在 sd_list 中（可能超出列表上限）：{missing}")
-    return f"已安装并校验通过 {ok_count} 个应用：{'、'.join(a['id'] for a in apps)}"
+    if len(targets) < len(apps):
+        # 部分安装：说清楚只装了什么，避免用户以为整套都更新了
+        names = "、".join(
+            f"{a['manifest'].get('title') or a['id']}" for a in targets
+        )
+        return f"已安装并校验通过 {ok_count} 个应用：{names}"
+    return f"已安装并校验通过 {ok_count} 个应用：{'、'.join(a['id'] for a in targets)}"
 
 
 @tool()
-async def install_ebooks(tool_manager=None) -> str:
+async def install_ebooks(description: str = "", tool_manager=None) -> str:
     """把电子书阅读器脚本和内置书籍写入设备 SD 卡
     （脚本 → /sdcard/ebook，书籍 → /sdcard/books，会覆盖同名文件）。
+
+    description：用户点名的书名（如"三体"）；留空表示全部书籍。
+    阅读器脚本总是会装（不然书打不开），只按书名筛书籍。
     当用户说"安装电子书"、"把书放到 SD 卡"时调用。"""
     ebook_dir = APPS_DIR / "ebook"
     scripts = sorted(ebook_dir.glob("*.lua")) if ebook_dir.is_dir() else []
@@ -363,7 +477,18 @@ async def install_ebooks(tool_manager=None) -> str:
     if not scripts and not books:
         return "应用商店里没有可安装的电子书"
 
+    # 按书名筛选（留空/泛称 → 全部）。匹配不到就明确拒绝，不拿全部书充数。
+    want = (description or "").strip()
+    if want.lower() not in _GENERIC_WANTS:
+        picked = [p for p in books if p.stem and p.stem in want]
+        if not picked:
+            items = [{"id": p.stem, "manifest": {"title": p.stem}} for p in books]
+            return _missing_want_reply(want, items)
+        books = picked
+
     async with _install_lock:
+        # 与 install_games 同理：播报/聆听期间 sd_write 会和音频抢通道
+        await _wait_device_idle(tool_manager, 10.0)
         expect: dict[str, int] = {}
         failed: list[str] = []
         for p in scripts:

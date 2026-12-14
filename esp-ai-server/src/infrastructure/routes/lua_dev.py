@@ -31,6 +31,8 @@ from src.infrastructure.routes.app_store import (
     _read_manifest,
     _read_meta,
     _write_meta,
+    _app_kind,
+    APP_KINDS,
     ensure_apps_dir,
 )
 
@@ -75,6 +77,7 @@ def _item(app_id: str, app_dir: Path, manifest: dict, meta: dict) -> dict:
         "id": app_id,
         "name": str(manifest.get("title") or app_id),
         "version": str(manifest.get("version") or "1.0.0"),
+        "kind": _app_kind(manifest),
         "desc": str(manifest.get("desc") or ""),
         "category": str(manifest.get("category") or "other"),
         "entry": str(manifest.get("entry") or ""),
@@ -131,14 +134,16 @@ class ScriptCreateReq(BaseModel):
     name: str = Field(..., min_length=1, max_length=48)
     desc: str = Field(default="", max_length=120)
     category: str = Field(default="other")
+    kind: str = Field(default="app", description="app=带界面的应用，script=无界面能力脚本")
     code: str = Field(default="", max_length=_ENTRY_MAX_CHARS)
 
 
 class ScriptUpdateReq(BaseModel):
-    """code/name/desc/published 均可选，传了才更新。"""
+    """code/name/desc/kind/published 均可选，传了才更新。"""
     name: str | None = Field(default=None, min_length=1, max_length=48)
     desc: str | None = Field(default=None, max_length=120)
     category: str | None = None
+    kind: str | None = None
     code: str | None = Field(default=None, max_length=_ENTRY_MAX_CHARS)
     published: bool | None = None
 
@@ -148,13 +153,31 @@ def _check_category(category: str) -> None:
         raise HTTPException(400, f"非法分类（可选: {', '.join(sorted(APP_CATEGORIES))}）")
 
 
+def _check_kind(kind: str) -> None:
+    if kind not in APP_KINDS:
+        raise HTTPException(400, f"非法脚本类型（可选: {', '.join(sorted(APP_KINDS))}）")
+
+
+def _sync_script_tools() -> None:
+    """脚本增删改后重建 Agent 可用的脚本工具（失败不影响接口返回）。"""
+    try:
+        from src.use_cases.lua_scripts import reload_script_tools
+
+        reload_script_tools()
+    except Exception as e:  # pragma: no cover
+        logger.warning(f"[LuaDev] 重建脚本工具失败: {e}")
+
+
 def _write_manifest(app_dir: Path, app_id: str, name: str, desc: str, category: str,
-                    old: dict | None, version: str | None = None) -> None:
+                    old: dict | None, version: str | None = None,
+                    kind: str | None = None) -> None:
     manifest = {
         "schema": 1,
         "id": app_id,
         "title": name,
         "version": version or (old.get("version") if old else None) or "1.0.0",
+        # app=带界面的应用，script=无界面能力脚本（商店里单独归到「能力」）
+        "kind": kind or (old.get("kind") if old else None) or "app",
         "category": category,
         "entry": f"{app_id}.lua",
         "author": (old.get("author") if old else None) or "developer",
@@ -180,12 +203,13 @@ async def create_script(req: ScriptCreateReq, _: object = Depends(get_current_us
     if not _APP_ID_RE.match(app_id):
         raise HTTPException(400, "脚本 ID 非法（仅允许小写字母/数字/下划线，长度 1-32）")
     _check_category(req.category)
+    _check_kind(req.kind)
     app_dir = APP_STORE_DIR / app_id
     if app_dir.is_dir():
         raise HTTPException(409, f"脚本 ID 已存在: {app_id}")
     app_dir.mkdir(parents=True, exist_ok=False)
     try:
-        _write_manifest(app_dir, app_id, req.name, req.desc, req.category, None)
+        _write_manifest(app_dir, app_id, req.name, req.desc, req.category, None, kind=req.kind)
         (app_dir / f"{app_id}.lua").write_text(req.code, encoding="utf-8")
         _write_meta(app_dir, {
             "published": False,
@@ -199,6 +223,7 @@ async def create_script(req: ScriptCreateReq, _: object = Depends(get_current_us
         shutil.rmtree(app_dir, ignore_errors=True)
         raise
     logger.info(f"[LuaDev] 脚本已创建: id={app_id} name={req.name}")
+    _sync_script_tools()
     return {"id": app_id}
 
 
@@ -217,8 +242,10 @@ async def update_script(app_id: str, req: ScriptUpdateReq, _: object = Depends(g
     name = req.name if req.name is not None else str(manifest.get("title") or app_id)
     desc = req.desc if req.desc is not None else str(manifest.get("desc") or "")
     category = req.category if req.category is not None else str(manifest.get("category") or "other")
+    kind = req.kind if req.kind is not None else _app_kind(manifest)
     _check_category(category)
-    _write_manifest(app_dir, app_id, name, desc, category, manifest)
+    _check_kind(kind)
+    _write_manifest(app_dir, app_id, name, desc, category, manifest, kind=kind)
 
     if req.published is not None:
         meta["published"] = bool(req.published)
@@ -227,6 +254,7 @@ async def update_script(app_id: str, req: ScriptUpdateReq, _: object = Depends(g
 
     if req.published:
         logger.info(f"[LuaDev] 脚本已上架应用商店: id={app_id}")
+    _sync_script_tools()
     return {"id": app_id, "published": bool(meta["published"])}
 
 
@@ -244,4 +272,5 @@ async def delete_script(app_id: str, _: object = Depends(get_current_user)):
     app_dir.rename(trash)
     shutil.rmtree(trash, ignore_errors=True)
     logger.info(f"[LuaDev] 脚本已删除: id={app_id}")
+    _sync_script_tools()
     return {"deleted": app_id}

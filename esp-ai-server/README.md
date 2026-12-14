@@ -458,6 +458,56 @@ async def get_weather(city: str, tool_manager=None) -> str:
 
 ---
 
+## Agent 模式（耗时任务后台执行）
+
+把"现场写 Lua 应用 / 装游戏 / 传有声书"这类 20 秒以上的活从同步工具调用里摘出来，
+交给后台 Agent 跑，做完主动播报结果。设备端无改动（复用 `on_tool_status` 屏显与
+`speak_direct` 音频通路）。
+
+**开关**：设备设置 → LLM → 「Agent 模式」（设备级，存 `devices.agent_mode`）；
+设备未设置时回退服务端默认 `LLM_AGENT_MODE`（默认关）。关闭时工具预筛、轮数上限与
+历史版本完全一致——不想用可以彻底不用。
+
+**一轮派发的样子**：
+
+```
+用户：做个大鱼吃小鱼
+  → LLM 调 make_app（轻量 schema：只要 name/description，不写代码）
+  → 服务端立即回 tool result："已派发给 Lua 应用 Agent，完成后叫你"
+  → 设备屏显"Lua 应用 Agent 执行中…"，LLM 用自然话术回应用户
+  → 后台：LLM 生成 Lua → lua_check 校验 → 带错误迭代修复（≤10 轮）→ 调 make_app 安装
+  → 完成后：设备空闲 → TTS 播报结果；设备忙/离线 → 降级屏显，结果留存在任务列表
+```
+
+**后台 LLM 通道**：优先用设备的 LLM 服务插件（`PluginLLMGateway`）；没装对应插件时
+回退直连 `OpenAILLMGateway`（用设备自己配的 Key）——只配了 Key 的默认部署也能用。
+两者都没有才会报错并提示用户去填 Key。
+
+**成本**：一次"做个应用"= 生成 + 最多 10 轮修复，每轮输入含写法指南，可能消耗数十万
+token；工具循环型 Agent 上限 15 步。后台通道超时 `LONG_TASK_TIMEOUT=600s`。
+
+**管理接口**（`/api/v1/agents`，**仅管理员**，`require_admin`）：
+
+| 接口 | 说明 |
+|---|---|
+| `GET /api/v1/agents` | 列出全部 Agent（含停用）与 `dispatch_key` |
+| `GET /api/v1/agents/catalog` | 通用 Agent 可选工具箱（精选白名单，按插件分组） |
+| `POST /api/v1/agents` | 新建（`make_app` 生成型 / `general` 工具循环型） |
+| `PUT /api/v1/agents/{id}` | 更新（名称/描述/人设/工具箱/启用/排序） |
+| `DELETE /api/v1/agents/{id}` | 删除 |
+| `POST /api/v1/agents/reset` | 补种缺失的内置三 Agent |
+| `GET /api/v1/agents/tasks?device_id=` | 最近后台任务（进程内存，重启清空） |
+
+内置 Agent 的派发键就是原工具名（`make_app` / `install_games` / `install_ebooks`），
+保持既有交互；自定义 Agent 的派发键为 `agent_<id>`。注册表写库后立即刷新进程缓存，
+下一轮会话即生效，无需重启。
+
+> 为什么只给管理员：`agents` 表是**全服共享**的（无 `user_id`），条目影响所有设备的
+> 派发路由，且 `prompt` 会并入后台 system prompt——开放给普通用户等于开一个跨用户的
+> prompt 注入面。需要多租户的话得先给表加 `user_id` 并做隔离。
+
+---
+
 ## 项目结构
 
 ```

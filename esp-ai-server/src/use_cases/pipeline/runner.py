@@ -17,6 +17,28 @@ from src.use_cases.pipeline.types import PipelineResult, PipelineState
 logger = get_logger(__name__)
 
 
+def _is_agent_mode(llm) -> bool:
+    """当前会话网关是否处于 Agent 模式（设备级开关 > 服务端默认）。
+
+    OpenAILLMGateway 自己会解析，直接问；PluginLLMGateway 只能看 config。
+    任何异常都当作关闭（旧行为），不让 prompt 注入把会话打断。
+    """
+    try:
+        fn = getattr(llm, "_effective_agent_mode", None)
+        if callable(fn):
+            return bool(fn())
+        cfg = getattr(llm, "config", None) or {}
+        raw = cfg.get("agent_mode") if isinstance(cfg, dict) else None
+        if raw is None:
+            from src.infrastructure.config import get_settings
+            raw = getattr(get_settings().llm, "agent_mode", False)
+        if isinstance(raw, bool):
+            return raw
+        return str(raw).strip().lower() in ("1", "true", "on")
+    except Exception:
+        return False
+
+
 class RunnerMixin:
     """组装 prompt、启动 4 个 Worker 并等待一轮对话结束。"""
 
@@ -76,6 +98,9 @@ class RunnerMixin:
         # 动态内容（skill/记忆/画像）放在后部，也更贴近对话消息、利于模型注意力。
         # 注入回复风格要求（静态字符串）
         sp = sp + self._reply_style
+        # Agent 模式：追加执行纪律（静态字符串，不改前缀缓存键）
+        if _is_agent_mode(llm):
+            sp = sp + self._agent_commit_rule
 
         # 注入设备能力边界（插件商店语义）：设置过插件白名单的设备，未列入的插件功能不可用
         try:

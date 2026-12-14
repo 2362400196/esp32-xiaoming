@@ -31,6 +31,11 @@ def make_mock_settings(api_key="default-key", base_url="http://default", model="
     settings.llm.system_prompt = system_prompt
     settings.llm.temperature = 0.7
     settings.llm.max_tokens = 2000
+    # Agent 模式（阶段 0）：mock 配置必须显式给出，否则 MagicMock 的属性访问
+    # 会返回真值为 True 的 Mock，导致网关误入 Agent 模式且轮数变成 int(Mock)=1
+    settings.llm.agent_mode = False
+    settings.llm.agent_max_tool_rounds = 10
+    settings.llm.agent_progress_feedback_seconds = 1.5
     return settings
 
 
@@ -392,6 +397,128 @@ class TestToolsParam:
         assert kwargs["tools"] == [{"x": 1}]
 
 
+class TestAgentMode:
+    """Agent 模式开关（阶段 0）：默认关时行为与历史版本一致，开启后跳过文本预筛"""
+
+    def test_agent_mode_default_off(self, patched_llm):
+        gw = OpenAILLMGateway(config={"api_key": "k"})
+        assert gw.agent_mode is False
+
+    def test_agent_mode_off_uses_prefilter(self, patched_llm):
+        """关闭时优先走 get_relevant_tools_schema 预筛（历史行为）"""
+        tm = MagicMock()
+        relevant = [{"type": "function", "function": {"name": "relevant_tool"}}]
+        tm.get_relevant_tools_schema.return_value = relevant
+        tm.get_all_tools_schema.return_value = [{"type": "function", "function": {"name": "all_tool"}}]
+        gw = OpenAILLMGateway(config={"api_key": "k"}, tool_manager=tm)
+        assert gw.agent_mode is False
+        assert gw._get_relevant_tools_param("天气怎么样") == relevant
+        tm.get_all_tools_schema.assert_not_called()
+
+    def test_agent_mode_on_skips_prefilter(self, patched_llm):
+        """开启时全量注册工具直接暴露，不调用文本预筛"""
+        tm = MagicMock()
+        all_tools = [
+            {"type": "function", "function": {"name": "tool_a"}},
+            {"type": "function", "function": {"name": "tool_b"}},
+        ]
+        tm.get_all_tools_schema.return_value = all_tools
+        gw = OpenAILLMGateway(config={"api_key": "k"}, tool_manager=tm)
+        gw.agent_mode = True
+        result = gw._get_relevant_tools_param("随便说什么")
+        assert result == all_tools
+        tm.get_relevant_tools_schema.assert_not_called()
+
+    async def test_agent_mode_on_respects_rounds_config(self, patched_llm):
+        """开启时工具循环轮数使用 agent_max_tool_rounds 配置"""
+        tm = MagicMock()
+        tm.channel = None
+        tm.call_tool = AsyncMock(return_value="r")
+        tm.get_all_tools_schema.return_value = [{"type": "function", "function": {"name": "f"}}]
+        gw = OpenAILLMGateway(config={"api_key": "k"}, tool_manager=tm)
+        gw.agent_mode = True
+        gw.agent_max_tool_rounds = 2
+        # 第一轮返回工具调用，之后 mock 固定返回同轮工具调用 → 第 2 轮后达上限
+        round_tool = [FakeChunk(FakeDelta(content="",
+                                          tool_calls=[FakeDeltaToolCall(index=0, id="t1",
+                                                                        name="f", arguments="{}")]))]
+        patched_llm["client"].chat.completions.create.return_value = FakeStreamResponse(round_tool)
+        results = []
+        async for chunk in gw.stream_chat([{"role": "user", "content": "hi"}]):
+            results.append(chunk)
+        joined = "".join(results)
+        assert "Maximum tool call rounds reached" in joined
+        # create 调用次数应等于轮数上限 2（而不是内置 MAX_TOOL_ROUNDS=10）
+        assert patched_llm["client"].chat.completions.create.call_count == 2
+
+    async def test_agent_mode_off_uses_builtin_rounds(self, patched_llm):
+        """关闭时轮数上限仍是内置 MAX_TOOL_ROUNDS"""
+        tm = MagicMock()
+        tm.channel = None
+        tm.call_tool = AsyncMock(return_value="r")
+        tm.get_all_tools_schema.return_value = [{"type": "function", "function": {"name": "f"}}]
+        gw = OpenAILLMGateway(config={"api_key": "k"}, tool_manager=tm)
+        assert gw.agent_max_tool_rounds == 10
+        round_tool = [FakeChunk(FakeDelta(content="",
+                                          tool_calls=[FakeDeltaToolCall(index=0, id="t1",
+                                                                        name="f", arguments="{}")]))]
+        patched_llm["client"].chat.completions.create.return_value = FakeStreamResponse(round_tool)
+        results = []
+        async for chunk in gw.stream_chat([{"role": "user", "content": "hi"}]):
+            results.append(chunk)
+        assert patched_llm["client"].chat.completions.create.call_count == 10
+
+    async def test_long_tool_dispatched_in_agent_mode(self, patched_llm):
+        """Agent 模式下 make_app 走后台派发，LLM 立即回复派发确认"""
+        tm = MagicMock()
+        tm.channel = None
+        tm.call_tool = AsyncMock(return_value="应用已安装")
+        tm.get_all_tools_schema.return_value = [
+            {"type": "function", "function": {"name": "make_app"}}]
+        gw = OpenAILLMGateway(config={"api_key": "k"}, tool_manager=tm)
+        gw.agent_mode = True
+
+        round1 = [FakeChunk(FakeDelta(content="",
+                                      tool_calls=[FakeDeltaToolCall(index=0, id="t1",
+                                                                    name="make_app",
+                                                                    arguments='{"name":"大鱼吃小鱼"}')]))]
+        round2 = [FakeChunk(FakeDelta(content="已交给 Lua 应用 Agent，完成后叫你"))]
+        patched_llm["client"].chat.completions.create.side_effect = [
+            FakeStreamResponse(round1), FakeStreamResponse(round2),
+        ]
+        results = []
+        async for chunk in gw.stream_chat([{"role": "user", "content": "做个大鱼吃小鱼"}]):
+            results.append(chunk)
+        joined = "".join(results)
+        assert "已交给 Lua 应用 Agent" in joined
+        # 同步 call_tool 不应被调用（任务已转后台）
+        tm.call_tool.assert_not_awaited()
+
+    async def test_long_tool_sync_when_agent_mode_off(self, patched_llm):
+        """Agent 模式关闭时 make_app 仍走同步直调（历史行为不变）"""
+        tm = MagicMock()
+        tm.channel = None
+        tm.call_tool = AsyncMock(return_value="应用已安装")
+        tm.get_all_tools_schema.return_value = [
+            {"type": "function", "function": {"name": "make_app"}}]
+        gw = OpenAILLMGateway(config={"api_key": "k"}, tool_manager=tm)
+        assert gw.agent_mode is False
+
+        round1 = [FakeChunk(FakeDelta(content="",
+                                      tool_calls=[FakeDeltaToolCall(index=0, id="t1",
+                                                                    name="make_app",
+                                                                    arguments='{"name":"x"}')]))]
+        round2 = [FakeChunk(FakeDelta(content="做好了"))]
+        patched_llm["client"].chat.completions.create.side_effect = [
+            FakeStreamResponse(round1), FakeStreamResponse(round2),
+        ]
+        results = []
+        async for chunk in gw.stream_chat([{"role": "user", "content": "做个应用"}]):
+            results.append(chunk)
+        assert "做好了" in "".join(results)
+        tm.call_tool.assert_awaited_once()
+
+
 # ─── stream_chat 测试 ──────────────────────────────────────
 
 class TestStreamChat:
@@ -748,3 +875,44 @@ class TestCreateLLMGateway:
         gw = create_llm_gateway()
         assert isinstance(gw, OpenAILLMGateway)
         assert gw.api_key == "default-key"
+
+
+class TestGenerateExNoThinking:
+    """generate_ex：关思考 + 带回 finish_reason（后台代码生成的关键）"""
+
+    async def test_passes_thinking_disabled(self, patched_llm):
+        gw = OpenAILLMGateway(config={"api_key": "k"})
+        patched_llm["client"].chat.completions.create.return_value = \
+            FakeNonStreamResponse(content="code")
+        out = await gw.generate_ex([{"role": "user", "content": "hi"}],
+                                   no_thinking=True, max_tokens=32768)
+        kwargs = patched_llm["client"].chat.completions.create.await_args.kwargs
+        assert kwargs["extra_body"] == {"thinking": {"type": "disabled"}}
+        assert kwargs["max_tokens"] == 32768
+        assert out["content"] == "code"
+
+    async def test_no_thinking_off_by_default(self, patched_llm):
+        gw = OpenAILLMGateway(config={"api_key": "k"})
+        patched_llm["client"].chat.completions.create.return_value = \
+            FakeNonStreamResponse(content="ok")
+        await gw.generate_ex([{"role": "user", "content": "hi"}])
+        kwargs = patched_llm["client"].chat.completions.create.await_args.kwargs
+        assert "extra_body" not in kwargs
+
+    async def test_falls_back_when_server_rejects_thinking(self, patched_llm):
+        """不认 thinking 参数的兼容服务：自动降级并记住，第二次请求不再带"""
+        gw = OpenAILLMGateway(config={"api_key": "k"})
+        create = patched_llm["client"].chat.completions.create
+
+        class _BadRequest(Exception):
+            status_code = 400
+
+        create.side_effect = [
+            _BadRequest("Unsupported parameter: 'thinking' is not supported with this model."),
+            FakeNonStreamResponse(content="ok"),
+        ]
+        out = await gw.generate_ex([{"role": "user", "content": "hi"}], no_thinking=True)
+        assert out["content"] == "ok"
+        assert gw._no_thinking_unsupported is True
+        # 第二次调用已经没有 extra_body
+        assert "extra_body" not in create.await_args.kwargs

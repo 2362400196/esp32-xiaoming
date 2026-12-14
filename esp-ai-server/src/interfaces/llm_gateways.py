@@ -14,6 +14,11 @@ from src.infrastructure.monitoring import (
 )
 from src.use_cases.tools_system import StopPipeline
 from src.use_cases.pipeline import llm_stream_error_token
+from src.use_cases.agent_tasks import (
+    is_agent_dispatch_key,
+    dispatch_long_task,
+    rewrite_tool_schemas_for_agent,
+)
 
 logger = get_logger(__name__)
 
@@ -33,13 +38,28 @@ LLM_MAX_RETRIES = 3
 LLM_RETRY_DELAY = 1.5
 # 单次请求超时：流式对话最长也要在 2 分钟内判定失败（SDK 默认 600s 太长，会拖死会话）
 LLM_REQUEST_TIMEOUT = 120.0
-
 SEP = "=" * 50
 THIN_SEP = "-" * 50
 
 
-class OpenAILLMGateway:
+def _is_unsupported_param(exc: Exception, param: str) -> bool:
+    """判断异常是不是“服务端不认这个请求参数��（400 unsupported parameter）。
 
+    有些 OpenAI 兼容实现（自建网关、非 DeepSeek 官方端点）不认 extra_body 里的
+    thinking 字段，会回 400 "Unsupported parameter" / "unexpected keyword"。
+    这类错误只能降级，不能重试。
+    """
+    status = getattr(exc, "status_code", None) or getattr(exc, "status", None)
+    text = str(exc).lower()
+    if param.lower() not in text:
+        return False
+    if status == 400:
+        return True
+    return any(k in text for k in ("unsupported", "unexpected", "unknown",
+                                   "invalid", "extra", "not support"))
+
+
+class OpenAILLMGateway:
     def __init__(self, config=None, tool_manager=None):
         self.tool_manager = tool_manager
         settings = get_settings()
@@ -51,17 +71,35 @@ class OpenAILLMGateway:
         self.temperature = (config or {}).get("temperature", 0.7)
         self.max_tokens = (config or {}).get("max_tokens", 2000)
 
+        # Agent 模式（阶段 0）：设备级开关，优先级 设备配置 > 服务端默认（默认关）。
+        # 会话网关由 setup.py 传入设备配置里的 agent_mode（None=未设置）；
+        # 关闭时工具预筛与轮数上限与历史版本完全一致。
+        _device_agent_mode = (config or {}).get("agent_mode")
+        if _device_agent_mode is not None:
+            self.agent_mode = str(_device_agent_mode).strip().lower() in ("1", "true", "on", "yes")
+        else:
+            self.agent_mode = bool(settings.llm.agent_mode)
+        try:
+            self.agent_max_tool_rounds = max(1, int(settings.llm.agent_max_tool_rounds))
+        except (TypeError, ValueError):
+            self.agent_max_tool_rounds = MAX_TOOL_ROUNDS
+
         # 进度心跳回调：pipeline 启动时挂进来，流式循环每收到一个 chunk 就调一次。
         # 工具调用参数的流式分片不产出文本，没有这个信号时 pipeline 只看得到"没音频"，
         # 长代码生成会被 30s 超时误杀。
         self._progress_hook = None
+
+        # 该 base_url 是否不认 "thinking" 参数（400 unsupported parameter）。
+        # 撞过一次就记住，之后直接不带，省一个来回。
+        self._no_thinking_unsupported = False
 
         self.client = None
         if self.api_key:
             self.client = AsyncOpenAI(
                 api_key=self.api_key,
                 base_url=self.base_url or None,
-                timeout=LLM_REQUEST_TIMEOUT,
+                # 后台代码生成需要长超时（大预算 + 思考），会话对话仍用默认 120s
+                timeout=float((config or {}).get("request_timeout") or LLM_REQUEST_TIMEOUT),
                 max_retries=0,  # 重试由 _retry 统一处理，避免 openai SDK 默认 2 次叠加
             )
 
@@ -91,6 +129,26 @@ class OpenAILLMGateway:
             except Exception as e:
                 logger.debug(f"[LLM] 关闭 AsyncOpenAI 客户端异常: {e}")
             self.client = None
+
+    def _effective_agent_mode(self) -> bool:
+        """当前生效的 Agent 模式（设备级开关，会话建立时确定）。
+
+        设备重新保存开关后，重连/下轮会话生效；改这里只为统一入口，
+        方便后续接入"保存后热更新当前会话"之类的增强。
+        """
+        return self.agent_mode
+
+    async def _execute_tool_or_dispatch(self, tool_name: str, func_args: dict):
+        """耗时任务派发判定（阶段 2/3）。
+
+        Agent 模式开启且命中 Agent 注册表（make_app/agent_<id> 等派发入口）
+        → 转后台执行，返回派发确认文本（作为 tool result 引导 LLM 立即
+        告知用户"已交给 XX，完成后叫你"）；其余返回 None 走同步直调。
+        Agent 模式关闭时永远返回 None，行为与历史版本完全一致。
+        """
+        if is_agent_dispatch_key(tool_name) and self._effective_agent_mode():
+            return await dispatch_long_task(self.tool_manager, tool_name, func_args)
+        return None
 
     def _resolve_config(self, user_config=None, device_id=None):
         api_key = self.api_key
@@ -170,12 +228,18 @@ class OpenAILLMGateway:
     def _get_relevant_tools_param(self, user_text: str = ""):
         """根据用户查询获取相关工具的 schema（工具检索降维）。
 
+        Agent 模式（agent_mode=True）下跳过预筛选：全量注册工具直接暴露给
+        LLM 自主决策——预筛是按字面匹配的，Agent 需要的是"先查后用"的多跳
+        组合能力（例：用户问天气→预筛命中天气工具，但 Agent 还要先调定位工具）。
         当 tool_manager 支持 get_relevant_tools_schema 时使用预筛选，
         否则回退到全部工具。
         """
         if not self.tool_manager:
             return None
-        if hasattr(self.tool_manager, "get_relevant_tools_schema"):
+        if self._effective_agent_mode():
+            # 全量直给 + 重型工具换轻量参数（代码生成移交后台 Agent）
+            schemas = rewrite_tool_schemas_for_agent(self.tool_manager.get_all_tools_schema())
+        elif hasattr(self.tool_manager, "get_relevant_tools_schema"):
             schemas = self.tool_manager.get_relevant_tools_schema(user_text)
         else:
             schemas = self.tool_manager.get_all_tools_schema()
@@ -234,7 +298,9 @@ class OpenAILLMGateway:
             round_num = 0
             failed_tool_calls: set = set()
 
-            while round_num < MAX_TOOL_ROUNDS:
+            _eff_agent = self._effective_agent_mode()
+            _max_rounds = self.agent_max_tool_rounds if _eff_agent else MAX_TOOL_ROUNDS
+            while round_num < _max_rounds:
                 round_num += 1
                 is_first = round_num == 1
 
@@ -284,6 +350,11 @@ class OpenAILLMGateway:
                                 for _tc in delta.tool_calls:
                                     _fn = getattr(getattr(_tc, "function", None), "name", None)
                                     _hint = _SLOW_TOOL_HINTS.get(_fn) if _fn else None
+                                    # Agent 模式下派发键秒回（后台执行 + 模型马上说明已交给谁），
+                                    # 再提前插一句"我马上给你做"只会重复
+                                    if _hint and self._effective_agent_mode() \
+                                            and is_agent_dispatch_key(_fn):
+                                        _hint = None
                                     if _hint:
                                         _early_hint_sent = True
                                         if not full_text.strip():
@@ -381,6 +452,10 @@ class OpenAILLMGateway:
                     if not full_text.strip() and not _early_hint_sent:
                         for _tn in _tool_names:
                             _hint = _SLOW_TOOL_HINTS.get(_tn)
+                            # 同上：Agent 模式的派发键由派发确认话术收尾，不额外插过渡语
+                            if _hint and self._effective_agent_mode() \
+                                    and is_agent_dispatch_key(_tn):
+                                continue
                             if _hint:
                                 full_text += _hint
                                 yield _hint
@@ -400,6 +475,7 @@ class OpenAILLMGateway:
                         except Exception as _fb_err:
                             logger.debug(f"[OpenAI LLM] 发送工具调用反馈失败: {_fb_err}")
 
+                    _dispatched_in_round = False
                     for tc_data in raw_tool_calls.values():
                         try:
                             func_args = json.loads(tc_data["arguments"]) if tc_data["arguments"] else {}
@@ -416,7 +492,14 @@ class OpenAILLMGateway:
                             # 工具执行期间没有任何 chunk 进来，心跳要手动续上
                             self._tick()
                             try:
-                                tool_result = await self.tool_manager.call_tool(tc_data["function_name"], func_args)
+                                _dispatched = await self._execute_tool_or_dispatch(
+                                    tc_data["function_name"], func_args)
+                                if _dispatched is not None:
+                                    # 耗时任务已转后台，本轮立即回复派发确认
+                                    tool_result = _dispatched
+                                    _dispatched_in_round = True
+                                else:
+                                    tool_result = await self.tool_manager.call_tool(tc_data["function_name"], func_args)
                             except StopPipeline:
                                 logger.info("[OpenAI LLM] StopPipeline raised during tool call")
                                 yield "__STOP_PIPELINE__"
@@ -441,7 +524,11 @@ class OpenAILLMGateway:
                         )
 
                     # 所有工具执行完毕，清除客户端工具状态显示
-                    if self.tool_manager and self.tool_manager.channel:
+                    # （本轮有派发任务时不 clearing——后台 Agent 仍在跑，
+                    #   "执行中…" 屏显要保留到任务完成通知）
+                    if _dispatched_in_round:
+                        logger.info("[OpenAI LLM] 本轮含已派发的 Agent 任务，保留工具状态屏显")
+                    elif self.tool_manager and self.tool_manager.channel:
                         try:
                             await self.tool_manager.channel.send_json({
                                 "type": "instruct",
@@ -536,6 +623,7 @@ class OpenAILLMGateway:
                         assistant_msg["reasoning_content"] = reasoning_content
                     messages.append(assistant_msg)
 
+                    _dispatched_in_round = False
                     for tc_data in raw_tool_calls.values():
                         try:
                             func_args = json.loads(tc_data["arguments"]) if tc_data["arguments"] else {}
@@ -550,7 +638,13 @@ class OpenAILLMGateway:
                             tool_result = "This operation was already attempted but the service is unavailable, please inform the user that this operation cannot be completed and do not try calling this tool again"
                         elif self.tool_manager:
                             try:
-                                tool_result = await self.tool_manager.call_tool(tc_data["function_name"], func_args)
+                                _dispatched = await self._execute_tool_or_dispatch(
+                                    tc_data["function_name"], func_args)
+                                if _dispatched is not None:
+                                    tool_result = _dispatched
+                                    _dispatched_in_round = True
+                                else:
+                                    tool_result = await self.tool_manager.call_tool(tc_data["function_name"], func_args)
                             except StopPipeline:
                                 logger.info("[OpenAI LLM] StopPipeline raised during tool call (streaming)")
                                 yield "__STOP_PIPELINE__"
@@ -574,7 +668,10 @@ class OpenAILLMGateway:
                         )
 
                     # 所有工具执行完毕，清除客户端工具状态显示
-                    if self.tool_manager and self.tool_manager.channel:
+                    # （本轮有派发任务时不 clearing——后台 Agent 仍在跑）
+                    if _dispatched_in_round:
+                        logger.info("[OpenAI LLM] 本轮含已派发的 Agent 任务，保留工具状态屏显")
+                    elif self.tool_manager and self.tool_manager.channel:
                         try:
                             await self.tool_manager.channel.send_json({
                                 "type": "instruct",
@@ -774,7 +871,9 @@ class OpenAILLMGateway:
         # 工具检索：根据用户查询预筛选相关工具
         _relevant_tools = self._get_relevant_tools_param(text)
 
-        for round_num in range(MAX_TOOL_ROUNDS):
+        _eff_agent = self._effective_agent_mode()
+        _max_rounds = self.agent_max_tool_rounds if _eff_agent else MAX_TOOL_ROUNDS
+        for round_num in range(_max_rounds):
             try:
                 kwargs = self._build_kwargs(messages, stream=False, model=model, tools_param=_relevant_tools)
                 logger.info(f"{SEP}")
@@ -838,13 +937,29 @@ class OpenAILLMGateway:
 
         yield "Maximum tool call rounds reached, please simplify your request."
 
-    async def generate(self, messages, **kwargs):
+    async def generate_ex(self, messages, **kwargs) -> dict:
+        """非流式生成，顺便把"为什么空"的原因带回来。
+
+        返回 ``{"content", "finish_reason", "reasoning_tokens"}``。
+
+        为什么需要 finish_reason：思考型模型（deepseek-v4-flash 这类）的
+        reasoning 和 content 共用 max_tokens。实测（2026-12-13 15:20，推箱子）：
+        max_tokens=16384 → 思考吃满 16384 tokens，55.6 秒后 content 为空、
+        finish_reason=length。后台代码生成只看到"生成内容为空"，于是把
+        "上一版代码没过校验"拿去循环修复——修的是不存在的代码，4 轮 220 秒
+        什么也得不到。
+
+        no_thinking=True：请求关闭思考模式（extra_body.thinking.type=disabled）。
+        同一需求关掉思考后 9.1 秒出 10508 字且通过校验（88 秒 → 9 秒）。
+        不支持的 OpenAI 兼容服务会回 400，这里自动降级成不带该参数重试一次。
+        """
         user_config = kwargs.get("user_config")
         device_id = kwargs.get("device_id")
         client, model, system_prompt = self._resolve_config(user_config, device_id)
 
         if not client:
-            return "LLM not configured - this is a mock response"
+            return {"content": "LLM not configured - this is a mock response",
+                    "finish_reason": None, "reasoning_tokens": None}
 
         api_messages = (
             [{"role": "system", "content": system_prompt}] + messages
@@ -852,17 +967,58 @@ class OpenAILLMGateway:
             else messages
         )
 
-        async def _call():
-            return await client.chat.completions.create(
-                model=model,
-                messages=api_messages,
-                stream=False,
-                temperature=kwargs.get("temperature", self.temperature),
-                max_tokens=kwargs.get("max_tokens", self.max_tokens),
-            )
+        create_kwargs = dict(
+            model=model,
+            messages=api_messages,
+            stream=False,
+            temperature=kwargs.get("temperature", self.temperature),
+            max_tokens=kwargs.get("max_tokens", self.max_tokens),
+        )
 
-        response = await self._retry(_call)
-        return response.choices[0].message.content
+        # 想关思考就先后带一次 thinking 参数；不支持则降级重试
+        attempts: list = []
+        if kwargs.get("no_thinking") and not self._no_thinking_unsupported:
+            attempts.append({"thinking": {"type": "disabled"}})
+        attempts.append(None)
+
+        response, last_exc = None, None
+        for extra in attempts:
+            call_kwargs = dict(create_kwargs)
+            if extra:
+                call_kwargs["extra_body"] = extra
+            try:
+                response = await self._retry(
+                    lambda kw=call_kwargs: client.chat.completions.create(**kw)
+                )
+                break
+            except Exception as e:
+                if extra is not None and _is_unsupported_param(e, "thinking"):
+                    self._no_thinking_unsupported = True
+                    logger.info(f"[LLM] {model} 不支持 thinking 参数，降级为默认模式（已记住）")
+                    last_exc = e
+                    continue
+                raise
+        if response is None:
+            raise last_exc  # type: ignore[misc]
+
+        choice = response.choices[0]
+        content = choice.message.content or ""
+        reasoning_tokens = None
+        try:
+            reasoning_tokens = getattr(response.usage.completion_tokens_details,
+                                       "reasoning_tokens", None)
+        except Exception:
+            pass
+        return {
+            "content": content,
+            # 兼容缺字段的兼容服务和测试桩：没 finish_reason 就当正常结束
+            "finish_reason": getattr(choice, "finish_reason", None),
+            "reasoning_tokens": reasoning_tokens,
+        }
+
+    async def generate(self, messages, **kwargs):
+        """非流式生成，只要文本（generate_ex 的薄封装，保持旧接口）。"""
+        return (await self.generate_ex(messages, **kwargs))["content"]
 
     async def generate_stream(self, messages, **kwargs):
         user_config = kwargs.get("user_config")

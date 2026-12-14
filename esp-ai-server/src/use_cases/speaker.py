@@ -32,7 +32,8 @@ class Speaker:
         # 后台任务引用（防止被 GC 回收导致协程中途取消且无告警）
         self._bg_tasks: set = set()
 
-    async def _speak_core(self, channel, fsm, text, user_config=None, device_id=None, need_wakeup=False):
+    async def _speak_core(self, channel, fsm, text, user_config=None, device_id=None,
+                          need_wakeup=False, session=None, confirm_playback=False):
         if not channel or not channel.connected:
             logger.warning("[Speak] 设备通道未连接")
             return False
@@ -74,6 +75,15 @@ class Speaker:
                 logger.error("[Speak] TTS 合成未产生任何音频数据，跳过播放")
                 return False
 
+            # 播报确认：设备收到结束帧（status=03）后会回 client_out_audio_over，
+            # 那才是“真的播完了”。现场事故（2026-12-13 06:58，五子棋任务）：
+            # session_end 后仅 0.17s 就推播报，设备正在关麦/停喇叭/重启唤醒检测，
+            # 只播出前几个字就断了，且完全不回 over——服务端却记“播报成功”。
+            # 这里用 over 做确认，确认不到就返回 False，由调用方重试。
+            if confirm_playback and session is not None:
+                session.tts_playback_done.clear()
+                session._pending_out_audio_over = True
+
             # TTS 成功，再发送消息到设备播放
             if need_wakeup:
                 await channel.send_json({"type": "session_start", "session_id": SID_CONNECTED})
@@ -97,6 +107,9 @@ class Speaker:
             await asyncio.sleep(0.1)
             await channel.send_json({"type": "session_status", "status": "tts_real_end"})
 
+            if confirm_playback and session is not None:
+                return await self._await_playback_done(session, fsm, text)
+
             logger.info(f"[Speak] 已完成: {text[:30]}...")
             return True
 
@@ -112,6 +125,27 @@ class Speaker:
         finally:
             # 确保异常路径下 TTS 资源也被释放
             await close_route(route)
+
+    async def _await_playback_done(self, session, fsm, text: str) -> bool:
+        """等设备回 client_out_audio_over（真播完）。超时未回 = 音频被设备丢了。
+
+        超时按文本长度估：中文约 4.5 字/秒，再加固定余量，宁宽不紧——
+        太早判失真失败会重复播报。
+        """
+        timeout = 10.0 + len(text) * 0.35
+        try:
+            await asyncio.wait_for(session.tts_playback_done.wait(), timeout=timeout)
+            ok = True
+        except asyncio.TimeoutError:
+            ok = False
+            logger.warning(f"[Speak] 播报未收到播放完成确认（{timeout:.0f}s），"
+                           f"设备可能丢弃了音频: {text[:30]}...")
+        finally:
+            session._pending_out_audio_over = False
+            if fsm:
+                # 回到空闲：否则后续任务通知等「设备空闲」会一直等到超时
+                await fsm.set(SessionState.IDLE)
+        return ok
 
     def _resolve_device(self, device_id: str):
         return self._registry.get_by_mac(device_id) or self._registry.get(device_id)
@@ -131,7 +165,8 @@ class Speaker:
             need_wakeup=need_wakeup,
         )
 
-    async def speak_direct(self, channel, session, fsm, text, user_config=None, need_wakeup=False):
+    async def speak_direct(self, channel, session, fsm, text, user_config=None,
+                           need_wakeup=False, confirm_playback=False):
         # 插件走老接口 speak_direct 时拿不到 user_config，TTS 路由会因缺
         # api_key 等设备级凭据而合成失败（实测 17:11 TTS Plugin 报 api_key 未配置）。
         # 按 channel 反查注册表补齐设备配置。
@@ -145,6 +180,10 @@ class Speaker:
             text,
             user_config=user_config,
             need_wakeup=need_wakeup,
+            session=session,
+            # 默认不确认，保持插件调用方的旧时序；需要“真的播完了”的
+            # 调用方（如后台任务完成通知）自己传 True
+            confirm_playback=confirm_playback,
         )
 
     async def speak_all(self, text, user_config=None, need_wakeup=False):

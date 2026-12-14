@@ -62,6 +62,13 @@ _APP_ID_RE = re.compile(r"^[a-z0-9_]{1,32}$")
 # 合法分类
 APP_CATEGORIES = {"game", "tool", "reader", "other"}
 
+# 脚本形态：
+#   app    — 带界面的应用（默认）：有 lvgl 绘制/交互，进商店，装后在桌面出图标
+#   script — 无界面的能力脚本：只是执行动作（设音量/读 IP/组合指令），
+#            在商店里单独归到「能力」分组，更适合被 Agent / 语音调用
+# 只影响展示与归类，不影响安装链路（两类都能装到设备）。
+APP_KINDS = {"app", "script"}
+
 # 图标响应 Content-Type 白名单（拒绝 svg/html，防存储型 XSS）
 _ICON_MIME_TYPES = {
     ".png": "image/png",
@@ -193,6 +200,12 @@ def _icon_url(app_id: str, app_dir: Path, manifest: dict) -> str:
     return f"/api/v1/apps/{app_id}/icon"
 
 
+def _app_kind(manifest: dict) -> str:
+    """脚本形态（app/script）。缺省或非法值一律当 app，保持历史行为。"""
+    kind = str(manifest.get("kind") or "").strip().lower()
+    return kind if kind in APP_KINDS else "app"
+
+
 def _manifest_item(app_id: str, app_dir: Path, manifest: dict, meta: dict) -> dict:
     """公开商店列表项。"""
     _files, total = _dir_files(app_dir)
@@ -200,6 +213,7 @@ def _manifest_item(app_id: str, app_dir: Path, manifest: dict, meta: dict) -> di
         "id": app_id,
         "title": str(manifest.get("title") or app_id),
         "version": str(manifest.get("version") or ""),
+        "kind": _app_kind(manifest),
         "category": str(manifest.get("category") or "other"),
         "desc": str(manifest.get("desc") or ""),
         "author": str(manifest.get("author") or ""),
@@ -329,6 +343,10 @@ def _validate_manifest(manifest: dict, names: set[str]) -> str:
     category = str(manifest.get("category") or "").strip()
     if category not in APP_CATEGORIES:
         raise ValueError(f"manifest.category 非法: {category}（可选 game/tool/reader/other）")
+
+    kind = manifest.get("kind")
+    if kind is not None and str(kind).strip().lower() not in APP_KINDS:
+        raise ValueError(f"manifest.kind 非法: {kind}（可选 app/script）")
 
     entry_raw = str(manifest.get("entry") or "").strip()
     if not entry_raw:
@@ -462,6 +480,7 @@ async def admin_upload_app(
         app_id, published = _install_app_zip(data)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    _sync_script_tools()
     return {"id": app_id, "published": published}
 
 
@@ -489,7 +508,18 @@ async def admin_delete_app(app_id: str, _: object = Depends(require_admin)):
     app_dir = _require_app(app_id)
     shutil.rmtree(app_dir)
     logger.info(f"[AppStore] APP 已删除: id={app_id}")
+    _sync_script_tools()
     return {"id": app_id, "deleted": True}
+
+
+def _sync_script_tools() -> None:
+    """APP 增删后重建 Agent 可挂的脚本工具（失败不影响接口返回）。"""
+    try:
+        from src.use_cases.lua_scripts import reload_script_tools
+
+        reload_script_tools()
+    except Exception as e:  # pragma: no cover
+        logger.warning(f"[AppStore] 重建脚本工具失败: {e}")
 
 
 __all__ = [

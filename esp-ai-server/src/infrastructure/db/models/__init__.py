@@ -29,6 +29,7 @@ from src.infrastructure.db.models.marketplace import (
     MarketplaceSkillModel,
 )
 from src.infrastructure.db.models.lua_trigger import LuaTriggerModel
+from src.infrastructure.db.models.agent import AgentModel
 
 __all__ = [
     "UserModel",
@@ -53,4 +54,5 @@ __all__ = [
     "PluginReviewModel",
     "MarketplaceSkillModel",
     "LuaTriggerModel",
+    "AgentModel",
 ]

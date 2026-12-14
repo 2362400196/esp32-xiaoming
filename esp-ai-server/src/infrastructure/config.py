@@ -111,6 +111,19 @@ class LLMConfig(BaseModel):
         default=14.0, description="时间衰减半衰期（天）：越新的记忆排序加权越高，0 表示关闭"
     )
 
+    # ===== Agent 模式（阶段 0：总开关，默认关，关闭时工具链行为与历史版本完全一致）=====
+    agent_mode: bool = Field(
+        default=False,
+        description="Agent 模式总开关：开启后跳过工具文本预筛选，LLM 自主决策使用全部注册工具",
+    )
+    agent_max_tool_rounds: int = Field(
+        default=10, description="Agent 模式工具循环轮数上限（关闭 agent_mode 时使用内置 MAX_TOOL_ROUNDS）"
+    )
+    agent_progress_feedback_seconds: float = Field(
+        default=1.5,
+        description="工具执行超过该时长后向设备播报过渡语（秒），0 表示关闭执行期语音反馈",
+    )
+
 
 class TTSConfig(BaseModel):
     provider: str = Field(default="volcengine")

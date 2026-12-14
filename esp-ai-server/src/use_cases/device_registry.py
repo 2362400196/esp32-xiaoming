@@ -108,6 +108,8 @@ class DeviceRegistry:
                 "last_ota_url": "",
                 "pending_wifi_config": None,
                 "pending_instruct": None,
+                # 设备握手上报的指令清单（含等级/资源），为空表示用内置兜底清单
+                "device_commands": None,
                 "register_time": time.time(),
             }
             if mac:
@@ -300,6 +302,32 @@ class DeviceRegistry:
             if progress >= 100:
                 device["ota_updating"] = False
             logger.debug(f"[OTA] 设备 {device_id} 升级进度: {progress}%")
+
+    def set_device_commands(self, device_id: str, commands: list) -> None:
+        """存设备握手上报的指令清单。
+
+        设备上报的是精简条目 {"id","lv","param","res","desc"}；这里只存不解析，
+        解析交给 use_cases.device_capabilities，避免把格式知识塞进注册表。
+        注意 param（参数形态 0/1/2/3）必须原样留着——服务端下发指令时靠它
+        决定 data 怎么编码，丢了就只能退回「参数个数」启发式（已知会猜错）。
+        """
+        device = self.resolve(device_id)
+        if not device:
+            logger.warning(f"[DeviceRegistry] 收到未注册设备的指令清单: {device_id}")
+            return
+        valid = [c for c in (commands or []) if isinstance(c, dict) and c.get("id")]
+        device["device_commands"] = valid
+        logger.info(
+            f"[DeviceRegistry] 设备 {device_id} 上报指令清单: {len(valid)} 条"
+            + ("" if valid else "（空，将用内置兜底）")
+        )
+
+    def get_device_commands(self, device_id: str) -> list | None:
+        """取设备上报的清单；未上报返回 None（调用方回退内置兜底）。"""
+        device = self.resolve(device_id)
+        if not device:
+            return None
+        return device.get("device_commands") or None
 
     def set_ota_updating(self, device_id: str, updating: bool):
         device = self.resolve(device_id)

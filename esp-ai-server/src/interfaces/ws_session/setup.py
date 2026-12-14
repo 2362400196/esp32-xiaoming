@@ -303,6 +303,8 @@ class SetupMixin:
                     "base_url": _llm_creds.get("base_url") or "",
                     "model": _llm_creds.get("model") or "",
                     "system_prompt": user_config.llm_system_prompt or "",
+                    # Agent 模式为设备级开关：None=未设置（运行时回退服务端默认）
+                    "agent_mode": getattr(user_config, "agent_mode", None),
                 })
             else:
                 llm_plugin_config.update({
@@ -310,6 +312,7 @@ class SetupMixin:
                     "base_url": settings.llm.base_url,
                     "model": settings.llm.model,
                     "system_prompt": settings.llm.system_prompt,
+                    "agent_mode": getattr(user_config, "agent_mode", None) if user_config else None,
                 })
             llm_processor = create_plugin_llm_gateway(
                 config=llm_plugin_config,
@@ -324,6 +327,8 @@ class SetupMixin:
                         "base_url": _llm_creds.get("base_url") or "",
                         "model": _llm_creds.get("model") or "",
                         "system_prompt": user_config.llm_system_prompt or "",
+                        # Agent 模式为设备级开关：None=未设置（网关回退服务端默认）
+                        "agent_mode": getattr(user_config, "agent_mode", None),
                     }
                     logger.info(f"[WS] LLM using user_config: api_key={'***' + llm_config['api_key'][-4:] if llm_config['api_key'] else 'EMPTY'}, model={llm_config['model']}")
                 else:
@@ -332,6 +337,7 @@ class SetupMixin:
                         "base_url": settings.llm.base_url,
                         "model": settings.llm.model,
                         "system_prompt": settings.llm.system_prompt,
+                        "agent_mode": getattr(user_config, "agent_mode", None) if user_config else None,
                     }
                     logger.info(f"[WS] LLM using global settings: api_key={'***' + llm_config['api_key'][-4:] if llm_config['api_key'] else 'EMPTY'}")
                 llm_processor = create_llm_gateway(config=llm_config, tool_manager=tool_mgr)

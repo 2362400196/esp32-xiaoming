@@ -132,9 +132,20 @@ class _AuditVisitor(ast.NodeVisitor):
         # SDK 通道豁免（运行时守卫负责按权限拦截）
         if leaf in _SDK_FUNCTIONS:
             return
-        # 危险属性前缀匹配
+        # 危险属性前缀匹配。
+        #
+        # 不带点的短名（compile/eval/exec）必须按"完整段"匹配，不能用
+        # startswith：早先写成 startswith(prefix)，`compile_svg()` 的完整名
+        # 以 "compile" 开头，于是被判成使用了 exec 能力，插件直接被拒绝加载
+        # （picture_book 踩过：函数名里带 compile 就装不上，而源码里一个
+        # exec 都没有）。带点的路径仍然用 startswith，这样 os.execvp 能被
+        # "os.exec" 抓到 —— 那是真的危险调用，不能放过。
         for prefix, perm in _DANGEROUS_ATTRS.items():
-            if full.startswith(prefix) or full == prefix:
+            if "." in prefix:
+                hit = full.startswith(prefix) or full == prefix
+            else:
+                hit = (full == prefix) or full.startswith(prefix + ".")
+            if hit:
                 self.used.add(perm)
                 break
         # 裸函数名匹配

@@ -83,6 +83,10 @@ class DeviceModel(Base, TimestampMixin):
     plugin_configs: Mapped[dict] = mapped_column(JSON, default=dict)
     # 设备屏幕能力（None = 未知，回退固件上报/默认有屏）
     has_display: Mapped[bool | None] = mapped_column(Boolean, nullable=True, default=None)
+    # 设备硬件档案（DIY 板因人而异）：{"screen":"240x240","keys":"A/B/长按","extra":"..."}
+    hw_profile: Mapped[dict] = mapped_column(JSON, default=dict)
+    # Agent 模式开关（设备级，"1"/"0"/None；None = 未设置，回退服务端默认）
+    agent_mode: Mapped[str | None] = mapped_column(String(8), nullable=True, default=None)
 
     # 技能列表
     skills: Mapped[list] = mapped_column(JSON, default=list)
