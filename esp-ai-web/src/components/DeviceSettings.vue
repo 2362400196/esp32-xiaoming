@@ -463,32 +463,6 @@
           <div class="block">
             <div class="toggle-row">
               <div class="toggle-label">
-                <p class="toggle-title">屏保</p>
-                <p class="toggle-sub">待机后自动显示时钟屏保，点击 toggle 刷新</p>
-              </div>
-              <button class="ios-toggle" :class="{ on: screensaverEnabled }" @click="toggleScreensaver">
-                <span class="knob"></span>
-              </button>
-            </div>
-          </div>
-
-          <div class="block" v-if="screensaverEnabled">
-            <p class="block-label">屏保超时（秒）</p>
-            <div class="input-wrap" style="display:flex;align-items:center;gap:10px;">
-              <input class="input" type="number" min="5" max="600"
-                v-model.number="screensaverTimeout" placeholder="30" style="flex:1;" />
-              <span class="form-tip" style="margin:0;white-space:nowrap;">{{ screensaverTimeout || 30 }} 秒无操作后进入屏保</span>
-            </div>
-            <div style="margin-top:10px;">
-              <button class="btn-ghost" @click="saveScreensaver">应用屏保设置</button>
-            </div>
-          </div>
-
-          <div class="block-divider"></div>
-
-          <div class="block">
-            <div class="toggle-row">
-              <div class="toggle-label">
                 <p class="toggle-title">省电模式</p>
                 <p class="toggle-sub">待机后先变暗，再自动灭屏；唤醒时立即恢复原亮度</p>
               </div>
@@ -631,8 +605,6 @@ const ttsModel = ref('seed-tts-2.0')
 const cloneVoices = ref([])
 const cloneVoiceError = ref('')
 const robotMode = ref(false)
-const screensaverEnabled = ref(true)
-const screensaverTimeout = ref(30)
 // 硬件档案（设备级，DIY 板因人而异，AI 生成应用时注入写法指南）
 const hwScreen = ref('')
 const hwKeys = ref('')
@@ -871,8 +843,6 @@ async function load() {
     customPrompt.value = !!form.value.llm_system_prompt
     memoryOn.value = cfg.llm?.memory_enabled === true || cfg.llm?.memory_enabled === undefined
     robotMode.value = cfg.robot_mode === 'true' || cfg.robot_mode === true
-    screensaverEnabled.value = cfg.screensaver_enabled === undefined || cfg.screensaver_enabled === 'true' || cfg.screensaver_enabled === true
-    screensaverTimeout.value = cfg.screensaver_timeout ? parseInt(cfg.screensaver_timeout) : 30
     // 硬件档案
     const hw = cfg.hw_profile || {}
     hwScreen.value = hw.screen || ''
@@ -938,36 +908,6 @@ async function toggleRobotMode() {
     emit('toast', '设置失败: ' + (res.data?.message || res.data?.detail || ''))
   } else {
     emit('toast', enabled ? '机器人模式已开启' : '机器人模式已关闭')
-  }
-}
-
-async function toggleScreensaver() {
-  const mac = props.device?.mac
-  if (!mac) return
-  const enabled = !screensaverEnabled.value
-  screensaverEnabled.value = enabled
-  const res = await api.setDisplayConfig(mac, { screensaver_enabled: enabled })
-  if (res.status !== 200 || res.data?.code !== 0) {
-    screensaverEnabled.value = !enabled
-    emit('toast', '设置失败: ' + (res.data?.message || res.data?.detail || ''))
-  } else {
-    emit('toast', enabled ? '屏保已开启' : '屏保已关闭')
-  }
-}
-
-async function saveScreensaver() {
-  const mac = props.device?.mac
-  if (!mac) return
-  const timeout = Math.max(5, Math.min(600, screensaverTimeout.value || 30))
-  screensaverTimeout.value = timeout
-  const res = await api.setDisplayConfig(mac, {
-    screensaver_enabled: screensaverEnabled.value,
-    screensaver_timeout: timeout,
-  })
-  if (res.status !== 200 || res.data?.code !== 0) {
-    emit('toast', '设置失败: ' + (res.data?.message || res.data?.detail || ''))
-  } else {
-    emit('toast', '屏保超时已设为 ' + timeout + ' 秒')
   }
 }
 
