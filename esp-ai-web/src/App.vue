@@ -27,7 +27,7 @@
           <LuaTriggerView v-else-if="tab === 'automation'" :key="'automation'" :current-device="currentDevice"
             :devices="devices"
             @toast="toast" @select-device="selectDevice" />
-          <AgentView v-else-if="tab === 'agents' && isAdmin" :key="'agents'" @toast="toast" />
+          <AgentView v-else-if="tab === 'agents'" :key="'agents'" @toast="toast" />
 
           <EmotionView v-else-if="tab === 'emotion'" :key="'emotion'" :current-device="currentDevice"
             :devices="devices"
@@ -150,9 +150,8 @@ const navItems = ref([
   { id: 'tool', label: '工具' },
 ])
 
-// Agent 页全服共享配置，仅管理员可见（后端路由同样 require_admin）
-const visibleNavItems = computed(() =>
-  isAdmin.value ? navItems.value : navItems.value.filter(i => i.id !== 'agents'))
+// Agent 页全服共享配置，所有登录用户可见
+const visibleNavItems = computed(() => navItems.value)
 
 function syncAdminNav() {
   // 管理入口已移至头像下拉菜单，无需操作导航栏
@@ -212,8 +211,6 @@ const musicConfigured = computed(() => {
 })
 
 function switchTab(t) {
-  // Agent 页仅管理员（后端 require_admin）；非管理员手推到该 tab 时退回设备页
-  if (t === 'agents' && !isAdmin.value) t = 'devices'
   if (t !== 'developer') {
     clearTimeout(editorCloseTimer)
     editorOpen.value = false

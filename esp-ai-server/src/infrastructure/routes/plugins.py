@@ -13,7 +13,7 @@ from src.infrastructure.db.models.user import UserModel
 from src.infrastructure.db.session import get_session_ctx
 
 from src.infrastructure.logging import get_logger
-from src.infrastructure.security_jwt import get_current_user, get_current_user_optional, require_admin
+from src.infrastructure.security_jwt import get_current_user, get_current_user_optional
 from src.infrastructure.routes._deps import check_device_owner as _check_device_owner
 
 logger = get_logger(__name__)
@@ -27,7 +27,7 @@ class DevicePluginsRequest(BaseModel):
 
 
 @router.post("/api/v1/plugins/reload")
-async def reload_plugins(request: Request, _admin=Depends(require_admin)):
+async def reload_plugins(request: Request, _user=Depends(get_current_user)):
     """热加载全部插件：卸载旧工具 → 重新加载（改插件代码后调用，无需重启服务器）。
     管理员专属（影响所有设备的工具列表）。
     用法: curl -X POST http://<server>:8088/api/v1/plugins/reload"""
@@ -372,7 +372,7 @@ def _invalidate_tool_schema_cache(request: Request) -> None:
 
 
 @router.get("/api/v1/plugins/installed")
-async def list_installed_plugins(_admin=Depends(require_admin)):
+async def list_installed_plugins(_user=Depends(get_current_user)):
     """列出所有已安装插件（含版本、来源、工具列表）。
 
     扫描 data/plugins/installed/ 目录，读取每个插件的 manifest.json。
@@ -406,7 +406,7 @@ async def list_installed_plugins(_admin=Depends(require_admin)):
 
 
 @router.get("/api/v1/plugins/updates")
-async def check_plugin_updates(_admin=Depends(require_admin)):
+async def check_plugin_updates(_user=Depends(get_current_user)):
     """检查所有已安装插件是否有可更新的新版本。
 
     向市场 API 查询每个已安装插件的最新版本，与本地版本比较。
@@ -422,7 +422,7 @@ async def check_plugin_updates(_admin=Depends(require_admin)):
 async def install_plugin(
     request: Request,
     file: UploadFile = File(..., description="插件 zip 包"),
-    _admin=Depends(require_admin),
+    _user=Depends(get_current_user),
 ):
     """从上传的 zip 包安装插件。
 
@@ -480,7 +480,7 @@ async def install_plugin(
 
 
 @router.delete("/api/v1/plugins/{name}")
-async def uninstall_plugin(name: str, request: Request, _admin=Depends(require_admin)):
+async def uninstall_plugin(name: str, request: Request, _user=Depends(get_current_user)):
     """卸载插件。
 
     流程：
@@ -504,7 +504,7 @@ async def uninstall_plugin(name: str, request: Request, _admin=Depends(require_a
 
 @router.post("/api/v1/plugins/{name}/update")
 async def update_plugin(
-    name: str, request: Request, _admin=Depends(require_admin)
+    name: str, request: Request, _user=Depends(get_current_user)
 ):
     """更新插件到最新版本。
 
@@ -530,7 +530,7 @@ class PluginCodeReq(BaseModel):
 
 
 @router.get("/api/v1/plugins/{name}/source")
-async def get_local_plugin_source(name: str, _admin=Depends(require_admin)):
+async def get_local_plugin_source(name: str, _user=Depends(get_current_user)):
     """获取本地插件的源码（所有文本文件，含 plugin.py 和 manifest.json）。"""
     from src.infrastructure.plugin_loader import _resolve_plugin_dir
 
@@ -586,7 +586,7 @@ async def update_local_plugin_source(
     name: str,
     body: PluginCodeReq,
     request: Request,
-    _admin=Depends(require_admin),
+    _user=Depends(get_current_user),
 ):
     """更新本地插件的源码（plugin.py / manifest.json / 任意文本文件）并热重载。
 
@@ -653,7 +653,7 @@ class CreateLocalPluginReq(BaseModel):
 async def create_local_plugin(
     body: CreateLocalPluginReq,
     request: Request,
-    _admin=Depends(require_admin),
+    _user=Depends(get_current_user),
 ):
     """从代码直接创建本地插件（无需上传 zip，不上架市场）。
 
@@ -747,7 +747,7 @@ async def get_plugin_logs(
         ge=0,
         description="只返回游标之后的日志。前端首次拉取时不传，用返回的 seq 做基线，之后每次传基线即可只拿「本次窗口」的新日志",
     ),
-    _admin=Depends(require_admin),
+    _user=Depends(get_current_user),
 ):
     """查询插件运行日志（加载错误、工具异常、SDK 错误、开发者自定义日志）。
 
@@ -765,7 +765,7 @@ async def get_plugin_logs(
 
 
 @router.delete("/api/v1/plugins/{name}/logs")
-async def clear_plugin_logs(name: str, _admin=Depends(require_admin)):
+async def clear_plugin_logs(name: str, _user=Depends(get_current_user)):
     """清空插件日志。"""
     from src.infrastructure.plugin_log_store import clear_logs
     count = clear_logs(name)

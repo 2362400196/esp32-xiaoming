@@ -1,6 +1,6 @@
 """Agent 管理 API（管理后台 · 导航页）
 
-管理派发 Agent 的增删改查与启停。**仅管理员可操作（require_admin）**：
+管理派发 Agent 的增删改查与启停。**所有登录用户可操作（全服共享配置）**：
 agents 表是全服共享的（无 user_id），条目直接影响**所有设备**的派发路由，
 且 prompt 字段会并入后台 system prompt——任何登录用户可写就等于开了一个
 跨用户的 prompt 注入面。
@@ -32,7 +32,7 @@ from src.infrastructure.db.models.agent import (
 from src.infrastructure.db.models.user import UserModel
 from src.infrastructure.db.session import get_session_ctx
 from src.infrastructure.logging import get_logger
-from src.infrastructure.security_jwt import require_admin
+from src.infrastructure.security_jwt import get_current_user
 from src.use_cases.agent_registry import (
     AGENT_TOOL_CATALOG,
     catalog_tool_names,
@@ -96,7 +96,7 @@ async def _refresh() -> None:
 
 
 @router.get("")
-async def list_agents(_: UserModel = Depends(require_admin)):
+async def list_agents(_: UserModel = Depends(get_current_user)):
     async with get_session_ctx() as session:
         rows = (await session.execute(select(AgentModel))).scalars().all()
     items = sorted([r.to_dict() for r in rows], key=lambda d: (d.get("sort") or 100, d.get("name") or ""))
@@ -106,7 +106,7 @@ async def list_agents(_: UserModel = Depends(require_admin)):
 
 
 @router.get("/catalog")
-async def tool_catalog(_: UserModel = Depends(require_admin)):
+async def tool_catalog(_: UserModel = Depends(get_current_user)):
     """通用 Agent 工具箱目录（按插件分组，前端渲染勾选器）"""
     return {"code": 0, "message": "ok", "data": {"tools": get_tool_catalog()}}
 
@@ -115,7 +115,7 @@ async def tool_catalog(_: UserModel = Depends(require_admin)):
 async def list_agent_tasks(
     device_id: str = "",
     limit: int = 20,
-    _: UserModel = Depends(require_admin),
+    _: UserModel = Depends(get_current_user),
 ):
     """最近的后台 Agent 任务（新任务在前，可按 device_id 过滤）。
 
@@ -154,7 +154,7 @@ async def list_agent_tasks(
 
 
 @router.post("")
-async def create_agent(req: AgentSaveRequest, _: UserModel = Depends(require_admin)):
+async def create_agent(req: AgentSaveRequest, _: UserModel = Depends(get_current_user)):
     if not req.description.strip():
         raise HTTPException(400, "能力描述不能为空（设备端 LLM 靠它决定派给谁）")
     req.validate_type()
@@ -183,7 +183,7 @@ async def create_agent(req: AgentSaveRequest, _: UserModel = Depends(require_adm
 
 
 @router.put("/{agent_id}")
-async def update_agent(agent_id: str, req: AgentSaveRequest, _: UserModel = Depends(require_admin)):
+async def update_agent(agent_id: str, req: AgentSaveRequest, _: UserModel = Depends(get_current_user)):
     async with get_session_ctx() as session:
         agent = await session.get(AgentModel, agent_id)
         if not agent:
@@ -216,7 +216,7 @@ async def update_agent(agent_id: str, req: AgentSaveRequest, _: UserModel = Depe
 
 
 @router.delete("/{agent_id}")
-async def delete_agent(agent_id: str, _: UserModel = Depends(require_admin)):
+async def delete_agent(agent_id: str, _: UserModel = Depends(get_current_user)):
     async with get_session_ctx() as session:
         agent = await session.get(AgentModel, agent_id)
         if not agent:
@@ -229,7 +229,7 @@ async def delete_agent(agent_id: str, _: UserModel = Depends(require_admin)):
 
 
 @router.post("/reset")
-async def reset_builtin_agents(_: UserModel = Depends(require_admin)):
+async def reset_builtin_agents(_: UserModel = Depends(get_current_user)):
     """恢复内置三 Agent：补种缺失的内置项（已存在的跳过，不覆盖用户改动）"""
     from src.infrastructure.db.models.agent import AgentModel as _A
     added = []
