@@ -782,6 +782,17 @@ async def _notify_done(task: AgentTask) -> None:
                     confirm_playback=True,
                 )
 
+        # 后台播报没有走正常 session_start/会话流程，设备播完后需要一条
+        # session_end 做完整收尾（恢复语音唤醒 WakeNet、清字幕/表情、回待机省电）；
+        # 否则设备停在「等待唤醒」但唤醒检测仍处于暂停态，看起来像卡死。
+        # 仅当设备当前确实是空闲态时补发，避免打断用户刚发起的新对话。
+        try:
+            _st = fsm.get() if fsm else None
+            if getattr(channel, "connected", False) and _st in (None, SessionState.IDLE, SessionState.TTS):
+                await channel.send_json({"type": "session_status", "status": "session_end"})
+        except Exception as e:
+            logger.debug(f"[AgentTask] 补发 session_end 失败: {e}")
+
         if ok:
             logger.info(f"[AgentTask] 任务 {task.task_id} 完成播报成功: {text[:40]}")
         else:

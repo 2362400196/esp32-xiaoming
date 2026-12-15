@@ -135,7 +135,13 @@ class Speaker:
         timeout = 10.0 + len(text) * 0.35
         try:
             await asyncio.wait_for(session.tts_playback_done.wait(), timeout=timeout)
-            ok = True
+            # 会话关闭/断线时 cleanup 也会 set 事件来释放等待者，但那不是
+            # 「设备播完了」——真正的播放完成握手会先在 over 处理器里把
+            # _pending_out_audio_over 清成 False。据此区分，避免断线时
+            # 误记「播报成功」掩盖设备未完成播放的问题。
+            ok = not getattr(session, "_pending_out_audio_over", False)
+            if not ok:
+                logger.warning(f"[Speak] 播报被会话关闭/断线打断，未收到设备完成确认: {text[:30]}...")
         except asyncio.TimeoutError:
             ok = False
             logger.warning(f"[Speak] 播报未收到播放完成确认（{timeout:.0f}s），"
