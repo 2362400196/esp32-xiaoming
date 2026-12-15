@@ -66,6 +66,28 @@ class WSChannel:
         self.connected = False
         self._volume = 1.0  # 设备音量缓存（0.0-1.0），供 HTTP API 读写
         self._brightness = 100  # 设备亮度缓存（0-100），供 HTTP API 读写
+        # 断线回调：发送循环判定连接已死时通知等待方（如播放回执等待）
+        self._disconnect_callbacks: list = []
+
+    def add_disconnect_callback(self, callback) -> None:
+        """注册断线回调，连接判定为断开时同步触发。"""
+        if callable(callback):
+            self._disconnect_callbacks.append(callback)
+
+    def remove_disconnect_callback(self, callback) -> None:
+        try:
+            self._disconnect_callbacks.remove(callback)
+        except ValueError:
+            pass
+
+    def _notify_disconnect(self) -> None:
+        callbacks = list(self._disconnect_callbacks)
+        self._disconnect_callbacks.clear()
+        for cb in callbacks:
+            try:
+                cb()
+            except Exception:
+                pass
 
     @property
     def send_queue(self):
@@ -109,6 +131,7 @@ class WSChannel:
                     preview = f"{len(data)}B" if kind == "bytes" else str(data)[:120]
                     logger.warning(f"[WSChannel] 发送失败: {e} (kind={kind}, msg={preview})")
                     self.connected = False
+                    self._notify_disconnect()
                     # 连接已死：主动关闭 WebSocket，让 run() 中阻塞的 receive() 立即返回并走 cleanup()，
                     # 释放全局并发 slot / 注销设备。否则半开连接下旧会话任务永久卡死，
                     # 设备重连后仍会被旧会话残留拖住，只能靠重启服务端恢复。
@@ -123,6 +146,7 @@ class WSChannel:
         except Exception as e:
             logger.error(f"[WSChannel] 发送循环异常: {e}")
             self.connected = False
+            self._notify_disconnect()
             try:
                 if self.websocket is not None:
                     await asyncio.wait_for(self.websocket.close(), timeout=2.0)
@@ -160,6 +184,7 @@ class WSChannel:
 
     async def close(self):
         self.connected = False
+        self._notify_disconnect()
         if self._send_task and not self._send_task.done():
             self._send_task.cancel()
             with suppress(asyncio.CancelledError):

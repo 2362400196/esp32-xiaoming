@@ -112,6 +112,10 @@ tmpn8qbdlki/
 esp32-s31-hello/
 *.bak
 
+# ========== 部署文档（本地专用，不入库） ==========
+# 本地与线上双更新的操作手册，仅存放在本地，不提交到 GitHub
+docs/
+
 # sdkconfig 历史残留（板型变体由 sdkconfig.defaults.* 体系管理）
 sdkconfig.old
 sdkconfig.save_*

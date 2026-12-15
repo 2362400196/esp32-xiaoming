@@ -69,6 +69,58 @@ def _is_plugin_module_path(module_file: str | None) -> bool:
     return False
 
 
+def _annotation_json_type(ann: Any) -> str | None:
+    """把 Python 类型注解映射为 JSON Schema 类型。
+
+    模块开了 ``from __future__ import annotations`` 时，``inspect.signature``
+    拿到的 ``param.annotation`` 是字符串（如 ``"int"``）而不是类型对象，
+    只用 ``ann is int`` 判断会把整型/布尔参数错标成 string，导致
+    jsonschema 把 LLM 传来的数字 7 判成「not of type 'string'」。
+    这里兼容字符串注解、Optional/Union 以及 list[int] 这类泛型。
+    """
+    if ann is inspect.Parameter.empty or ann is None:
+        return None
+    if isinstance(ann, str):
+        base = ann.strip().strip("'\"").split("[")[0].strip()
+        return {
+            "int": "integer", "float": "number", "bool": "boolean",
+            "str": "string", "list": "array", "dict": "object",
+            "List": "array", "Dict": "object", "Set": "array",
+            "Tuple": "array", "Sequence": "array", "Any": None,
+        }.get(base)
+    origin = typing.get_origin(ann)
+    if origin is not None:
+        if origin is dict:
+            return "object"
+        if origin in (list, set, tuple):
+            return "array"
+        try:
+            if origin in (Union, __import__("types").UnionType):
+                for a in typing.get_args(ann):
+                    if a is type(None):
+                        continue
+                    t = _annotation_json_type(a)
+                    if t:
+                        return t
+                return None
+        except AttributeError:
+            pass
+        return None
+    if ann is bool:
+        return "boolean"
+    if ann is int:
+        return "integer"
+    if ann is float:
+        return "number"
+    if ann is str:
+        return "string"
+    if ann is list:
+        return "array"
+    if ann is dict:
+        return "object"
+    return None
+
+
 def tool(name: str | None = None, description: str | None = None, cache: bool = True):
     """工具装饰器。
     Args:
@@ -86,25 +138,21 @@ def tool(name: str | None = None, description: str | None = None, cache: bool = 
         properties = {}
         required = []
 
+        # 先解析类型提示：模块使用 future annotations 时 annotation 是字符串
+        try:
+            hints = typing.get_type_hints(func)
+        except Exception:
+            hints = {}
+
         for param_name, param in sig.parameters.items():
             if param_name in ("self", "cls", "tool_manager", "channel", "ctx", "fsm"):
                 continue
 
             prop = {"type": "string"}
-
-            ann = param.annotation
-            if ann is inspect.Parameter.empty:
-                pass
-            elif ann is int:
-                prop["type"] = "integer"
-            elif ann is float:
-                prop["type"] = "number"
-            elif ann is bool:
-                prop["type"] = "boolean"
-            elif ann is list:
-                prop["type"] = "array"
-            elif ann is dict:
-                prop["type"] = "object"
+            ann = hints.get(param_name, param.annotation)
+            jtype = _annotation_json_type(ann)
+            if jtype:
+                prop["type"] = jtype
 
             if param.default is inspect.Parameter.empty:
                 required.append(param_name)
@@ -1355,6 +1403,10 @@ class PerUserToolManager:
             return f"工具 {tool_name} 在当前设备上不可用"
 
         # 参数校验前置：按工具声明 schema 校验 LLM 传入参数（jsonschema）
+        # 先按函数签名规整类型（如 "7" → 7），避免 LLM 传字符串数字被 integer schema 误拒
+        _td = get_tool(tool_name)
+        if _td is not None:
+            arguments = self._coerce_args(_td.func, arguments)
         validation_error = self._validate_arguments(tool_name, arguments)
         if validation_error:
             logger.warning(f"[ToolManager] 工具 {tool_name} 参数校验失败: {validation_error}")
@@ -1402,24 +1454,31 @@ class PerUserToolManager:
         try:
             hints = typing.get_type_hints(func)
         except Exception:
-            return kwargs
+            hints = {}
         for param_name, ann in hints.items():
             if param_name not in kwargs or param_name in ("self", "cls", "tool_manager", "channel", "ctx", "fsm"):
                 continue
             val = kwargs[param_name]
-            if isinstance(val, ann):
+            if val is None:
                 continue
             try:
+                if isinstance(val, ann):
+                    continue
+            except TypeError:
+                pass
+            try:
                 if ann is int:
-                    kwargs[param_name] = int(float(val))
+                    kwargs[param_name] = int(val) if isinstance(val, bool) else int(float(val))
                 elif ann is float:
                     kwargs[param_name] = float(val)
                 elif ann is bool:
                     if isinstance(val, str):
-                        kwargs[param_name] = val.lower() in ("true", "1", "yes")
+                        kwargs[param_name] = val.strip().lower() in ("true", "1", "yes", "on")
                     else:
                         kwargs[param_name] = bool(val)
-            except (ValueError, TypeError):
+                elif ann is str and isinstance(val, (int, float)) and not isinstance(val, bool):
+                    kwargs[param_name] = str(val)
+            except (ValueError, TypeError, OverflowError):
                 pass
         return kwargs
 

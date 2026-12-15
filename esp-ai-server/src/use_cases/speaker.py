@@ -108,7 +108,7 @@ class Speaker:
             await channel.send_json({"type": "session_status", "status": "tts_real_end"})
 
             if confirm_playback and session is not None:
-                return await self._await_playback_done(session, fsm, text)
+                return await self._await_playback_done(session, fsm, text, channel=channel)
 
             logger.info(f"[Speak] 已完成: {text[:30]}...")
             return True
@@ -126,27 +126,69 @@ class Speaker:
             # 确保异常路径下 TTS 资源也被释放
             await close_route(route)
 
-    async def _await_playback_done(self, session, fsm, text: str) -> bool:
+    async def _await_playback_done(self, session, fsm, text: str,
+                                    channel=None) -> bool:
         """等设备回 client_out_audio_over（真播完）。超时未回 = 音频被设备丢了。
 
         超时按文本长度估：中文约 4.5 字/秒，再加固定余量，宁宽不紧——
         太早判失真失败会重复播报。
+
+        同时监听设备通道断线：断线后等待已无意义，立刻释放等待者，避免
+        串行播放（如绘本逐页 TTS）被某一句丢失的回执永久堵死。
         """
         timeout = 10.0 + len(text) * 0.35
+        disconnected = asyncio.Event()
+
+        def _on_disconnect() -> None:
+            disconnected.set()
+
+        _disconnect_cb = None
+        if channel is not None:
+            _disconnect_cb = getattr(channel, "add_disconnect_callback", None)
+            if callable(_disconnect_cb):
+                try:
+                    _disconnect_cb(_on_disconnect)
+                except Exception:
+                    _disconnect_cb = None
+
         try:
-            await asyncio.wait_for(session.tts_playback_done.wait(), timeout=timeout)
-            # 会话关闭/断线时 cleanup 也会 set 事件来释放等待者，但那不是
-            # 「设备播完了」——真正的播放完成握手会先在 over 处理器里把
-            # _pending_out_audio_over 清成 False。据此区分，避免断线时
-            # 误记「播报成功」掩盖设备未完成播放的问题。
-            ok = not getattr(session, "_pending_out_audio_over", False)
-            if not ok:
-                logger.warning(f"[Speak] 播报被会话关闭/断线打断，未收到设备完成确认: {text[:30]}...")
-        except asyncio.TimeoutError:
-            ok = False
-            logger.warning(f"[Speak] 播报未收到播放完成确认（{timeout:.0f}s），"
-                           f"设备可能丢弃了音频: {text[:30]}...")
+            done_task = asyncio.ensure_future(session.tts_playback_done.wait())
+            conn_task = asyncio.ensure_future(disconnected.wait())
+            try:
+                await asyncio.wait(
+                    {done_task, conn_task},
+                    timeout=timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                # 无论谁先完成/超时，都取消另一侧，避免残留任务泄漏
+                for t in (done_task, conn_task):
+                    if not t.done():
+                        t.cancel()
+
+            if disconnected.is_set():
+                # 会话已断开：不是「设备播完了」，不能记成功
+                ok = False
+                logger.warning(f"[Speak] 播报等待期间设备断线，未收到完成确认: {text[:30]}...")
+            elif session.tts_playback_done.is_set():
+                # 会话关闭/断线时 cleanup 也会 set 事件来释放等待者，但那不是
+                # 「设备播完了」——真正的播放完成握手会先在 over 处理器里把
+                # _pending_out_audio_over 清成 False。据此区分，避免断线时
+                # 误记「播报成功」掩盖设备未完成播放的问题。
+                ok = not getattr(session, "_pending_out_audio_over", False)
+                if not ok:
+                    logger.warning(
+                        f"[Speak] 播报被会话关闭/断线打断，未收到设备完成确认: {text[:30]}...")
+            else:
+                ok = False
+                logger.warning(f"[Speak] 播报未收到播放完成确认（{timeout:.0f}s），"
+                               f"设备可能丢弃了音频: {text[:30]}...")
         finally:
+            if _disconnect_cb is not None and callable(getattr(channel, "remove_disconnect_callback", None)):
+                try:
+                    channel.remove_disconnect_callback(_on_disconnect)
+                except Exception:
+                    pass
             session._pending_out_audio_over = False
             if fsm:
                 # 回到空闲：否则后续任务通知等「设备空闲」会一直等到超时

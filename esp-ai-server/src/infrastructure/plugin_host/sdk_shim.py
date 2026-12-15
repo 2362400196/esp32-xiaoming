@@ -35,27 +35,54 @@ class StopPipeline(Exception):
 _TOOLS: dict[str, dict] = {}
 
 
+def _ann_type(ann) -> str | None:
+    """Python 注解→JSON Schema 类型，兼容 future annotations 的字符串注解。"""
+    if ann is inspect.Parameter.empty or ann is None:
+        return None
+    if isinstance(ann, str):
+        base = ann.strip().strip("'\"").split("[")[0].strip()
+        return {
+            "int": "integer", "float": "number", "bool": "boolean",
+            "str": "string", "list": "array", "dict": "object",
+            "List": "array", "Dict": "object", "Set": "array",
+            "Tuple": "array", "Sequence": "array",
+        }.get(base)
+    if ann is bool:
+        return "boolean"
+    if ann is int:
+        return "integer"
+    if ann is float:
+        return "number"
+    if ann is str:
+        return "string"
+    if ann is list:
+        return "array"
+    if ann is dict:
+        return "object"
+    origin = getattr(ann, "__origin__", None)
+    if origin is dict:
+        return "object"
+    if origin in (list, set, tuple):
+        return "array"
+    return None
+
+
 def _build_schema(func) -> dict:
     sig = inspect.signature(func)
     properties = {}
     required = []
+    try:
+        import typing
+        hints = typing.get_type_hints(func)
+    except Exception:
+        hints = {}
     for param_name, param in sig.parameters.items():
         if param_name in ("self", "cls", "tool_manager", "channel", "ctx", "fsm"):
             continue
         prop = {"type": "string"}
-        ann = param.annotation
-        if ann is inspect.Parameter.empty:
-            pass
-        elif ann is int:
-            prop["type"] = "integer"
-        elif ann is float:
-            prop["type"] = "number"
-        elif ann is bool:
-            prop["type"] = "boolean"
-        elif ann is list:
-            prop["type"] = "array"
-        elif ann is dict:
-            prop["type"] = "object"
+        jtype = _ann_type(hints.get(param_name, param.annotation))
+        if jtype:
+            prop["type"] = jtype
         if param.default is inspect.Parameter.empty:
             required.append(param_name)
         else:
