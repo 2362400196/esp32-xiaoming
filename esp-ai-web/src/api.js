@@ -1,20 +1,28 @@
 // ============ API 封装（复用小明同学服务端全部接口） ============
+import { ref } from 'vue'
+
 const BASE = ''
 
 let _token = localStorage.getItem('espai_token') || ''
 let _user = JSON.parse(localStorage.getItem('espai_user') || 'null')
+// 响应式版本号：登录/登出/刷新用户信息后自增，让依赖 getToken/getUser/isLoggedIn
+// 的 computed（如 App.vue 的 isAdmin、NavBar/ProfileView 的 loggedIn）重新求值。
+// 普通变量不被 Vue 追踪，否则登录页内首次求值后 isAdmin 会永久缓存为 false，
+// 管理员登录后看不到 Agent 菜单，必须手动刷新整页才恢复。
+const _authVersion = ref(0)
 
-export function getToken() { return _token }
-export function getUser() { return _user }
+export function getToken() { _authVersion.value; return _token }
+export function getUser() { _authVersion.value; return _user }
 
 export function setAuth(token, user) {
   _token = token || ''
   _user = user || null
   if (token) localStorage.setItem('espai_token', token); else localStorage.removeItem('espai_token')
   if (user) localStorage.setItem('espai_user', JSON.stringify(user)); else localStorage.removeItem('espai_user')
+  _authVersion.value++
 }
 
-export function isLoggedIn() { return !!_token }
+export function isLoggedIn() { _authVersion.value; return !!_token }
 
 export async function request(path, method = 'GET', body = null) {  const headers = { 'Content-Type': 'application/json' }
   if (_token) headers['Authorization'] = 'Bearer ' + _token
