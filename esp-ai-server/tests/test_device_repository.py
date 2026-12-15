@@ -720,7 +720,6 @@ class TestDictCompat:
             # 仓库层新增的顶层字段
             "management_api_key", "enabled_plugins", "plugin_configs",
             "has_display", "robot_mode",
-            "screensaver_enabled", "screensaver_timeout",
             "power_save_enabled", "power_save_dim_sec", "power_save_off_sec",
             "wake_sensitivity",
             "vad_barge_in_enabled",

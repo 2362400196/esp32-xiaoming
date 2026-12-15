@@ -124,8 +124,6 @@ def _dict_to_model_fields(device_id: str, config: dict) -> dict:
         "server_url": config.get("server_url", "") or "",
         # 屏幕显示配置
         "robot_mode": config.get("robot_mode", "false"),
-        "screensaver_enabled": config.get("screensaver_enabled", "true"),
-        "screensaver_timeout": config.get("screensaver_timeout", "30"),
         # 省电模式
         "power_save_enabled": config.get("power_save_enabled", "false"),
         "power_save_dim_sec": config.get("power_save_dim_sec", "30"),
@@ -222,8 +220,6 @@ def _model_to_dict(model: DeviceModel) -> dict:
         "server_url": model.server_url or "",
         # 屏幕显示配置
         "robot_mode": model.robot_mode or "false",
-        "screensaver_enabled": model.screensaver_enabled or "true",
-        "screensaver_timeout": model.screensaver_timeout or "30",
         # 省电模式
         "power_save_enabled": model.power_save_enabled or "false",
         "power_save_dim_sec": model.power_save_dim_sec or "30",

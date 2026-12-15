@@ -17,10 +17,11 @@ ENV UV_LINK_MODE=copy \
     UV_PYTHON_DOWNLOADS=never \
     UV_PROJECT_ENVIRONMENT=/app/.venv
 
-# 安装构建依赖：build-essential（编译 C 扩展）+ libgomp1（OpenMP，torch 依赖）
+# 安装构建依赖：build-essential（编译 C 扩展）
+# 说明：旧版为 torch 额外装了 libgomp1（OpenMP），本地 uv.lock 已移除 torch，
+#       无需再装 libgomp1，镜像随之瘦身。
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
-        libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
 # 从官方镜像拷贝 uv 二进制（无需 pip 安装）
@@ -43,11 +44,10 @@ COPY src/ ./src/
 # -------------------- Stage 2: runtime --------------------
 FROM python:3.10-slim AS runtime
 
-# 运行时只需 libgomp1（torch OpenMP 依赖）
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        libgomp1 \
-    && rm -rf /var/lib/apt/lists/* \
-    && groupadd --system espai \
+# 运行时无需额外 apt 包：旧版为 torch 装了 libgomp1（OpenMP），
+# 本地 uv.lock 已移除 torch，runtime 不再需要任何系统依赖。
+# 仅创建非 root 运行用户。
+RUN groupadd --system espai \
     && useradd --system --gid espai --home-dir /app --shell /usr/sbin/nologin espai
 
 WORKDIR /app

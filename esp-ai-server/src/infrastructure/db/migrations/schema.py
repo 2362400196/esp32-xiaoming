@@ -114,12 +114,6 @@ async def init_db() -> None:
         await _ensure_column(conn, "devices", "robot_mode",
             "ALTER TABLE devices ADD COLUMN robot_mode VARCHAR(8) NOT NULL DEFAULT 'false'",
             devices_cols)
-        await _ensure_column(conn, "devices", "screensaver_enabled",
-            "ALTER TABLE devices ADD COLUMN screensaver_enabled VARCHAR(8) NOT NULL DEFAULT 'true'",
-            devices_cols)
-        await _ensure_column(conn, "devices", "screensaver_timeout",
-            "ALTER TABLE devices ADD COLUMN screensaver_timeout VARCHAR(8) NOT NULL DEFAULT '30'",
-            devices_cols)
         # 省电模式：待机后先变暗 50%，再过 N 秒灭屏，唤醒恢复原亮度
         await _ensure_column(conn, "devices", "power_save_enabled",
             "ALTER TABLE devices ADD COLUMN power_save_enabled VARCHAR(8) NOT NULL DEFAULT 'false'",

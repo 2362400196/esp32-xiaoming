@@ -76,10 +76,8 @@ class DeviceConfig:
     # 设备硬件档案（DIY 板因人而异）：{"screen","keys","extra"}，生成应用时注入写法指南
     hw_profile: dict = field(default_factory=dict)
     wakeup_config: dict | None = None
-    # 显示配置（机器人模式 / 屏保），字符串形式与 DB 列一致
+    # 显示配置（机器人模式），字符串形式与 DB 列一致
     robot_mode: str = "false"
-    screensaver_enabled: str = "true"
-    screensaver_timeout: str = "30"
     # 省电模式：待机后 dim_sec 秒变暗 50%，再过 off_sec 秒灭屏；唤醒恢复原亮度
     power_save_enabled: str = "false"
     power_save_dim_sec: str = "30"
@@ -245,8 +243,6 @@ def load_devices() -> DeviceManager:
             hw_profile=raw.get("hw_profile") or {},
             wakeup_config=raw.get("wakeup") or raw.get("wakeup_config"),
             robot_mode=raw.get("robot_mode", "false"),
-            screensaver_enabled=raw.get("screensaver_enabled", "true"),
-            screensaver_timeout=raw.get("screensaver_timeout", "30"),
             power_save_enabled=raw.get("power_save_enabled", "false"),
             power_save_dim_sec=raw.get("power_save_dim_sec", "30"),
             power_save_off_sec=raw.get("power_save_off_sec", "60"),

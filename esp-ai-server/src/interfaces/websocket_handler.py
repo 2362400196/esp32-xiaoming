@@ -394,8 +394,6 @@ async def handle_websocket(websocket: WebSocket):
                     disabled_skills=list(model.disabled_skills or []),
                     skills=list(model.skills or []),
                     robot_mode=model.robot_mode or "false",
-                    screensaver_enabled=model.screensaver_enabled or "true",
-                    screensaver_timeout=model.screensaver_timeout or "30",
                     power_save_enabled=model.power_save_enabled or "false",
                     power_save_dim_sec=model.power_save_dim_sec or "30",
                     power_save_off_sec=model.power_save_off_sec or "60",

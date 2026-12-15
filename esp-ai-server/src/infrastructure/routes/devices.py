@@ -810,11 +810,11 @@ async def api_set_vad_barge_in_enabled(mac: str, body: dict = Body(...), user: U
 
 
 # ============================================================
-#  设备显示配置 API（机器人模式 + 屏保）
+#  设备显示配置 API（机器人模式）
 # ============================================================
 @router.post("/devices/{mac}/display_config")
 async def api_set_display_config(mac: str, body: dict = Body(...), user: UserModel = Depends(get_current_user)):
-    """设置设备显示配置（机器人模式、屏保开关、屏保超时）"""
+    """设置设备显示配置（机器人模式）"""
     if not await _check_device_owner(mac, user):
         raise HTTPException(403, "Device not bound to you")
 
@@ -829,20 +829,6 @@ async def api_set_display_config(mac: str, body: dict = Body(...), user: UserMod
         val = "true" if body["robot_mode"] else "false"
         updates["robot_mode"] = val
         commands["robot_mode"] = val
-
-    if "screensaver_enabled" in body:
-        val = "true" if body["screensaver_enabled"] else "false"
-        updates["screensaver_enabled"] = val
-        commands["screensaver_enabled"] = val
-
-    if "screensaver_timeout" in body:
-        timeout = int(body["screensaver_timeout"])
-        if timeout < 5:
-            timeout = 5
-        elif timeout > 600:
-            timeout = 600
-        updates["screensaver_timeout"] = str(timeout)
-        commands["screensaver_timeout"] = str(timeout)
 
     # 省电模式：开关 + 变暗延时 + 灭屏延时
     if "power_save_enabled" in body:

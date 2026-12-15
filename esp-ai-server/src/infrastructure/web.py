@@ -111,6 +111,18 @@ async def lifespan(app: FastAPI):
               name="ui-wallpapers")
     logger.info(f"[Static] User UI wallpaper mounted: /ui-wallpapers -> {user_wallpaper_dir}")
 
+    # 前端静态资源托管：把前端 dist 产物挂到根路径 /，实现前后端同源。
+    # 目录为 src/web_dist（与 firmware、emos 同级）；不存在时跳过，不影响后端单独运行。
+    # html=True：访问 / 自动返回 index.html，访问 /assets/xxx 直接返回对应文件。
+    # 注意：必须在路由注册之前挂载，且挂载在最后——前面挂的 /firmware、/emos 等
+    # 业务静态路径优先级更高，前端只兜底根路径及未匹配的静态资源。
+    web_dist_dir = Path(__file__).parent.parent / "web_dist"
+    if web_dist_dir.exists():
+        app.mount("/", StaticFiles(directory=str(web_dist_dir), html=True), name="web-dist")
+        logger.info(f"[Static] Frontend web_dist mounted: / -> {web_dist_dir}")
+    else:
+        logger.info("[Static] Frontend web_dist not found, skip mounting (backend-only mode)")
+
     try:
         from src.interfaces.gateways import create_asr_gateway
         settings = get_settings()

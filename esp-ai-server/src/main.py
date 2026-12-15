@@ -335,31 +335,22 @@ def run_dev() -> None:
 
 
 # FastAPI应用实例（用于uvicorn直接导入）
-# 注意：必须在此模块级创建，uvicorn 导入 `src.main:app` 时直接读取该变量，
-# 若为 None 会导致 ASGI 中间件拿到 None 调用，抛 TypeError: 'NoneType' object is not callable。
-try:
-    from src.infrastructure.web import create_app
-    app = create_app()
-except Exception:
-    # 导入失败时回退为 None，保留诊断信息，避免启动阶段直接崩溃
-    app = None
+# 注意：必须在此模块级创建，uvicorn 导入 `src.main:app` 时直接读取该变量。
+# 初始化失败时不再静默回退为 None —— 那只会让 ASGI 层在请求时抛
+# TypeError: 'NoneType' object is not callable，把真正的根因（缺依赖/配置错误）掩盖掉。
+# 这里让异常直接抛出完整 traceback，启动阶段 fail fast，日志里能直接看到真实错误。
+from src.infrastructure.web import create_app
+
+app = create_app()
 
 
 def create_app_instance():
     """创建应用实例（用于直接导入）"""
-    global app
-    if app is None:
-        from src.infrastructure.web import create_app
-        app = create_app()
     return app
 
 
-# 模块级初始化 - 延迟创建，避免启动时的导入错误
 def _get_app():
-    global app
-    if app is None:
-        from src.infrastructure.web import create_app
-        app = create_app()
+    """获取应用实例"""
     return app
 
 

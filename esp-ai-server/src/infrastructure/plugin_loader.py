@@ -159,6 +159,35 @@ _SERVICE_PROVIDER_LABELS: dict[str, dict[str, str]] = {
     "tts": {"volcengine": "火山引擎"},
 }
 
+# 后端原生内置（非插件）provider：直接由 interfaces/ 下的网关实现，
+# 不依赖任何插件，始终可用。设置页的 provider 列表不能只枚举插件注册表，
+# 否则这些内置引擎会被前端误判为「未安装」（例如内置火山 ASR/TTS）。
+_NATIVE_SERVICE_PROVIDERS: dict[str, tuple[str, ...]] = {
+    "asr": ("volcengine",),
+    "llm": ("openai",),
+    "tts": ("volcengine",),
+}
+
+
+def get_native_provider_items(service_type: str) -> list[dict]:
+    """列出后端原生内置（非插件）的 provider 条目，恒视为已安装。"""
+    from src.use_cases.provider_schemas import get_builtin_schema
+
+    labels = _SERVICE_PROVIDER_LABELS.get(service_type, {})
+    items: list[dict] = []
+    for provider in _NATIVE_SERVICE_PROVIDERS.get(service_type, ()):
+        items.append({
+            "provider": provider,
+            "plugin": "",
+            "label": labels.get(provider) or provider,
+            "system": True,
+            "optional": False,
+            "installed": True,
+            "config_schema": get_builtin_schema(service_type, provider),
+            "config_schema_source": "builtin",
+        })
+    return items
+
 
 def get_service_provider_items(service_type: str) -> list[dict]:
     """列出某服务类型下所有已注册 provider 的插件信息。

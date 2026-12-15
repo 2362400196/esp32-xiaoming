@@ -216,8 +216,6 @@ async def _load_user_config(device_key: str):
         hw_profile=dict(cfg.get("hw_profile") or {}),
         agent_mode=cfg.get("agent_mode"),
         robot_mode=cfg.get("robot_mode") or "false",
-        screensaver_enabled=cfg.get("screensaver_enabled") or "true",
-        screensaver_timeout=cfg.get("screensaver_timeout") or "30",
         power_save_enabled=cfg.get("power_save_enabled") or "false",
         power_save_dim_sec=cfg.get("power_save_dim_sec") or "30",
         power_save_off_sec=cfg.get("power_save_off_sec") or "60",

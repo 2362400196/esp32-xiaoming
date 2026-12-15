@@ -99,8 +99,6 @@ class DeviceModel(Base, TimestampMixin):
 
     # 屏幕显示配置
     robot_mode: Mapped[str] = mapped_column(String(8), default="false")
-    screensaver_enabled: Mapped[str] = mapped_column(String(8), default="true")
-    screensaver_timeout: Mapped[str] = mapped_column(String(8), default="30")
 
     # 省电模式（待机后分两段降低背光）：开关 / 变暗到 50% 的秒数 / 再灭屏的秒数
     power_save_enabled: Mapped[str] = mapped_column(String(8), default="false")

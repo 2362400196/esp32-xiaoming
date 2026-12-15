@@ -810,7 +810,10 @@ async def list_service_providers(
     未安装的可选插件（如未安装的 asr_tencent）不会返回，避免设置页出现
     "没装却能选"的引擎。
     """
-    from src.infrastructure.plugin_loader import get_service_provider_items
+    from src.infrastructure.plugin_loader import (
+        get_native_provider_items,
+        get_service_provider_items,
+    )
 
     kinds = [kind] if kind in ("asr", "llm", "tts") else ["asr", "llm", "tts"]
     enabled: set[str] = set()
@@ -819,11 +822,22 @@ async def list_service_providers(
 
     data: dict[str, list[dict]] = {}
     for k in kinds:
-        items = get_service_provider_items(k)
-        for it in items:
-            it["installed"] = bool(
+        # 1) 原生内置 provider（火山 ASR/TTS、OpenAI LLM 等）始终可用，无需安装插件
+        items = get_native_provider_items(k)
+        seen = {it["provider"] for it in items}
+        # 2) 插件提供的 provider：只返回已安装的（系统插件 / 非可选插件 / 在设备白名单内），
+        #    未安装的可选插件直接过滤掉，避免设置页出现「没装却能选」的引擎
+        for it in get_service_provider_items(k):
+            if it["provider"] in seen:
+                continue
+            installed = bool(
                 it["system"] or not it["optional"] or it["plugin"] in enabled
             )
+            if not installed:
+                continue
+            it["installed"] = True
+            items.append(it)
+            seen.add(it["provider"])
         data[k] = items
 
     return {"code": 0, "message": "ok", "data": data}

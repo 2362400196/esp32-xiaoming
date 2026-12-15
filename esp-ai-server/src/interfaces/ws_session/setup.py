@@ -105,14 +105,12 @@ class SetupMixin:
             if getattr(user_config, "skills", None):
                 tool_mgr.active_skills = set(user_config.skills)
 
-        # 设备连接/重连时同步显示配置（机器人模式/屏保）。
+        # 设备连接/重连时同步显示配置（机器人模式）。
         # 若设备在离线期间被改过这些配置，指令无法下发，重连后需按服务端 DB 状态重新同步，
         # 否则设备会一直停留在旧的机器人模式状态。
         if user_config:
             display_sync = {
                 "robot_mode": "true" if str(getattr(user_config, "robot_mode", "false")) in ("true", "1") else "false",
-                "screensaver_enabled": "true" if str(getattr(user_config, "screensaver_enabled", "true")) in ("true", "1") else "false",
-                "screensaver_timeout": str(getattr(user_config, "screensaver_timeout", "30") or "30"),
                 "power_save_enabled": "true" if str(getattr(user_config, "power_save_enabled", "false")) in ("true", "1") else "false",
                 "power_save_dim_sec": str(getattr(user_config, "power_save_dim_sec", "30") or "30"),
                 "power_save_off_sec": str(getattr(user_config, "power_save_off_sec", "60") if getattr(user_config, "power_save_off_sec", None) is not None else "60"),
