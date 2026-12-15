@@ -52,27 +52,11 @@ static void apply_config_immediate(const char *key, const char *value)
             ESP_LOGW(TAG, "唤醒灵敏度 %s 超出范围 [0.4, 0.9]，跳过即时生效", value);
         }
     }
-    // 屏保开关：立即生效
-    if (strcmp(key, "screensaver_enabled") == 0) {
-        bool enabled = (strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
-        power_manager_set_screensaver_config(enabled ? 1 : 0, -1);
-        ESP_LOGI(TAG, "屏保开关已即时调整: %s", enabled ? "开启" : "关闭");
-    }
     // 实时打断开关：立即生效（false = TTS 播放中说话不打断，仅唤醒词打断）
     if (strcmp(key, "vad_barge_in_enabled") == 0) {
         bool enabled = (strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
         wakeup_set_barge_in_enabled(enabled);
         ESP_LOGI(TAG, "实时打断开关已即时调整: %s", enabled ? "开启" : "关闭");
-    }
-    // 屏保超时秒数：立即生效（只改超时，不修改开关状态）
-    if (strcmp(key, "screensaver_timeout") == 0) {
-        int sec = atoi(value);
-        if (sec >= 5 && sec <= 600) {
-            power_manager_set_screensaver_config(-1, sec);
-            ESP_LOGI(TAG, "屏保超时已即时调整为: %d秒", sec);
-        } else {
-            ESP_LOGW(TAG, "屏保超时值 %s 超出范围 [5, 600]，跳过", value);
-        }
     }
     // 省电模式开关：立即生效
     if (strcmp(key, "power_save_enabled") == 0) {
@@ -159,16 +143,14 @@ static esp_err_t cmd_update_config(cJSON *json)
         if (!value_str) continue;
 
         // 1. 先应用即时生效（在 NVS 键长检查之前）
-        //    确保 screensaver_enabled 等超长键名（>15 字符）也能立即生效
+        //    确保 wake_sensitivity 等超长键名（>15 字符）也能立即生效
         apply_config_immediate(key, value_str);
 
         // 2. NVS 持久化：ESP-IDF 键名最大 15 字符
-        //    服务端配置键名可能超长（如 screensaver_enabled 18 字符），
+        //    服务端配置键名可能超长（如 power_save_enabled 17 字符），
         //    映射为短键名后再写入 NVS。
         const char *nvs_key = key;
-        if (strcmp(key, "screensaver_enabled") == 0) nvs_key = "ss_enabled";
-        else if (strcmp(key, "screensaver_timeout") == 0) nvs_key = "ss_timeout";
-        else if (strcmp(key, "wake_sensitivity") == 0) nvs_key = "wake_sens";
+        if (strcmp(key, "wake_sensitivity") == 0) nvs_key = "wake_sens";
         else if (strcmp(key, "vad_barge_in_enabled") == 0) nvs_key = "barge_in";
         else if (strcmp(key, "power_save_enabled") == 0) nvs_key = "ps_enabled";
         else if (strcmp(key, "power_save_dim_sec") == 0) nvs_key = "ps_dim_sec";

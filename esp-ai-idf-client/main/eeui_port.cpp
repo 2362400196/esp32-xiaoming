@@ -12,7 +12,6 @@
 #include <string.h>
 #include "boards/board_interface.h"
 #include "commands/command_registry.h"
-#include "power_manager.h"  /* 省电模式开启时由省电逻辑统一管理背光 */
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
@@ -35,7 +34,7 @@
 #include "ui_theme.h"
 #include "ui_wallpaper.h"
 #include <math.h>
-#include <time.h>  /* time_t / localtime_r（屏保时钟） */
+#include <time.h>  /* time_t / localtime_r（时间显示） */
 #include "cJSON.h" /* show_card 卡片 JSON 解析 */
 #include <stdlib.h>
 
@@ -641,12 +640,14 @@ esp_err_t eeui_port_init(void)
     // 信号强度定时轮询（每 1 秒，Arduino 一致）
     esp_timer_create_args_t sig_args = {};
     sig_args.callback = [] (void*) {
-        extern int8_t s_wifi_rssi;  // wifi.c 中维护
+        // 实时向 wifi.c 取 RSSI（内部会刷新驱动当前值）；不要缓存旧值，
+        // 否则重连后 s_wifi_rssi 一直是 -127，图标永远 0 格
+        int rssi = wifi_get_rssi();
         // RSSI 读取和强度计算不需要 LVGL 锁，放在外面避免因锁超时跳过更新
         int strength = 0;
-        if (s_wifi_rssi >= -60) strength = 3;
-        else if (s_wifi_rssi >= -75) strength = 2;
-        else if (s_wifi_rssi >= -90) strength = 1;
+        if (rssi >= -60) strength = 3;
+        else if (rssi >= -75) strength = 2;
+        else if (rssi >= -90) strength = 1;
         else strength = 0;
         // render_signal 内部自己加锁，不要在外部重复加锁
         eeui_port_render_signal(strength);
@@ -2206,119 +2207,6 @@ void eeui_port_render_signal(int strength)
     }
 }
 
-// ==================== 屏保（省电模式时钟）====================
-// 待机省电时显示：纯黑背景 + 居中大号时间（冒号每秒闪烁）+ 日期星期小字 + 顶部细线装饰。
-// 背光同步调暗至 30%（省电），退出屏保时恢复用户设置的亮度。
-// 由 power_manager 在待机/活跃状态切换时调用。
-
-static lv_obj_t *s_ss_root = NULL;
-static lv_obj_t *s_ss_time_label = NULL;
-static lv_obj_t *s_ss_date_label = NULL;
-static lv_obj_t *s_ss_deco_line = NULL;
-static lv_timer_t *s_ss_timer = NULL;
-static int s_ss_brightness_backup = -1;
-
-static void screensaver_tick_cb(lv_timer_t *timer)
-{
-    if (!s_ss_time_label || !s_ss_date_label) return;
-    time_t now = time(NULL);
-    struct tm tmv;
-    localtime_r(&now, &tmv);
-    char buf[16];
-    // 大号时间 HH:MM（冒号常显，不闪烁）
-    snprintf(buf, sizeof(buf), "%02d:%02d", tmv.tm_hour, tmv.tm_min);
-    lv_label_set_text(s_ss_time_label, buf);
-    // 日期 + 星期（次级信息，暗灰色）
-    static const char *wday_cn[] = {"周日", "周一", "周二", "周三", "周四", "周五", "周六"};
-    char date_buf[32];
-    snprintf(date_buf, sizeof(date_buf), "%d月%d日 %s", tmv.tm_mon + 1, tmv.tm_mday, wday_cn[tmv.tm_wday]);
-    lv_label_set_text(s_ss_date_label, date_buf);
-}
-
-// 读取用户设置的亮度（NVS bl_level，set_brightness 指令持久化；未设置过默认 100）
-static int screensaver_load_brightness(void)
-{
-    int level = 100;
-    nvs_handle_t h;
-    if (nvs_open("esp-ai-kv", NVS_READONLY, &h) == ESP_OK) {
-        int32_t v = -1;
-        if (nvs_get_i32(h, "bl_level", &v) == ESP_OK && v >= 0 && v <= 100) {
-            level = (int)v;
-        }
-        nvs_close(h);
-    }
-    return level;
-}
-
-bool eeui_port_screensaver_set(bool active)
-{
-    if (!s_lvgl_mutex || s_display == NULL) return false;  // 无屏/未初始化（C3 headless）
-    if (active == (s_ss_root != NULL)) return true;        // 状态未变，已到达目标状态
-
-    if (!lvgl_lock(200)) return false;  // LVGL 锁竞争，调用方应稍后重试
-
-    if (active) {
-        // ---- 进入屏保 ----
-        // 省电模式开启时，背光由 power_manager 按“变暗→灭屏”两段统一控制，
-        // 屏保不再自行调到 30%，避免两套逻辑互相覆盖导致亮度跳变。
-        s_ss_brightness_backup = power_manager_is_power_save_enabled() ? -1 : screensaver_load_brightness();
-        // 纯黑全屏容器（最顶层，遮住表情/状态）
-        s_ss_root = lv_obj_create(lv_scr_act());
-        lv_obj_remove_flag(s_ss_root, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_set_size(s_ss_root, s_screen_width, s_screen_height);
-        lv_obj_set_style_bg_color(s_ss_root, lv_color_black(), 0);
-        lv_obj_set_style_bg_opa(s_ss_root, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(s_ss_root, 0, 0);
-        lv_obj_set_style_pad_all(s_ss_root, 0, 0);
-        lv_obj_set_style_radius(s_ss_root, 0, 0);
-        lv_obj_move_foreground(s_ss_root);
-        // 装饰：时间上方一条细横线（极简设计，避免画面突兀）
-        s_ss_deco_line = lv_obj_create(s_ss_root);
-        lv_obj_set_size(s_ss_deco_line, 96, 2);
-        lv_obj_set_style_bg_color(s_ss_deco_line, lv_color_hex(0x4A4A4A), 0);
-        lv_obj_set_style_bg_opa(s_ss_deco_line, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(s_ss_deco_line, 0, 0);
-        lv_obj_set_style_radius(s_ss_deco_line, 1, 0);
-        lv_obj_align(s_ss_deco_line, LV_ALIGN_CENTER, 0, -60);
-        // 大号时间（屏幕中央，48px 数字字体）
-        s_ss_time_label = lv_label_create(s_ss_root);
-        lv_label_set_text(s_ss_time_label, "--:--");
-        lv_obj_set_style_text_font(s_ss_time_label, &lv_font_montserrat_48, 0);
-        lv_obj_set_style_text_color(s_ss_time_label, lv_color_hex(0xE8E8E8), 0);
-        lv_obj_align(s_ss_time_label, LV_ALIGN_CENTER, 0, -10);
-        // 日期 + 星期（时间下方，暗灰色次级信息）
-        s_ss_date_label = lv_label_create(s_ss_root);
-        lv_obj_set_style_text_font(s_ss_date_label, &font_puhui_16_4, 0);
-        lv_obj_set_style_text_color(s_ss_date_label, lv_color_hex(0x6E6E6E), 0);
-        lv_obj_align(s_ss_date_label, LV_ALIGN_CENTER, 0, 44);
-        // 每秒刷新（时间 + 冒号闪烁）
-        s_ss_timer = lv_timer_create(screensaver_tick_cb, 1000, NULL);
-        screensaver_tick_cb(s_ss_timer);
-        // 背光调暗省电（退出时恢复）；省电模式下由 power_manager 负责亮度
-        if (s_ss_brightness_backup > 0) {
-            eeui_port_set_brightness(30);
-        }
-        ESP_LOGI(TAG, "屏保已启动（黑底时钟，背光 %s）",
-                 s_ss_brightness_backup > 0 ? "30%" : "由省电模式控制");
-    } else {
-        // ---- 退出屏保 ----
-        if (s_ss_timer) { lv_timer_delete(s_ss_timer); s_ss_timer = NULL; }
-        if (s_ss_root) { lv_obj_delete(s_ss_root); s_ss_root = NULL; }
-        s_ss_root = NULL;
-        s_ss_time_label = NULL;
-        s_ss_date_label = NULL;
-        s_ss_deco_line = NULL;
-        // 恢复用户设置的亮度
-        if (s_ss_brightness_backup > 0) {
-            eeui_port_set_brightness(s_ss_brightness_backup);
-            s_ss_brightness_backup = -1;
-        }
-        ESP_LOGI(TAG, "屏保已退出");
-    }
-
-    lvgl_unlock();
-    return true;
-}
 
 // ==================== 通用卡片渲染（show_card 指令）====================
 // 插件下发 JSON 描述的卡片，原生 LVGL 渲染（非 Lua）：

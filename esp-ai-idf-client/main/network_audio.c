@@ -15,6 +15,7 @@
 #include "board_compat.h"   /* BOARD_STACK_CAPS_AUDIO / BOARD_TASK_CORE_1 */
 #include "eeui_port.h"
 #include "esp_http_client.h"
+#include "esp_crt_bundle.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"  /* heap_caps_malloc：HTTP 读缓冲优先放 PSRAM */
 #include "freertos/FreeRTOS.h"
@@ -89,6 +90,9 @@ static void network_audio_task(void *pvParameters)
         .buffer_size = HTTP_READ_BUF,
         .buffer_size_tx = 1024,
         .disable_auto_redirect = false,
+        // 挂载证书 bundle，HTTPS 请求才能校验服务器证书（否则报
+        // "No server verification option set"，TLS 握手失败）
+        .crt_bundle_attach = esp_crt_bundle_attach,
     };
 
     esp_http_client_handle_t client = esp_http_client_init(&config);
@@ -236,7 +240,7 @@ cleanup:
             lyric_commands_reset();
             eeui_port_hide_music_player();
             // 回待机省电：音乐长时播放时服务器不发 session_end（工具接管），
-            // WiFi 会一直停在 NONE。音乐结束主动切回待机（WiFi modem sleep + 屏保计时）
+            // WiFi 会一直停在 NONE。音乐结束主动切回待机（WiFi modem sleep）
             power_manager_set_active(false);
         }
 

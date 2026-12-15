@@ -17,9 +17,9 @@
 #include "driver/gpio.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
-#include "eeui_port.h"  /* eeui_port_screensaver_set：待机屏保 */
-#include "keys.h"       /* keys_game_mode_active：游戏模式不进入屏保/省电 */
+#include "keys.h"       /* keys_game_mode_active：游戏模式不进入省电 */
 #include "network_audio.h"  /* network_audio_is_playing：音乐播放状态检测 */
+#include "eeui_port.h"      /* eeui_port_clear_cards：会话边界清除卡片 */
 #include "nvs.h"
 #include "nvs_flash.h"
 #include <stdlib.h>
@@ -38,13 +38,9 @@ static const char *TAG = "power_mgr";
 // PA 启用延时：DAC 恢复后等待稳定再开 PA，避免爆音
 #define PA_ENABLE_DELAY_MS        10
 
-// 屏保配置（默认关闭，30 秒超时）
-static bool s_screensaver_enabled = false;
-static int s_screensaver_timeout_sec = 30;
-
 // 省电模式配置（默认关闭）：待机 dim 秒后降到 50%，再过 off 秒降到 0%
 static bool s_power_save_enabled = false;
-// 省电/屏保临时挂起（OTA 升级等场景）：不影响 s_power_save_enabled 与用户保存的配置
+// 省电临时挂起（OTA 升级等场景）：不影响 s_power_save_enabled 与用户保存的配置
 static bool s_ps_suspended = false;
 static int s_power_save_dim_sec = 30;
 static int s_power_save_off_sec = 60;
@@ -68,9 +64,8 @@ static bool s_initialized = false;
 // 语音唤醒（纯 WakeNet）走本地 I2S，不依赖 WiFi 状态，任意时刻都能唤醒；
 // modem sleep 下发送数据会立即唤醒 WiFi，唤醒→发 start 延迟 <50ms。
 static volatile bool s_active = false;
-// 屏保延迟计时：进入待机的时间戳 + 屏保是否已显示（避免对话结束立即黑屏）
+// 待机计时：进入待机的时间戳（距上次活跃/唤醒）
 static volatile TickType_t s_idle_since_tick = 0;
-static bool s_screensaver_shown = false;
 
 /**
  * 内部：执行硬件禁用（PA off + DAC mute）
@@ -121,7 +116,7 @@ static void do_enable_output(void)
 }
 
 /**
- * 定时器回调：每秒检查输出空闲状态 + 屏保延迟触发
+ * 定时器回调：每秒检查输出空闲状态 + 省电模式
  */
 static void power_check_callback(void *arg)
 {
@@ -130,14 +125,8 @@ static void power_check_callback(void *arg)
     // 非阻塞获取互斥锁：如果 enable/disable 正在进行，跳过本次检查
     if (xSemaphoreTake(s_mutex, pdMS_TO_TICKS(100)) != pdTRUE) return;
 
-    // 游戏模式：不进入屏保/省电，必要时恢复亮度（玩家正在看屏幕和按 A/B 键）
+    // 游戏模式：不进入省电，必要时恢复亮度（玩家正在看屏幕和按 A/B 键）
     if (keys_game_mode_active()) {
-        if (s_screensaver_shown) {
-            if (eeui_port_screensaver_set(false)) {
-                s_screensaver_shown = false;
-                ESP_LOGI(TAG, "游戏模式：退出屏保");
-            }
-        }
         if (s_ps_stage != 0) {
             int restore = s_ps_restore_brightness > 0 ? s_ps_restore_brightness : 80;
             display_set_brightness(restore);
@@ -154,41 +143,6 @@ static void power_check_callback(void *arg)
         if (idle_ms > OUTPUT_IDLE_TIMEOUT_MS) {
             ESP_LOGI(TAG, "输出空闲 %ums，关闭 PA", idle_ms);
             do_disable_output();
-        }
-    }
-
-    // 屏保退出兜底：屏保被禁用时，每次 timer 回调都尝试退出屏保。
-    // 不依赖 s_screensaver_shown 标志（该标志可能在会话结束时被误置为 false，
-    // 导致屏保 UI 仍在显示但软件无法退出），eeui_port_screensaver_set(false)
-    // 内部是幂等的——屏保已退出时立即返回 true。
-    if (!s_screensaver_enabled || s_ps_suspended) {
-        if (eeui_port_screensaver_set(false)) {
-            if (s_screensaver_shown) {
-                s_screensaver_shown = false;
-                ESP_LOGI(TAG, "屏保已禁用/挂起，在定时器中成功退出");
-            }
-        } else {
-            ESP_LOGW(TAG, "屏保已禁用但退出失败（LVGL 锁竞争），下次重试");
-        }
-    }
-
-    // 屏保延迟触发：进入待机（等待唤醒）后延迟指定秒数才显示，
-    // （对话结束/开机完成先保持正常表情显示，避免屏幕突然变黑）
-    // 注意：音乐播放时不进入屏保（用户听歌时需要看到歌词/进度等信息）
-    // 可通过 screensaver_enabled 配置完全禁用屏保
-    // 注意：此条件中的 s_screensaver_shown 仅在上述兜底退出成功后才可能为 false
-    if (!s_active && !s_screensaver_shown && s_screensaver_enabled && !s_ps_suspended) {
-        TickType_t now = xTaskGetTickCount();
-        uint32_t idle_ms = (now - s_idle_since_tick) * portTICK_PERIOD_MS;
-        uint32_t timeout_ms = (uint32_t)s_screensaver_timeout_sec * 1000;
-        // 如果正在播放音乐，跳过屏保触发
-        if (idle_ms > timeout_ms && !network_audio_is_playing()) {
-            if (eeui_port_screensaver_set(true)) {
-                s_screensaver_shown = true;
-                ESP_LOGI(TAG, "待机 %ums 无交互，进入屏保", idle_ms);
-            } else {
-                ESP_LOGW(TAG, "进入屏保失败（LVGL 锁竞争），下次重试");
-            }
         }
     }
 
@@ -314,10 +268,7 @@ esp_err_t power_manager_start(void)
     // 幂等检查会跳过），必须在此显式切换一次，否则 WiFi 永远停在 NONE。
     s_active = false;
     wifi_set_power_save(true);
-    // 屏保延迟触发：开机后先显示正常表情/状态，延迟 SCREENSAVER_DELAY_MS 后
-    // 由 power_check_callback 切入屏保（避免开机立即黑屏）
     s_idle_since_tick = xTaskGetTickCount();
-    s_screensaver_shown = false;
 
     // 从 NVS 恢复省电配置（配置键名在 update_config 中映射为 <=15 字符的短键）
     nvs_handle_t h;
@@ -394,14 +345,7 @@ void power_manager_set_active(bool active)
     // 卡片让位恢复表情；会话内 TTS 播报等表情变化不清卡片）
     eeui_port_clear_cards();
     if (active) {
-        // 活跃：立即退出屏保，恢复表情显示；重置屏保延迟计时
-        // 不依赖 s_screensaver_shown 标志（该标志可能因之前退出失败而不准确），
-        // eeui_port_screensaver_set(false) 内部幂等，屏保已退出时立即返回 true。
-        if (eeui_port_screensaver_set(false)) {
-            s_screensaver_shown = false;
-        } else {
-            ESP_LOGW(TAG, "活跃时退出屏保失败（LVGL 锁竞争），下次重试");
-        }
+        // 活跃：重置省电空闲计时
         // 省电模式：唤醒立即恢复进入省电前的亮度
         if (s_ps_stage != 0) {
             display_set_brightness(s_ps_restore_brightness);
@@ -410,11 +354,8 @@ void power_manager_set_active(bool active)
         }
         s_idle_since_tick = xTaskGetTickCount();
     } else {
-        // 待机：不立即进屏保，记录待机起始时间（延迟 SCREENSAVER_DELAY_MS 由定时器触发）
+        // 待机：记录待机起始时间（省电计时用）
         s_idle_since_tick = xTaskGetTickCount();
-        // 注意：不要将 s_screensaver_shown 置为 false！
-        // 如果屏保 UI 实际仍在显示（之前退出失败），s_screensaver_shown = true 是正确的，
-        // 将其置为 false 会导致后续关闭屏保时无法触发退出逻辑。
     }
     ESP_LOGI(TAG, "会话状态: %s", active ? "活跃" : "待机");
 }
@@ -442,36 +383,6 @@ void power_manager_notify_user_activity(void)
         display_set_brightness(level);
         ESP_LOGI(TAG, "用户交互：恢复被关闭的背光 %d%%", level);
     }
-
-    /* 屏保黑屏层也要撤掉：只把背光调回来画面仍是全黑，用户会以为没点亮 */
-    if (eeui_port_screensaver_set(false) && s_screensaver_shown) {
-        s_screensaver_shown = false;
-        ESP_LOGI(TAG, "用户交互：退出屏保");
-    }
-}
-
-void power_manager_set_screensaver_config(int enabled, int timeout_sec)
-{
-    if (enabled >= 0) {
-        s_screensaver_enabled = (enabled == 1);
-        // 如果用户关闭了屏保，立即尝试退出。
-        // 不依赖 s_screensaver_shown 标志（该标志可能在会话结束时被误置为 false，
-        // 导致屏保 UI 仍在显示但软件无法退出）。
-        // eeui_port_screensaver_set(false) 内部幂等，屏保已退出时立即返回 true。
-        if (!s_screensaver_enabled) {
-            if (eeui_port_screensaver_set(false)) {
-                s_screensaver_shown = false;
-                ESP_LOGI(TAG, "屏保已退出（用户关闭屏保）");
-            } else {
-                ESP_LOGW(TAG, "立即退出屏保失败（LVGL 锁竞争），将在定时器中重试");
-            }
-        }
-    }
-    if (timeout_sec > 0) {
-        s_screensaver_timeout_sec = timeout_sec;
-    }
-    ESP_LOGI(TAG, "屏保配置已更新: %s, 超时=%ds",
-             s_screensaver_enabled ? "开启" : "关闭", s_screensaver_timeout_sec);
 }
 
 void power_manager_set_power_save_config(int enabled, int dim_sec, int off_sec)
@@ -499,13 +410,8 @@ void power_manager_set_power_save_config(int enabled, int dim_sec, int off_sec)
              s_power_save_dim_sec, s_power_save_off_sec);
 }
 
-bool power_manager_is_power_save_enabled(void)
-{
-    return s_power_save_enabled;
-}
-
 // ==================== 省电临时挂起（OTA 升级等） ====================
-// 与 s_power_save_enabled 分开：不动用户配置，只在挂起期间让省电/屏保逻辑整体跳过。
+// 与 s_power_save_enabled 分开：不动用户配置，只在挂起期间让省电逻辑整体跳过。
 bool power_manager_is_power_save_suspended(void)
 {
     return s_ps_suspended;
@@ -517,21 +423,18 @@ void power_manager_suspend_power_save(bool suspend)
     s_ps_suspended = suspend;
 
     if (suspend) {
-        // 进入挂起：立刻退出屏保并恢复进入省电前的亮度，避免弹窗一出现就是暗屏
+        // 进入挂起：恢复进入省电前的亮度，避免弹窗一出现就是暗屏
         if (s_mutex) xSemaphoreTake(s_mutex, portMAX_DELAY);
         if (s_ps_stage != 0) {
             display_set_brightness(s_ps_restore_brightness);
             s_ps_stage = 0;
         }
         if (s_mutex) xSemaphoreGive(s_mutex);
-        if (eeui_port_screensaver_set(false)) {
-            s_screensaver_shown = false;
-        }
-        ESP_LOGI(TAG, "省电/屏保已挂起（升级流程），用户配置保持 %s", s_power_save_enabled ? "开启" : "关闭");
+        ESP_LOGI(TAG, "省电已挂起（升级流程），用户配置保持 %s", s_power_save_enabled ? "开启" : "关闭");
     } else {
         // 恢复：重置空闲计时，避免刚显示完就又立刻变暗
         s_idle_since_tick = xTaskGetTickCount();
         s_last_output_tick = s_idle_since_tick;
-        ESP_LOGI(TAG, "省电/屏保已恢复（沿用原配置：%s）", s_power_save_enabled ? "开启" : "关闭");
+        ESP_LOGI(TAG, "省电已恢复（沿用原配置：%s）", s_power_save_enabled ? "开启" : "关闭");
     }
 }

@@ -22,7 +22,7 @@
 #include "intercom.h"
 #include "launcher.h"
 #include <time.h>
-#include <sys/time.h>  /* settimeofday（stc_time 同步系统时间，屏保时钟用） */
+#include <sys/time.h>  /* settimeofday（stc_time 同步系统时间） */
 
 /* 字幕 TTS 同步状态（定义在 callback_commands.c） */
 #include "tts_state.h"
@@ -1367,16 +1367,16 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
                     else if (strncmp(type->valuestring, "intercom_", 9) == 0) {
                         intercom_handle_json(json);
                     }
-                    // 处理 stc_time - 服务端时间戳：设置系统时间（屏保时钟用），回复 cts_time
+                    // 处理 stc_time - 服务端时间戳：设置系统时间，回复 cts_time
                     else if (strcmp(type->valuestring, "stc_time") == 0) {
                         cJSON *stc_time = cJSON_GetObjectItem(json, "stc_time");
                         if (stc_time && cJSON_IsString(stc_time)) {
-                            // 服务器秒级时间戳 → 设置系统时间（屏保/日志时间戳使用）
+                            // 服务器秒级时间戳 → 设置系统时间（日志时间戳使用）
                             long ts = atol(stc_time->valuestring);
                             if (ts > 1000000000) {  // 合理范围（2001 年之后）
                                 struct timeval tv = { .tv_sec = ts, .tv_usec = 0 };
                                 settimeofday(&tv, NULL);
-                                // 时区固定北京时间（CST-8），屏保显示本地时间
+                                // 时区固定北京时间（CST-8），日志显示本地时间
                                 setenv("TZ", "CST-8", 1);
                                 tzset();
                                 // 打印可读时间便于排查（时间不对时先看这里：
@@ -1908,7 +1908,13 @@ esp_err_t websocket_init(void)
         .enable_close_reconnect = true,    // 服务端关闭连接后由库自动重连（否则库任务退出后需手动重启，易卡死）
         .reconnect_timeout_ms = 3000,      // 断线后 3 秒重连
         .network_timeout_ms = 15000,       // 15秒网络超时（WiFi 网络延迟可能较大）
-        .skip_cert_common_name_check = true,  // 跳过证书 CN 验证（开发阶段启用，生产环境建议改为 false）
+        // 启用完整证书校验（SNI + CN/SAN）。
+        // 之前 skip_cert_common_name_check=true 会连带禁用 SNI，导致 Caddy 等
+        // 按 SNI 分发证书的反向代理无法识别域名，TLS 握手直接失败
+        // （日志表现：skip_common_name=true: SNI disabled + mbedtls_ssl_handshake -0x7780）。
+        // ESP-IDF v6.1 的 esp_crt_bundle_attach 已内置 Let's Encrypt 根证书，
+        // 可正常校验 wss://ai.zlovey.top 这类 LE 签发的证书。
+        .skip_cert_common_name_check = false,
         .crt_bundle_attach = esp_crt_bundle_attach,
         // 音频帧经 WS 大流量下发，websocket 任务必须及时处理：
         // 默认优先级 5 + tskNO_AFFINITY 可能被调度到 core1 被 wakenet(7) 抢占，

@@ -29,6 +29,7 @@
 #include "eeui_port.h"
 #include "esp_log.h"
 #include "esp_http_client.h"
+#include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "esp_spiffs.h"
 #include "cJSON.h"
@@ -194,6 +195,10 @@ static uint8_t *download_file(const char *url, size_t *out_size)
     cfg.url = url;
     cfg.timeout_ms = 15000;
     cfg.keep_alive_enable = false;
+    // 挂载证书 bundle：否则 HTTPS 请求报 "No server verification option set"，
+    // TLS 握手失败（日志表现：mbedtls_ssl_handshake -0x7780 / SSL_SETUP_FAILED）。
+    // esp_crt_bundle_attach 内置含 Let's Encrypt 根证书，可校验 wss/https 域名证书。
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
     // 默认 1KB 接收缓冲意味着每收 1KB 就多一次 select/recv 系统调用，
     // 大文件（几百 KB 的 GIF）会被系统调用开销拖到几十 KB/s。
     // memfix23：4KB → 2KB。ai-vox3 常驻 AFE 后内部最大连续块常只有 3KB，
@@ -209,7 +214,10 @@ static uint8_t *download_file(const char *url, size_t *out_size)
 
     esp_err_t err = esp_http_client_open(client, 0);
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "HTTP 连接失败: %s, url=%s", esp_err_to_name(err), url);
+        ESP_LOGW(TAG, "HTTP 连接失败: %s, url=%s (内部堆 free=%u largest=%u)",
+                 esp_err_to_name(err), url,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
         esp_http_client_cleanup(client);
         return NULL;
     }
@@ -878,17 +886,29 @@ static void download_gifs_task(void *arg)
     char device_id[64];
     device_id_get(device_id, sizeof(device_id));
 
-    // 先尝试从 API 获取表情列表（最多重试 3 次）
-    // 每次重试间隔 3 秒，避免服务器短暂繁忙/网络抖动导致立即 fallback 到默认表情包
+    // 先尝试从 API 获取表情列表（最多重试 8 次）
+    // 开机阶段内部 RAM 最紧张：mbedtls_ssl_setup 需要一块约 20KB 内部 RAM
+    // （16KB in + 4KB out + SSL 上下文），若与 WS 握手/其它 HTTPS 同时申请会返回
+    // -0x008D（PSA_ERROR_INSUFFICIENT_MEMORY）。原 3 次×3s 窗口太短常全部失败，
+    // 导致表情一直「未找到」。先等最大连续块回暖，再逐步拉长重试间隔。
+    for (int i = 0; i < 20; i++) {
+        size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (largest >= 24576) break;
+        ESP_LOGI(TAG, "等待内部 RAM 回暖（largest=%u，第 %d 次）", (unsigned)largest, i + 1);
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
     bool ok = false;
-    for (int retry = 0; retry < 3; retry++) {
+    const int api_retry_max = 8;
+    for (int retry = 0; retry < api_retry_max; retry++) {
         ok = download_from_api(http_base, device_id);
         if (ok) {
             break;
         }
-        ESP_LOGW(TAG, "API 模式失败 (retry %d/3)，3s 后重试", retry + 1);
-        if (retry < 2) {
-            vTaskDelay(pdMS_TO_TICKS(3000));
+        int wait_ms = (retry < 3) ? 3000 : 6000;
+        ESP_LOGW(TAG, "API 模式失败 (retry %d/%d)，%dms 后重试",
+                 retry + 1, api_retry_max, wait_ms);
+        if (retry < api_retry_max - 1) {
+            vTaskDelay(pdMS_TO_TICKS(wait_ms));
         }
     }
 

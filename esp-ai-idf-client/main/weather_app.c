@@ -35,6 +35,7 @@
 #include "driver/gpio.h"
 #include "eeui_port.h"
 #include "esp_http_client.h"
+#include "esp_crt_bundle.h"
 #include "esp_log.h"
 #include "esp_random.h"
 #include "esp_timer.h"
@@ -1289,6 +1290,8 @@ static int http_get_str(const char *url, char *out, size_t out_size)
         .timeout_ms = 12000,
         .buffer_size = 1024,
         .buffer_size_tx = 512,
+        // 挂载证书 bundle，HTTPS 请求才能校验服务器证书
+        .crt_bundle_attach = esp_crt_bundle_attach,
     };
     esp_http_client_handle_t cli = esp_http_client_init(&cfg);
     if (!cli) return -1;

@@ -24,6 +24,7 @@
 #include "esp_spiffs.h"
 #include "esp_log.h"
 #include "esp_http_client.h"
+#include "esp_crt_bundle.h"
 #include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "cJSON.h"
@@ -357,6 +358,8 @@ static void sd_dl_task(void *arg)
     cfg.timeout_ms = 120000;
     cfg.keep_alive_enable = false;
     cfg.buffer_size = 4096;
+    // 挂载证书 bundle，HTTPS 请求才能校验服务器证书
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
 
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     int http_status = -1;

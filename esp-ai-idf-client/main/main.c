@@ -552,42 +552,6 @@ void app_main(void)
         ESP_LOGE(TAG, "蓝牙音箱模块初始化失败");
     }
 
-    // 从 NVS 恢复屏保配置（重启后保持之前设置的屏保开关和超时）
-    {
-        nvs_handle_t h;
-        if (nvs_open("esp-ai-kv", NVS_READONLY, &h) == ESP_OK) {
-            char buf[16] = {0};
-            size_t sz = sizeof(buf);
-
-            // 屏保开关（先在当前作用域声明，下面恢复超时需复用）
-            bool ss_enabled = false;
-            bool ss_enabled_found = false;
-
-            // 恢复屏保开关（ss_enabled = screensaver_enabled 短键名）
-            if (nvs_get_str(h, "ss_enabled", buf, &sz) == ESP_OK) {
-                ss_enabled = (strcmp(buf, "true") == 0 || strcmp(buf, "1") == 0);
-                ss_enabled_found = true;
-                power_manager_set_screensaver_config(ss_enabled ? 1 : 0, -1);
-                ESP_LOGI(TAG, "从 NVS 恢复屏保开关: %s", ss_enabled ? "开启" : "关闭");
-            }
-
-            // 恢复屏保超时（ss_timeout = screensaver_timeout 短键名）
-            sz = sizeof(buf);
-            memset(buf, 0, sizeof(buf));
-            if (nvs_get_str(h, "ss_timeout", buf, &sz) == ESP_OK) {
-                int sec = atoi(buf);
-                if (sec >= 5 && sec <= 600) {
-                    // 使用已恢复的开关值，不硬编码为 true！
-                    // 若 ss_enabled 未找到（NVS 无记录），则默认启用屏保
-                    power_manager_set_screensaver_config(ss_enabled_found ? (ss_enabled ? 1 : 0) : 1, sec);
-                    ESP_LOGI(TAG, "从 NVS 恢复屏保超时: %d秒（开关=%s）", sec, ss_enabled ? "开" : "关");
-                }
-            }
-
-            nvs_close(h);
-        }
-    }
-
     // 从 NVS 恢复音量（与 Arduino ext2 键一致，移植自 Arduino volume 持久化）
     {
         nvs_handle_t h;

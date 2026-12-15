@@ -116,6 +116,17 @@ static void event_handler(void *arg, esp_event_base_t event_base,
         s_provisioning_mode = false;
         taskEXIT_CRITICAL(&s_wifi_lock);
         xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
+        // 连接/重连成功后刷新 RSSI：DISCONNECTED 会把它置 -127，而 wifi_after_connected()
+        // 只在开机执行一次。发生过 wifi_force_reconnect() 后（WS 断联自愈会触发）这里不
+        // 刷新的话，信号图标会永远停在 0 格，尽管 WiFi 已重新拿到 IP。
+        {
+            wifi_ap_record_t ap_info;
+            if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
+                s_wifi_rssi = ap_info.rssi;
+            } else {
+                s_wifi_rssi = -127;
+            }
+        }
         // 网络就绪：通知 WebSocket 立即建立连接（上电时它可能先于 DHCP 创建）
         websocket_on_network_up();
         // 记录本次成功连接的 WiFi（SSID + 密码），供设置页切换网络用
@@ -590,6 +601,12 @@ bool wifi_get_ip_str(char *buf, size_t buf_len)
 /* 信号强度 dBm；未连接返回 -127 */
 int wifi_get_rssi(void)
 {
+    // 图标/界面定时轮询：直接从驱动取当前值刷新缓存，信号会随环境变化，
+    // 也覆盖重连后未走 wifi_after_connected 的场景
+    wifi_ap_record_t ap_info;
+    if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
+        s_wifi_rssi = ap_info.rssi;
+    }
     return s_wifi_rssi;
 }
 

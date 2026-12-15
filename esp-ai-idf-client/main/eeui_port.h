@@ -225,13 +225,6 @@ void *eeui_port_get_panel_io(void);
 void eeui_port_lvgl_unlock(void);
 
 /**
- * 屏保开关（省电模式时钟）
- * @param active true=进入屏保（纯黑 + 居中时间 + 背光调暗），false=退出恢复
- * 由 power_manager 待机/活跃状态切换时调用；无屏板型（C3 headless）自动忽略
- */
-bool eeui_port_screensaver_set(bool active);
-
-/**
  * 通用卡片渲染（show_card 指令）
  * @param json_str JSON 描述的卡片（协议见 eeui_port.cpp show_card 模块注释）
  * 原生 LVGL 渲染，支持大号数字字体/中文字体/天气符号；

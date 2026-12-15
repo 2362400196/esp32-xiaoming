@@ -605,7 +605,7 @@ void game_mode_enter_file(const char *path)
     eeui_port_hide_launcher();
     /* 游戏期间屏蔽表情/字幕/下载进度等后台 UI，避免盖住游戏画面 */
     eeui_port_set_ui_suspended(true);
-    /* 游戏期间跳过屏保/省电，这里刷新一次空闲计时，避免退出后立刻黑屏 */
+    /* 游戏期间跳过省电，这里刷新一次空闲计时，避免退出后立刻黑屏 */
     power_manager_notify_user_activity();
     ESP_LOGI(TAG, "进入游戏模式，运行: %s", path);
     if (!lua_commands_start_file(path, true)) {
@@ -631,7 +631,7 @@ void game_mode_exit(void)
     // 先关掉按键事件模式，让 Lua 脚本的 keys.game() 循环尽快退出
     keys_set_game_mode(false);
     lua_commands_stop();
-    /* 游戏期间屏保/省电被跳过，空闲计时早已超时：
+    /* 游戏期间省电被跳过，空闲计时早已超时：
      * 退出时刷新计时并恢复亮度，否则回到主界面会立刻黑屏 */
     power_manager_notify_user_activity();
 }

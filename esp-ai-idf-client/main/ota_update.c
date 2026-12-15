@@ -116,7 +116,7 @@ static int parse_ota_response(const char *json_str, char *bin_url, size_t url_si
 }
 
 // ==================== 升级询问弹窗 + 省电挂起 ====================
-// 全程（询问 → 下载 → 完成/失败）挂起省电与屏保，不修改用户保存的省电配置
+// 全程（询问 → 下载 → 完成/失败）挂起省电，不修改用户保存的省电配置
 static void ota_ps_suspend(void)
 {
     power_manager_suspend_power_save(true);
@@ -425,6 +425,8 @@ esp_err_t ota_check_and_update(const char *server_base_url)
         .timeout_ms = 5000,
         // 不强制 transport_type，由 ESP-IDF 根据 URL scheme 自动选择
         // https:// 走 TLS（默认），http:// 走 TCP，避免强制明文带来的安全风险
+        // 挂载证书 bundle，HTTPS 请求才能校验服务器证书
+        .crt_bundle_attach = esp_crt_bundle_attach,
     };
 
     esp_http_client_handle_t client = esp_http_client_init(&config);
@@ -576,7 +578,7 @@ esp_err_t ota_check_and_update(const char *server_base_url)
         display_show_ota_status("升级失败，继续使用当前版本", true);
         vTaskDelay(pdMS_TO_TICKS(4000));
         display_clear_ota_progress();
-        ota_ps_resume();   // 升级流程结束，恢复省电/屏保原状态
+        ota_ps_resume();   // 升级流程结束，恢复省电原状态
 
         // 回滚到当前分区（确保启动分区是当前运行的分区）
         const esp_partition_t *running = esp_ota_get_running_partition();
