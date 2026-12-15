@@ -18,3 +18,15 @@ jobs:
           esp_idf_version: v6.1.1
           target: esp32s31
           path: esp-ai-idf-client
+
+      - name: 上传固件产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-esp32s31
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            esp-ai-idf-client/build/esp-ai-idf-client.bin
+            esp-ai-idf-client/build/bootloader/bootloader.bin
+            esp-ai-idf-client/build/partition_table/partition-table.bin
+            esp-ai-idf-client/build/ota_data_initial.bin
