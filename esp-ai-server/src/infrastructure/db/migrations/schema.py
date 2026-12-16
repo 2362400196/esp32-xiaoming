@@ -25,11 +25,14 @@ async def _ensure_column(conn, table: str, column: str, ddl: str, existing: set[
 
     - 列已存在：静默跳过（正常幂等路径，不产生日志噪音）
     - ALTER 真正失败（锁超时、磁盘错误等）：记 WARNING，避免 schema 与模型静默漂移
+    - ALTER 成功后把新列名加入 existing 集合，后续迁移逻辑（如
+      _migrate_agent_type_to_engine）依赖最新列集合判断
     """
     if column in existing:
         return
     try:
         await conn.execute(text(ddl))
+        existing.add(column)  # 更新集合，后续迁移判断用最新列结构
         logger.info(f"[DB] 迁移: {table} 表增加 {column} 列")
     except Exception as e:
         logger.warning(f"[DB] 迁移: {table}.{column} ALTER 失败: {e}")
