@@ -96,11 +96,11 @@ class AgentTask:
 
     task_id: str
     tool_name: str  # 派发入口名（内置=工具名，自定义=agent_<id>）
-    real_tool: str = ""  # 后台真正执行的工具（make_app 型；general 型为空）
+    real_tool: str = ""  # 后台真正执行的工具（make_app/picture_book 型；general 型为空）
     agent_name: str = ""
     agent_id: str = ""  # Agent 定义 id（general 型后台按 id 回查工具箱）
-    agent_type: str = "make_app"  # make_app=固定管线 / general=LLM 工具循环
-    agent_prompt: str = ""  # Agent 专属人设（两种类型都并入 system prompt）
+    engine: str = "make_app"  # make_app=固定管线 / general=LLM工具循环 / picture_book=绘本管线
+    agent_prompt: str = ""  # Agent 专属人设（三种引擎都并入 system prompt）
     agent_tools: list = field(default_factory=list)  # general 型工具箱
     device_id: str = ""
     arguments: dict = field(default_factory=dict)
@@ -171,18 +171,18 @@ async def dispatch_long_task(tool_manager, tool_name: str, arguments: dict) -> s
             a_tools = _json.loads(a_tools)
         except Exception:
             a_tools = []
-    a_type = agent.get("agent_type") or (
+    a_engine = agent.get("engine") or (
         "general" if (tool_name.startswith("agent_") and not agent.get("tool_name")) else "make_app"
     )
     task = AgentTask(
         task_id=uuid.uuid4().hex[:12],
         # tool_name 存派发入口名（内置=工具名，自定义=agent_<id>，仅日志/追踪用）
         tool_name=tool_name,
-        # real_tool 才是后台真正要调的工具（make_app 型；general 型走工具循环）
-        real_tool=(agent.get("tool_name") or tool_name) if a_type != "general" else "",
+        # real_tool 才是后台真正要调的工具（make_app/picture_book 型；general 型走工具循环）
+        real_tool=(agent.get("tool_name") or tool_name) if a_engine != "general" else "",
         agent_name=agent_name,
         agent_id=str(agent.get("id") or ""),
-        agent_type=a_type,
+        engine=a_engine,
         agent_prompt=str(agent.get("prompt") or ""),
         agent_tools=[str(t) for t in (a_tools or [])],
         device_id=getattr(tool_manager, "device_id", "") or "",
@@ -729,7 +729,7 @@ async def _run_long_task(tool_manager, task: AgentTask) -> None:
         _t0 = time.time()
         args = dict(task.arguments)
         real_tool = task.real_tool or task.tool_name
-        if task.agent_type == "general":
+        if task.engine == "general":
             # 通用 Agent：LLM 工具循环，done 文本直接作为完成总结
             _set_phase(task, "正在理解任务")
             task.finished_at = time.time()
@@ -737,7 +737,29 @@ async def _run_long_task(tool_manager, task: AgentTask) -> None:
             task.summary = _summarize(await _run_general_agent(tool_manager, task))
             logger.info(f"[AgentTask] 任务 {task.task_id} 通用循环结束 "
                         f"({time.time() - _t0:.1f}s, summary={task.summary[:60]})")
+        elif task.engine == "picture_book":
+            # 绘本引擎：独立管线，不经过应用安装，直接逐页画插画+TTS播放
+            _set_phase(task, "正在编绘本故事")
+            _push_progress(tool_manager, task.agent_name, "正在编绘本故事")
+            result = await tool_manager.call_tool(
+                real_tool or "make_picture_book",
+                _filter_tool_args(real_tool or "make_picture_book", args),
+                use_cache=False,
+                timeout=LONG_TASK_TIMEOUT,
+            )
+            task.finished_at = time.time()
+            text = _summarize(result)
+            if any(mark in text.lower() for mark in _FAIL_MARKS):
+                task.status = "failed"
+            else:
+                task.status = "done"
+                # 绘本成功后设备自己逐页念故事，服务端不补播报
+                task.quiet = True
+            task.summary = text
+            logger.info(f"[AgentTask] 任务 {task.task_id} 绘本管线结束 "
+                        f"({time.time() - _t0:.1f}s, status={task.status})")
         else:
+            # make_app 引擎：固定管线（生成 Lua → 校验修复 → 安装）
             # 轻量派发的 make_app 没有 code：后台 Agent 自己生成 Lua 源码
             if real_tool == "make_app" and not args.get("code"):
                 args["code"] = await _generate_lua_code(

@@ -36,8 +36,8 @@
           </div>
         </div>
         <div class="meta-row">
-          <span class="meta-item" :class="{ mint: a.agent_type === 'general' }">
-            {{ a.agent_type === 'general' ? `通用 · ${(a.tools || []).length} 个工具` : '生成应用' }}
+          <span class="meta-item" :class="{ mint: a.engine === 'general' }">
+            {{ a.engine === 'general' ? `通用 · ${(a.tools || []).length} 个工具` : a.engine === 'picture_book' ? '绘本管线' : '生成应用' }}
           </span>
           <span class="meta-sep">·</span>
           <span class="meta-item">{{ a.enabled ? '已启用' : '已停用·回退直调' }}</span>
@@ -139,17 +139,19 @@
           </div>
 
           <div class="form-row">
-            <span class="field-label">类型</span>
+            <span class="field-label">引擎</span>
             <div class="type-seg">
-              <button type="button" class="seg-btn" :class="{ active: form.agent_type === 'make_app' }"
-                @click="form.agent_type = 'make_app'">生成应用</button>
-              <button type="button" class="seg-btn" :class="{ active: form.agent_type === 'general' }"
-                @click="form.agent_type = 'general'">通用 Agent</button>
+              <button type="button" class="seg-btn" :class="{ active: form.engine === 'make_app' }"
+                @click="form.engine = 'make_app'">生成应用</button>
+              <button type="button" class="seg-btn" :class="{ active: form.engine === 'picture_book' }"
+                @click="form.engine = 'picture_book'">绘本</button>
+              <button type="button" class="seg-btn" :class="{ active: form.engine === 'general' }"
+                @click="form.engine = 'general'">通用 Agent</button>
             </div>
-            <span class="field-hint inline">{{ form.agent_type === 'general' ? '带工具箱自主干活：模型自己决定调哪个工具、调几次' : '现场写 Lua 应用装到桌面（固定管线，更快更稳）' }}</span>
+            <span class="field-hint inline">{{ form.engine === 'general' ? '带工具箱自主干活：模型自己决定调哪个工具、调几次' : form.engine === 'picture_book' ? '独立绘本管线：现场编故事、逐页画插画、边播边念，不装桌面应用' : '现场写 Lua 应用装到桌面（固定管线，更快更稳）' }}</span>
           </div>
 
-          <div v-if="form.agent_type === 'general'" class="form-row">
+          <div v-if="form.engine === 'general'" class="form-row">
             <span class="field-label">工具箱</span>
             <div class="toolbox-summary">
               <div class="picked-chips">
@@ -173,10 +175,10 @@
           <div class="form-row">
             <span class="field-label">专属人设</span>
             <textarea v-model="form.prompt" class="input code-area" rows="6"
-              :placeholder="form.agent_type === 'general'
+              :placeholder="form.engine === 'general'
                 ? '可选。任务执行时并入系统提示词。如：你是生活助理，做事稳妥，结果讲重点'
-                : '可选。生成 Lua 代码时并入系统提示词。如：你擅长写文字冒险类游戏，界面简洁、按键操作流畅'"></textarea>
-            <span v-if="form.agent_type !== 'general'" class="field-hint inline">留空则用通用人设。生成应用型后台会<b>自动附带</b>：① ESP32-S3 Lua 开发专家骨架（只输出代码）② 设备写法指南（三个按键 A/B/长按、屏幕 240x240、23 个内置模块、看门狗规则）③ 语法校验+自动修复循环——你的专属人设会追加在这些之后，写专长偏好即可，不用重复设备参数</span>
+                : '可选。生成内容时并入系统提示词。如：你擅长写文字冒险类游戏，界面简洁、按键操作流畅'"></textarea>
+            <span v-if="form.engine !== 'general'" class="field-hint inline">留空则用通用人设。生成应用型后台会<b>自动附带</b>：① ESP32-S3 Lua 开发专家骨架（只输出代码）② 设备写法指南（三个按键 A/B/长按、屏幕 240x240、23 个内置模块、看门狗规则）③ 语法校验+自动修复循环——你的专属人设会追加在这些之后，写专长偏好即可，不用重复设备参数</span>
             <span v-else class="field-hint inline">留空则用通用人设</span>
           </div>
 
@@ -323,7 +325,7 @@ function openToolPicker() {
 }
 
 function defaultForm() {
-  return { id: '', name: '', description: '', prompt: '', icon_char: '', enabled: true, agent_type: 'make_app', tools: [] }
+  return { id: '', name: '', description: '', prompt: '', icon_char: '', enabled: true, engine: 'make_app', tools: [] }
 }
 
 function body(res) { return res?.data || res }
@@ -425,7 +427,7 @@ function openEditor(a = null) {
     ? {
         id: a.id, name: a.name, description: a.description, prompt: a.prompt || '',
         icon_char: a.icon_char || '', enabled: !!a.enabled,
-        agent_type: a.agent_type || 'make_app', tools: [...(a.tools || [])],
+        engine: a.engine || 'make_app', tools: [...(a.tools || [])],
       }
     : defaultForm()
   editorOpen.value = true
@@ -435,13 +437,13 @@ async function saveAgent() {
   const f = form.value
   if (!f.name.trim()) { emit('toast', '请输入 Agent 名称'); return }
   if (!f.description.trim()) { emit('toast', '请输入能力描述（设备端 AI 靠它决定派给谁）'); return }
-  if (f.agent_type === 'general' && !f.tools.length) { emit('toast', '通用 Agent 至少勾选一个工具'); return }
+  if (f.engine === 'general' && !f.tools.length) { emit('toast', '通用 Agent 至少勾选一个工具'); return }
   saving.value = true
   try {
     const payload = {
       name: f.name.trim(), description: f.description.trim(), prompt: f.prompt.trim(),
       icon_char: f.icon_char.trim(), enabled: !!f.enabled,
-      agent_type: f.agent_type, tools: f.tools,
+      engine: f.engine, tools: f.tools,
     }
     const res = f.id ? body(await api.updateAgent(f.id, payload)) : body(await api.createAgent(payload))
     if (res && res.code === 0) {
@@ -461,7 +463,7 @@ async function toggleAgent(a) {
   try {
     const res = body(await api.updateAgent(a.id, {
       name: a.name, description: a.description, prompt: a.prompt || '', icon_char: a.icon_char || '',
-      enabled: !a.enabled, agent_type: a.agent_type || 'make_app', tools: a.tools || [],
+      enabled: !a.enabled, engine: a.engine || 'make_app', tools: a.tools || [],
     }))
     if (res && res.code === 0) {
       a.enabled = !a.enabled

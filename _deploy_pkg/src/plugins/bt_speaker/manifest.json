@@ -1,0 +1,13 @@
+{
+  "id": "bt_speaker",
+  "name": "蓝牙音箱",
+  "version": "1.0.0",
+  "author": "system",
+  "description": "语音控制蓝牙音箱：说'打开蓝牙/连接蓝牙音箱'自动配对或回连，'关闭蓝牙'断开。仅支持带经典蓝牙的设备（ESP32-S31）",
+  "api_version": "1.0",
+  "requires": [],
+  "config_fields": [],
+  "permissions": [
+    "device"
+  ]
+}

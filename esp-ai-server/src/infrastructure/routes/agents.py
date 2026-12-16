@@ -11,10 +11,10 @@ agents 表是全服共享的（无 user_id），条目直接影响**所有设备
 - GET    /api/v1/agents            - 列表（含停用）
 - GET    /api/v1/agents/catalog    - 通用 Agent 可勾选的工具箱目录（精选白名单）
 - GET    /api/v1/agents/tasks      - 最近后台任务（可按 device_id 过滤）
-- POST   /api/v1/agents            - 新建（make_app 生成型 / general 通用工具循环型）
-- PUT    /api/v1/agents/{id}       - 更新（名称/描述/人设/类型/工具箱/图标/启停/排序）
+- POST   /api/v1/agents            - 新建（make_app/general/picture_book 三种引擎）
+- PUT    /api/v1/agents/{id}       - 更新（名称/描述/人设/引擎/工具箱/图标/启停/排序）
 - DELETE /api/v1/agents/{id}       - 删除
-- POST   /api/v1/agents/reset      - 恢复内置三 Agent（补种缺失的内置项）
+- POST   /api/v1/agents/reset      - 恢复内置 Agent（补种缺失的内置项）
 """
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ from sqlalchemy import select
 from src.infrastructure.db.models.agent import (
     AGENT_TYPE_GENERAL,
     AGENT_TYPE_MAKE_APP,
+    AGENT_TYPE_PICTURE_BOOK,
     AgentModel,
 )
 from src.infrastructure.db.models.user import UserModel
@@ -58,18 +59,18 @@ class AgentSaveRequest(BaseModel):
     description: str = Field(default="", max_length=2000,
                              description="能力描述：什么需求该派给它（设备端 LLM 看得见）")
     prompt: str = Field(default="", max_length=8000,
-                        description="专属人设：并入后台 system prompt（两种类型都生效）")
+                        description="专属人设：并入后台 system prompt（三种引擎都生效）")
     icon_char: str = Field(default="", max_length=8, description="桌面图标单字（可选）")
-    agent_type: str = Field(default=AGENT_TYPE_MAKE_APP,
-                            description="make_app=生成应用固定管线 / general=通用工具循环")
+    engine: str = Field(default=AGENT_TYPE_MAKE_APP,
+                        description="make_app=生成应用固定管线 / general=通用工具循环 / picture_book=绘本管线")
     tools: list[str] = Field(default=[], description="general 型的工具箱（工具名列表）")
     enabled: bool = True
     sort: int = Field(default=100, ge=0, le=9999)
 
-    def validate_type(self) -> None:
-        if self.agent_type not in (AGENT_TYPE_MAKE_APP, AGENT_TYPE_GENERAL):
-            raise HTTPException(400, f"未知 Agent 类型: {self.agent_type}")
-        if self.agent_type == AGENT_TYPE_GENERAL:
+    def validate_engine(self) -> None:
+        if self.engine not in (AGENT_TYPE_MAKE_APP, AGENT_TYPE_GENERAL, AGENT_TYPE_PICTURE_BOOK):
+            raise HTTPException(400, f"未知 Agent 引擎: {self.engine}")
+        if self.engine == AGENT_TYPE_GENERAL:
             if not self.tools:
                 raise HTTPException(400, "通用 Agent 至少要勾选一个工具")
             # 白名单 = 静态工具 + 开发者脚本（lua_script_*）
@@ -137,7 +138,7 @@ async def list_agent_tasks(
                 "real_tool": t.real_tool,
                 "agent_name": t.agent_name,
                 "agent_id": t.agent_id,
-                "agent_type": t.agent_type,
+                "engine": t.engine,
                 "status": t.status,
                 # 阶段进度：前端据此显示"它在干什么"，不用再只有一个黑箱的"执行中"
                 "phase": t.phase,
@@ -157,15 +158,16 @@ async def list_agent_tasks(
 async def create_agent(req: AgentSaveRequest, _: UserModel = Depends(get_current_user)):
     if not req.description.strip():
         raise HTTPException(400, "能力描述不能为空（设备端 LLM 靠它决定派给谁）")
-    req.validate_type()
-    is_general = req.agent_type == AGENT_TYPE_GENERAL
+    req.validate_engine()
+    is_general = req.engine == AGENT_TYPE_GENERAL
+    is_picture_book = req.engine == AGENT_TYPE_PICTURE_BOOK
     async with get_session_ctx() as session:
         agent = AgentModel(
             id=new_agent_id(),
             name=req.name.strip(),
             description=req.description.strip(),
-            tool_name="general" if is_general else "make_app",
-            agent_type=req.agent_type,
+            tool_name="make_picture_book" if is_picture_book else ("general" if is_general else "make_app"),
+            engine=req.engine,
             tools=_json.dumps(req.tools, ensure_ascii=False),
             prompt=req.prompt.strip(),
             icon_char=req.icon_char.strip(),
@@ -177,7 +179,7 @@ async def create_agent(req: AgentSaveRequest, _: UserModel = Depends(get_current
         data = agent.to_dict()
     data["dispatch_key"] = agent_dispatch_key(data)
     await _refresh()
-    logger.info(f"[Agents] 新建 Agent: {agent.name} ({agent.id}, type={req.agent_type}, "
+    logger.info(f"[Agents] 新建 Agent: {agent.name} ({agent.id}, engine={req.engine}, "
                 f"tools={len(req.tools) if is_general else 0})")
     return {"code": 0, "message": "ok", "data": data}
 
@@ -189,7 +191,7 @@ async def update_agent(agent_id: str, req: AgentSaveRequest, _: UserModel = Depe
         if not agent:
             raise HTTPException(404, "Agent 不存在")
         if agent.builtin:
-            # 内置 Agent 类型/绑定工具不动（dispatch_key 稳定性依赖它），其余字段可改
+            # 内置 Agent 引擎/绑定工具不动（dispatch_key 稳定性依赖它），其余字段可改
             agent.name = req.name.strip() or agent.name
             agent.description = req.description.strip()
             agent.prompt = req.prompt.strip()
@@ -197,16 +199,17 @@ async def update_agent(agent_id: str, req: AgentSaveRequest, _: UserModel = Depe
             agent.enabled = req.enabled
             agent.sort = req.sort
         else:
-            req.validate_type()
-            is_general = req.agent_type == AGENT_TYPE_GENERAL
+            req.validate_engine()
+            is_general = req.engine == AGENT_TYPE_GENERAL
+            is_picture_book = req.engine == AGENT_TYPE_PICTURE_BOOK
             agent.name = req.name.strip() or agent.name
             agent.description = req.description.strip()
             agent.prompt = req.prompt.strip()
             agent.icon_char = req.icon_char.strip()
             agent.enabled = req.enabled
             agent.sort = req.sort
-            agent.agent_type = req.agent_type
-            agent.tool_name = "general" if is_general else "make_app"
+            agent.engine = req.engine
+            agent.tool_name = "make_picture_book" if is_picture_book else ("general" if is_general else "make_app")
             agent.tools = _json.dumps(req.tools, ensure_ascii=False)
         data = agent.to_dict()
     data["dispatch_key"] = agent_dispatch_key(data)
@@ -230,7 +233,7 @@ async def delete_agent(agent_id: str, _: UserModel = Depends(get_current_user)):
 
 @router.post("/reset")
 async def reset_builtin_agents(_: UserModel = Depends(get_current_user)):
-    """恢复内置三 Agent：补种缺失的内置项（已存在的跳过，不覆盖用户改动）"""
+    """恢复内置 Agent：补种缺失的内置项（已存在的跳过，不覆盖用户改动）"""
     from src.infrastructure.db.models.agent import AgentModel as _A
     added = []
     async with get_session_ctx() as session:

@@ -1,0 +1,587 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+	<meta http-equiv="Pragma" content="no-cache">
+	<meta http-equiv="Expires" content="0">
+	<title>MCP 服务器管理</title>
+<style>
+:root {
+  --mint: #10b981; --mint-deep: #059669; --mint-soft: rgba(16,185,129,0.1);
+  --mint-border: rgba(16,185,129,0.25); --text-main: #12212e; --text-sub: #5b6b78;
+  --bg: #e9f0f4; --border: rgba(0,0,0,0.06); --danger: #ef4444; --danger-soft: rgba(239,68,68,0.1);
+  --radius: 18px; --radius-sm: 12px; --shadow: 0 2px 10px rgba(23,52,74,0.06);
+  --glass: linear-gradient(155deg, rgba(255,255,255,0.85), rgba(255,255,255,0.55));
+  --glass-border: rgba(255,255,255,0.6);
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; padding: 0; font-family: 'PingFang SC', 'HarmonyOS Sans SC', 'Microsoft YaHei', system-ui, sans-serif;
+  background: var(--bg); color: var(--text-main); min-height: 100vh;
+}
+.container { max-width: 720px; margin: 0 auto; padding: 20px 16px 40px; }
+.header { margin-bottom: 20px; }
+.header h1 { font-size: 20px; font-weight: 800; margin: 0 0 4px; }
+.header p { font-size: 13px; color: var(--text-sub); margin: 0; }
+.device-bar {
+  display: flex; align-items: center; justify-content: space-between;
+  margin-bottom: 16px; padding: 10px 16px;
+  background: var(--glass); border: 1px solid var(--glass-border);
+  border-radius: var(--radius-sm); font-size: 13px; backdrop-filter: blur(14px) saturate(160%);
+}
+.device-bar .device-name { font-weight: 600; }
+.device-bar .no-device { color: var(--danger); font-weight: 600; }
+.toolbar { display: flex; justify-content: flex-end; margin-bottom: 16px; }
+.btn {
+  display: inline-flex; align-items: center; gap: 6px; padding: 8px 18px;
+  font-size: 13px; font-weight: 600; border: none; border-radius: var(--radius-sm);
+  cursor: pointer; transition: all 0.25s; text-decoration: none;
+}
+.btn-primary { background: var(--mint); color: #fff; }
+.btn-primary:hover { background: var(--mint-deep); transform: translateY(-1px); }
+.btn-primary:disabled { opacity: 0.5; cursor: not-allowed; }
+.btn-ghost { background: transparent; color: var(--text-main); padding: 6px 14px; }
+.btn-ghost:hover { background: var(--mint-soft); }
+.btn-danger { color: var(--danger) !important; }
+.btn-danger:hover { background: var(--danger-soft) !important; }
+.btn-xs { padding: 4px 12px; font-size: 12px; border-radius: 8px; }
+.card {
+  background: var(--glass); border: 1px solid var(--glass-border);
+  border-radius: var(--radius); padding: 18px; margin-bottom: 12px;
+  backdrop-filter: blur(14px) saturate(160%); box-shadow: var(--shadow);
+}
+.card-head { display: flex; gap: 12px; }
+.card-icon {
+  width: 38px; height: 38px; border-radius: 10px; display: flex;
+  align-items: center; justify-content: center; font-size: 15px; font-weight: 700;
+  color: #fff; background: linear-gradient(135deg, var(--mint), var(--mint-deep)); flex-shrink: 0;
+}
+.card-info { flex: 1; min-width: 0; }
+.card-title-row { display: flex; align-items: center; gap: 8px; margin-bottom: 2px; }
+.card-name { font-weight: 700; font-size: 15px; }
+.badge { font-size: 11px; padding: 2px 8px; border-radius: 99px; font-weight: 600; }
+.badge-on { background: var(--mint-soft); color: var(--mint-deep); }
+.badge-off { background: var(--danger-soft); color: var(--danger); }
+.card-url { font-size: 12px; color: var(--text-sub); word-break: break-all; margin-top: 2px; }
+.card-meta { font-size: 12px; color: var(--text-sub); margin: 8px 0; }
+.card-actions { display: flex; gap: 6px; border-top: 1px solid var(--border); padding-top: 10px; margin-top: 10px; }
+.tools-section { margin-top: 8px; }
+.tools-title { font-size: 12px; font-weight: 600; color: var(--text-sub); margin-bottom: 6px; }
+.tools-list { display: flex; flex-direction: column; gap: 4px; max-height: 300px; overflow-y: auto; }
+.empty-state { text-align: center; padding: 50px 20px; color: var(--text-sub); }
+.empty-state svg { opacity: 0.35; margin-bottom: 10px; }
+.empty-state p { margin: 4px 0; }
+.spinner { width: 28px; height: 28px; border: 3px solid var(--mint-soft); border-top-color: var(--mint-deep); border-radius: 50%; animation: spin 0.8s linear infinite; margin: 0 auto; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.loading { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 50px; color: var(--text-sub); }
+/* Modal */
+	.modal-mask { position: fixed; inset: 0; background: rgba(15, 23, 42, 0.45); backdrop-filter: blur(14px) saturate(160%) saturate(140%); display: flex; align-items: center; justify-content: center; z-index: 1000; }
+	.modal-panel { width: 90%; max-width: 460px; max-height: 90vh; overflow-y: auto; }
+	.modal-title { font-size: 16px; font-weight: 700; margin: 0 0 16px; }
+	/* 确认弹窗 */
+	.confirm-mask { position: fixed; inset: 0; background: rgba(15, 23, 42, 0.45); backdrop-filter: blur(14px) saturate(160%) saturate(140%); display: none; align-items: center; justify-content: center; z-index: 2000; }
+	.confirm-panel { width: 380px; max-width: 90vw; padding: 36px 30px 28px; text-align: center; }
+	.confirm-icon { width: 56px; height: 56px; border-radius: 50%; margin: 0 auto 20px; display: flex; align-items: center; justify-content: center; font-size: 28px; font-weight: 800; color: #e53e3e; background: var(--danger-soft); border: 2px solid rgba(239,68,68,0.35); }
+	.confirm-title { font-size: 18px; font-weight: 700; margin: 0 0 10px; color: var(--text-main); }
+	.confirm-message { font-size: 14px; line-height: 1.6; color: var(--text-sub); margin-bottom: 26px; }
+	.confirm-actions { display: flex; gap: 12px; justify-content: center; }
+	.confirm-ok { padding: 7px 20px; font-size: 13px; font-weight: 600; border: none; border-radius: 10px; cursor: pointer; background: linear-gradient(135deg, #fc8181, #e53e3e); color: #fff; box-shadow: 0 4px 12px rgba(229,62,62,0.3); transition: filter 0.2s; }
+	.confirm-ok:hover { filter: brightness(1.08); }
+	.confirm-cancel { padding: 7px 20px; font-size: 13px; font-weight: 600; border: 1px solid var(--glass-border); border-radius: 10px; cursor: pointer; background: rgba(255,255,255,0.6); color: var(--text-main); transition: all 0.2s; }
+	.confirm-cancel:hover { border-color: var(--mint-border); color: var(--mint-deep); background: var(--mint-soft); }
+.form-group { margin-bottom: 12px; }
+.form-label { display: block; font-size: 12px; font-weight: 600; margin-bottom: 4px; color: var(--text-sub); }
+input, select, textarea {
+  width: 100%; padding: 8px 12px; font-size: 13px; border: 1px solid var(--border);
+  border-radius: 8px; background: rgba(255,255,255,0.8); color: var(--text-main);
+  outline: none; font-family: inherit; box-sizing: border-box;
+}
+input:focus, select:focus, textarea:focus { border-color: var(--mint); box-shadow: 0 0 0 3px var(--mint-soft); }
+textarea { resize: vertical; min-height: 60px; }
+.form-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; }
+/* Toggle Switch */
+.toggle-wrap { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; flex-shrink: 0; }
+.toggle { position: relative; width: 32px; height: 18px; background: #cbd5e1; border-radius: 99px; transition: background 0.25s; flex-shrink: 0; }
+.toggle.on { background: var(--mint); }
+.toggle::after { content: ''; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; background: #fff; border-radius: 50%; transition: transform 0.25s; box-shadow: 0 1px 3px rgba(0,0,0,0.15); }
+.toggle.on::after { transform: translateX(14px); }
+.toggle-label { font-size: 11px; color: var(--text-sub); white-space: nowrap; }
+.tool-item { display: flex; align-items: center; gap: 8px; font-size: 12px; padding: 5px 10px; background: rgba(0,0,0,0.03); border-radius: 8px; }
+.tool-item .tool-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.tool-item .tool-name { font-weight: 600; color: var(--mint-deep); font-size: 12px; }
+.tool-item .tool-desc { color: var(--text-sub); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool-item.tool-off { opacity: 0.55; }
+.tool-item.tool-off .tool-name { color: var(--text-sub); }
+
+/* Tools Modal */
+.tool-modal-panel { width: 90%; max-width: 520px; max-height: 85vh; display: flex; flex-direction: column; padding: 0; overflow: hidden; }
+.tool-modal-header { display: flex; align-items: center; justify-content: space-between; padding: 18px 20px 12px; border-bottom: 1px solid var(--border); flex-shrink: 0; }
+.tool-modal-header h3 { margin: 0; font-size: 16px; font-weight: 700; }
+.tool-modal-close { width: 28px; height: 28px; border: none; background: transparent; cursor: pointer; border-radius: 8px; display: flex; align-items: center; justify-content: center; color: var(--text-sub); font-size: 18px; transition: all 0.2s; }
+.tool-modal-close:hover { background: rgba(0,0,0,0.05); color: var(--text-main); }
+.tool-modal-body { padding: 12px 20px 20px; overflow-y: auto; flex: 1; }
+.tool-modal-count { font-size: 12px; color: var(--text-sub); margin: 0 0 10px; }
+.tool-modal-item { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 10px; transition: background 0.2s; }
+.tool-modal-item:hover { background: rgba(0,0,0,0.03); }
+.tool-modal-item + .tool-modal-item { border-top: 1px solid var(--border); }
+.tool-modal-item .tool-info { flex: 1; min-width: 0; }
+.tool-modal-item .tool-name { font-weight: 600; font-size: 13px; color: var(--text-main); }
+.tool-modal-item .tool-name.off { color: var(--text-sub); }
+.tool-modal-item .tool-desc { font-size: 12px; color: var(--text-sub); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool-modal-item .tool-badge { font-size: 10px; padding: 1px 6px; border-radius: 99px; font-weight: 600; }
+.tool-modal-footer { padding: 12px 20px 18px; border-top: 1px solid var(--border); text-align: center; flex-shrink: 0; }
+.tool-modal-empty { text-align: center; padding: 30px 20px; color: var(--text-sub); font-size: 13px; }
+
+.toast {
+  position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%);
+  padding: 10px 24px; background: var(--glass); border: 1px solid var(--glass-border);
+  border-radius: var(--radius-sm); font-size: 13px; font-weight: 500;
+  backdrop-filter: blur(14px) saturate(160%); box-shadow: 0 10px 32px rgba(23,52,74,0.10); z-index: 2000;
+  animation: fadeInUp 0.3s ease;
+}
+@keyframes fadeInUp { from { opacity: 0; transform: translateX(-50%) translateY(16px); } to { opacity: 1; transform: translateX(-50%) translateY(0); } }
+</style>
+</head>
+<body>
+<div class="container" id="app">
+  <div class="header">
+    <h1>MCP 服务器管理</h1>
+    <p>管理和配置外部工具服务器的连接</p>
+  </div>
+  <div class="device-bar" id="deviceBar">
+    <span>设备：<span class="device-name" id="deviceName">未选择</span></span>
+    <span class="no-device" id="noDevice" style="display:none">请先选择设备</span>
+  </div>
+  <div class="toolbar">
+    <button class="btn btn-primary" onclick="openAddForm()">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+      添加服务器
+    </button>
+  </div>
+  <div id="serverList"></div>
+  <div class="empty-state" id="emptyState" style="display:none">
+    <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
+    <p>暂无 MCP 服务器配置</p>
+    <p style="font-size:13px;color:var(--text-sub)">点击「添加服务器」连接外部工具</p>
+  </div>
+  <div class="loading" id="loading" style="display:none">
+    <div class="spinner"></div>
+    <p>加载 MCP 配置…</p>
+  </div>
+</div>
+
+<!-- 添加/编辑弹窗 -->
+<div class="modal-mask" id="modalMask" style="display:none" onclick="if(event.target===this)closeForm()">
+  <div class="modal-panel card" onclick="event.stopPropagation()">
+    <h3 class="modal-title" id="modalTitle">添加服务器</h3>
+    <div class="form-group">
+      <label class="form-label">服务器名称</label>
+      <input id="formName" placeholder="例如：weather-server" />
+    </div>
+    <div class="form-group">
+      <label class="form-label">URL</label>
+      <input id="formUrl" placeholder="https://example.com/mcp" />
+    </div>
+    <div class="form-group">
+      <label class="form-label">类型</label>
+      <select id="formType">
+        <option value="streamable_http">streamable_http</option>
+        <option value="stdio">stdio</option>
+      </select>
+    </div>
+    <div class="form-group">
+      <label class="form-label">请求头（JSON，可选）</label>
+      <textarea id="formHeaders" placeholder='{"Authorization": "Bearer xxx"}' rows="3"></textarea>
+    </div>
+    <div class="form-actions">
+      <button class="btn btn-ghost" onclick="closeForm()">取消</button>
+      <button class="btn btn-primary" id="saveBtn" onclick="saveServer()">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- 工具列表弹窗 -->
+<div class="modal-mask" id="toolModalMask" style="display:none" onclick="if(event.target===this)closeToolsModal()">
+  <div class="modal-panel tool-modal-panel card" onclick="event.stopPropagation()">
+    <div class="tool-modal-header">
+      <h3 id="toolModalTitle">工具列表</h3>
+      <button class="tool-modal-close" onclick="closeToolsModal()">✕</button>
+    </div>
+    <div class="tool-modal-body" id="toolModalBody">
+      <div class="tool-modal-count" id="toolModalCount"></div>
+      <div id="toolModalList"></div>
+    </div>
+    <div class="tool-modal-footer">
+      <button class="btn btn-ghost" onclick="closeToolsModal()">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- 删除确认弹窗 -->
+<div class="confirm-mask" id="confirmMask" onclick="if(event.target===this)confirmCancel()">
+  <div class="confirm-panel card" onclick="event.stopPropagation()">
+    <div class="confirm-icon">!</div>
+    <div class="confirm-title" id="confirmTitle">请确认</div>
+    <div class="confirm-message" id="confirmMessage">确定执行此操作吗？</div>
+    <div class="confirm-actions">
+      <button class="confirm-cancel" id="confirmCancelBtn" onclick="confirmCancel()">取消</button>
+      <button class="confirm-ok" id="confirmOkBtn" onclick="confirmOk()">确定</button>
+    </div>
+  </div>
+</div>
+
+<script>
+let currentDevice = null;
+let servers = {};
+let editingName = '';
+let disabledServers = [];
+let disabledTools = {}; // {server_name: [tool_name, ...]}
+let toolModalServer = ''; // 当前弹窗显示的服务器名
+
+// 确认弹窗状态
+let confirmResolve = null;
+let confirmPromise = null;
+
+function showConfirm(options) {
+  document.getElementById('confirmTitle').textContent = options.title || '请确认';
+  document.getElementById('confirmMessage').textContent = options.message || '确定执行此操作吗？';
+  document.getElementById('confirmMask').style.display = 'flex';
+  return new Promise(resolve => {
+    confirmResolve = resolve;
+  });
+}
+
+function confirmOk() {
+  if (confirmResolve) {
+    confirmResolve(true);
+    confirmResolve = null;
+  }
+  document.getElementById('confirmMask').style.display = 'none';
+}
+
+function confirmCancel() {
+  if (confirmResolve) {
+    confirmResolve(false);
+    confirmResolve = null;
+  }
+  document.getElementById('confirmMask').style.display = 'none';
+}
+
+function getToken() { return localStorage.getItem('espai_token') || ''; }
+
+function deviceMac() {
+  return currentDevice?.device_id || currentDevice?.id || currentDevice?.mac || '';
+}
+
+function showToast(msg) {
+  const old = document.querySelector('.toast');
+  if (old) old.remove();
+  const el = document.createElement('div');
+  el.className = 'toast';
+  el.textContent = msg;
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), 2200);
+}
+
+async function api(path, method = 'GET', body = null) {
+  const token = getToken();
+  const headers = { 'Content-Type': 'application/json' };
+  if (token) headers['Authorization'] = 'Bearer ' + token;
+  try {
+    const res = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : null });
+    return await res.json();
+  } catch (e) {
+    return { code: 1, message: String(e) };
+  }
+}
+
+// 插件 exec 桥梁 — 前端调用插件后端 SDK，无需自定义 HTTP 路由
+async function execApi(method, args = {}) {
+  const mac = deviceMac();
+  if (!mac) return { code: 1, message: '设备未选择' };
+  args.mac = mac;
+  return await api('/api/v1/plugins/mcp_manager/exec', 'POST', { method, args });
+}
+
+async function loadServers() {
+  const mac = deviceMac();
+  if (!mac) {
+    document.getElementById('serverList').innerHTML = '';
+    document.getElementById('emptyState').style.display = 'block';
+    document.getElementById('loading').style.display = 'none';
+    return;
+  }
+  document.getElementById('loading').style.display = 'flex';
+  document.getElementById('emptyState').style.display = 'none';
+  document.getElementById('serverList').innerHTML = '';
+
+  const [svrRes, disRes] = await Promise.all([
+    execApi('get_servers'),
+    execApi('get_disabled')
+  ]);
+  document.getElementById('loading').style.display = 'none';
+  if (svrRes.code === 0) {
+    servers = svrRes.data || {};
+    disabledServers = (disRes.code === 0 && disRes.data) ? (disRes.data.disabled_servers || []) : [];
+    disabledTools = (disRes.code === 0 && disRes.data) ? (disRes.data.disabled_tools || {}) : [];
+    renderServers();
+    // 自动加载所有服务器的工具列表
+    const names = Object.keys(servers);
+    if (names.length) {
+      await Promise.all(names.map(name => loadTools(name)));
+    }
+  } else {
+    showToast(svrRes.message || '加载失败');
+  }
+}
+
+function renderServers() {
+  const list = document.getElementById('serverList');
+  const empty = document.getElementById('emptyState');
+  const names = Object.keys(servers);
+  if (names.length === 0) {
+    list.innerHTML = '';
+    empty.style.display = 'block';
+    return;
+  }
+  empty.style.display = 'none';
+  list.innerHTML = names.map(name => {
+    const cfg = servers[name];
+    const svrDisabled = disabledServers.includes(name);
+    const icon = name.charAt(0).toUpperCase();
+    const tools = cfg._tools || [];
+    const enabledCount = svrDisabled ? 0 : tools.filter(t => !(disabledTools[name]||[]).includes(t.name)).length;
+    return `<div class="card">
+      <div class="card-head">
+        <div class="card-icon">${icon}</div>
+        <div class="card-info">
+          <div class="card-title-row">
+            <span class="card-name">${escapeHtml(name)}</span>
+            <span class="badge ${svrDisabled ? 'badge-off' : 'badge-on'}">${svrDisabled ? '已禁用' : '已启用'}</span>
+          </div>
+          <div class="card-url">${escapeHtml(cfg.url || '')}</div>
+        </div>
+      </div>
+      <div class="card-meta">类型：${cfg.type || 'streamable_http'}${tools.length ? ` · 工具 ${enabledCount}/${tools.length}` : ''}</div>
+      <div class="card-actions">
+        ${tools.length ? `<button class="btn btn-ghost btn-xs" onclick="openToolsModal('${q(name)}')">查看工具</button>` : `<button class="btn btn-ghost btn-xs" onclick="loadTools('${q(name)}')">加载工具</button>`}
+        <button class="btn btn-ghost btn-xs" onclick="toggleServer('${q(name)}', ${svrDisabled})">${svrDisabled ? '启用' : '禁用'}</button>
+        <button class="btn btn-ghost btn-xs" onclick="editServer('${q(name)}')">编辑</button>
+        <button class="btn btn-ghost btn-xs btn-danger" onclick="deleteServer('${q(name)}')">删除</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+async function loadTools(name) {
+  const res = await execApi('get_tools', { server_name: name });
+  if (res.code === 0) {
+    if (!servers[name]) servers[name] = {};
+    servers[name]._tools = res.data || [];
+    renderServers();
+    if (toolModalServer === name) renderToolsModal(name);
+  } else {
+    showToast(res.message || '加载工具失败');
+  }
+}
+
+async function toggleTool(serverName, toolName, currentlyDisabled) {
+  const newDisabled = !currentlyDisabled;
+  const res = await execApi('toggle_tool', { server_name: serverName, tool_name: toolName, disabled: newDisabled });
+  if (res.code === 0) {
+    if (!disabledTools[serverName]) disabledTools[serverName] = [];
+    if (newDisabled) {
+      if (!disabledTools[serverName].includes(toolName)) disabledTools[serverName].push(toolName);
+    } else {
+      disabledTools[serverName] = disabledTools[serverName].filter(t => t !== toolName);
+    }
+    renderServers();
+    if (toolModalServer === serverName) renderToolsModal(serverName);
+    showToast(`工具「${toolName}」已${newDisabled ? '禁用' : '启用'}`);
+  } else {
+    showToast(res.message || '操作失败');
+  }
+}
+
+function openToolsModal(name) {
+  toolModalServer = name;
+  document.getElementById('toolModalTitle').textContent = name + ' - 工具列表';
+  renderToolsModal(name);
+  document.getElementById('toolModalMask').style.display = 'flex';
+  // 如果工具还没加载，自动加载
+  const cfg = servers[name];
+  if (!cfg || !cfg._tools) loadTools(name);
+}
+
+function closeToolsModal() {
+  toolModalServer = '';
+  document.getElementById('toolModalMask').style.display = 'none';
+}
+
+function renderToolsModal(name) {
+  const cfg = servers[name];
+  if (!cfg) return;
+  const tools = cfg._tools || [];
+  const serverDisabled = disabledTools[name] || [];
+  const enabledCount = tools.filter(t => !serverDisabled.includes(t.name)).length;
+  document.getElementById('toolModalCount').textContent = `共 ${tools.length} 个工具，${enabledCount} 个启用`;
+  const list = document.getElementById('toolModalList');
+  if (!tools.length) {
+    list.innerHTML = '<div class="tool-modal-empty">暂无工具数据</div>';
+    return;
+  }
+  list.innerHTML = tools.map(t => {
+    const tDisabled = serverDisabled.includes(t.name);
+    return `<div class="tool-modal-item">
+      <div class="tool-info">
+        <div class="tool-name${tDisabled ? ' off' : ''}">${escapeHtml(t.name)}</div>
+        <div class="tool-desc">${escapeHtml(t.description || '')}</div>
+      </div>
+      <span class="toggle-wrap" onclick="toggleTool('${q(name)}','${q(t.name)}',${tDisabled})">
+        <span class="toggle${tDisabled ? '' : ' on'}"></span>
+        <span class="toggle-label">${tDisabled ? '禁用' : '启用'}</span>
+      </span>
+    </div>`;
+  }).join('');
+}
+
+async function toggleServer(name, currentlyDisabled) {
+  const newDisabled = !currentlyDisabled;
+  const res = await execApi('toggle_server', { server_name: name, disabled: newDisabled });
+  if (res.code === 0) {
+    if (newDisabled) {
+      if (!disabledServers.includes(name)) disabledServers.push(name);
+    } else {
+      disabledServers = disabledServers.filter(s => s !== name);
+    }
+    renderServers();
+    if (toolModalServer === name) renderToolsModal(name);
+    showToast(`「${name}」已${newDisabled ? '禁用' : '启用'}`);
+  } else {
+    showToast(res.message || '操作失败');
+  }
+}
+
+function openAddForm() {
+  editingName = '';
+  document.getElementById('modalTitle').textContent = '添加 MCP 服务器';
+  document.getElementById('formName').value = '';
+  document.getElementById('formName').disabled = false;
+  document.getElementById('formUrl').value = '';
+  document.getElementById('formType').value = 'streamable_http';
+  document.getElementById('formHeaders').value = '';
+  document.getElementById('saveBtn').textContent = '保存';
+  document.getElementById('modalMask').style.display = 'flex';
+}
+
+function editServer(name) {
+  const cfg = servers[name];
+  if (!cfg) return;
+  editingName = name;
+  document.getElementById('modalTitle').textContent = '编辑服务器';
+  document.getElementById('formName').value = name;
+  document.getElementById('formName').disabled = true;
+  document.getElementById('formUrl').value = cfg.url || '';
+  document.getElementById('formType').value = cfg.type || 'streamable_http';
+  document.getElementById('formHeaders').value = cfg.headers ? JSON.stringify(cfg.headers, null, 2) : '';
+  document.getElementById('saveBtn').textContent = '保存';
+  document.getElementById('modalMask').style.display = 'flex';
+}
+
+function closeForm() {
+  document.getElementById('modalMask').style.display = 'none';
+}
+
+async function saveServer() {
+  const name = document.getElementById('formName').value.trim();
+  const url = document.getElementById('formUrl').value.trim();
+  const type = document.getElementById('formType').value;
+  const headersRaw = document.getElementById('formHeaders').value.trim();
+  if (!name) { showToast('请输入服务器名称'); return; }
+  if (!url) { showToast('请输入 URL'); return; }
+  let headers = {};
+  if (headersRaw) {
+    try { headers = JSON.parse(headersRaw); } catch { showToast('请求头格式错误，需为 JSON'); return; }
+  }
+  const btn = document.getElementById('saveBtn');
+  btn.disabled = true;
+  btn.textContent = '保存中…';
+  const res = await execApi('update_server', { server_name: name, type, url, headers });
+  btn.disabled = false;
+  btn.textContent = '保存';
+  if (res.code === 0) {
+    showToast(editingName ? '已更新' : '已添加');
+    closeForm();
+    await loadServers();
+  } else {
+    showToast(res.message || '保存失败');
+  }
+}
+
+async function deleteServer(name) {
+  const ok = await showConfirm({
+    title: '删除MCP服务器',
+    message: `确定删除「${name}」服务器吗？相关工具将不可用。`,
+  });
+  if (!ok) return;
+  const res = await execApi('delete_server', { server_name: name });
+  if (res.code === 0) {
+    delete servers[name];
+    renderServers();
+    showToast(`「${name}」已删除`);
+  } else {
+    showToast(res.message || '删除失败');
+  }
+}
+
+function escapeHtml(s) {
+  if (!s) return '';
+  const d = document.createElement('div');
+  d.textContent = s;
+  return d.innerHTML;
+}
+
+function q(s) { return escapeHtml(String(s)).replace(/'/g,"\\'"); }
+
+// ESC 关闭弹窗
+document.addEventListener('keydown', function(e) {
+  if (e.key === 'Escape') {
+    if (document.getElementById('confirmMask').style.display === 'flex') confirmCancel();
+    else if (document.getElementById('toolModalMask').style.display === 'flex') closeToolsModal();
+    else if (document.getElementById('modalMask').style.display === 'flex') closeForm();
+  }
+});
+
+// 与主应用通信
+window.addEventListener('message', function(e) {
+  try {
+    const msg = typeof e.data === 'object' ? e.data : JSON.parse(e.data);
+    if (msg.type === 'deviceChanged' && msg.device) {
+      currentDevice = msg.device;
+      const mac = deviceMac();
+      document.getElementById('deviceName').textContent = currentDevice?.name || mac || '未选择';
+      document.getElementById('noDevice').style.display = mac ? 'none' : 'inline';
+      if (mac) loadServers();
+    }
+  } catch {}
+});
+
+// 通知主应用已就绪
+try{window.parent.postMessage({ type: 'ready' }, '*');}catch(e){}
+
+// 从 URL 参数读取设备 ID（兼容 postMessage 未到达的情况）
+(function initFromUrl() {
+  const did = new URLSearchParams(window.location.search).get('device_id');
+  if (did) {
+    currentDevice = { device_id: did };
+    const mac = deviceMac();
+    document.getElementById('deviceName').textContent = currentDevice?.name || mac || '未选择';
+    document.getElementById('noDevice').style.display = 'none';
+    loadServers();
+  }
+})();
+</script>
+</body>
+</html>

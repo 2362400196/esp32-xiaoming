@@ -1,0 +1,245 @@
+"""Agent 管理 API（管理后台 · 导航页）
+
+管理派发 Agent 的增删改查与启停。**仅管理员可操作（require_admin）**：
+agents 表是全服共享的（无 user_id），条目直接影响**所有设备**的派发路由，
+且 prompt 字段会并入后台 system prompt——任何登录用户可写就等于开了一个
+跨用户的 prompt 注入面。
+
+写入后立即刷新进程内注册表缓存，设备端下一轮会话就能拿到新的派发
+工具，无需重启服务。
+
+- GET    /api/v1/agents            - 列表（含停用）
+- GET    /api/v1/agents/catalog    - 通用 Agent 可勾选的工具箱目录（精选白名单）
+- GET    /api/v1/agents/tasks      - 最近后台任务（可按 device_id 过滤）
+- POST   /api/v1/agents            - 新建（make_app 生成型 / general 通用工具循环型）
+- PUT    /api/v1/agents/{id}       - 更新（名称/描述/人设/类型/工具箱/图标/启停/排序）
+- DELETE /api/v1/agents/{id}       - 删除
+- POST   /api/v1/agents/reset      - 恢复内置三 Agent（补种缺失的内置项）
+"""
+from __future__ import annotations
+
+import json as _json
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+
+from src.infrastructure.db.models.agent import (
+    AGENT_TYPE_GENERAL,
+    AGENT_TYPE_MAKE_APP,
+    AgentModel,
+)
+from src.infrastructure.db.models.user import UserModel
+from src.infrastructure.db.session import get_session_ctx
+from src.infrastructure.logging import get_logger
+from src.infrastructure.security_jwt import require_admin
+from src.use_cases.agent_registry import (
+    AGENT_TOOL_CATALOG,
+    catalog_tool_names,
+    DEFAULT_AGENTS,
+    dispatch_key as agent_dispatch_key,
+    get_tool_catalog,
+    load_agent_registry,
+    new_agent_id,
+)
+
+logger = get_logger(__name__)
+
+router = APIRouter(prefix="/api/v1/agents", tags=["agents"])
+
+# 生成应用型可绑定的后台执行工具（固定管线专用；install_* 内置直调不对外）
+ALLOWED_TOOLS = {"make_app"}
+
+
+class AgentSaveRequest(BaseModel):
+    """新建/更新 Agent。带 id = 更新，不带 = 新建。"""
+    id: str = ""
+    name: str = Field(..., min_length=1, max_length=64, description="Agent 名称，如'解谜游戏 Agent'")
+    description: str = Field(default="", max_length=2000,
+                             description="能力描述：什么需求该派给它（设备端 LLM 看得见）")
+    prompt: str = Field(default="", max_length=8000,
+                        description="专属人设：并入后台 system prompt（两种类型都生效）")
+    icon_char: str = Field(default="", max_length=8, description="桌面图标单字（可选）")
+    agent_type: str = Field(default=AGENT_TYPE_MAKE_APP,
+                            description="make_app=生成应用固定管线 / general=通用工具循环")
+    tools: list[str] = Field(default=[], description="general 型的工具箱（工具名列表）")
+    enabled: bool = True
+    sort: int = Field(default=100, ge=0, le=9999)
+
+    def validate_type(self) -> None:
+        if self.agent_type not in (AGENT_TYPE_MAKE_APP, AGENT_TYPE_GENERAL):
+            raise HTTPException(400, f"未知 Agent 类型: {self.agent_type}")
+        if self.agent_type == AGENT_TYPE_GENERAL:
+            if not self.tools:
+                raise HTTPException(400, "通用 Agent 至少要勾选一个工具")
+            # 白名单 = 静态工具 + 开发者脚本（lua_script_*）
+            allowed = catalog_tool_names()
+            unknown = [t for t in self.tools if t not in allowed]
+            if unknown:
+                raise HTTPException(400, f"工具不在白名单里: {', '.join(unknown[:5])}")
+        # 去重保序
+        seen: set[str] = set()
+        self.tools = [t for t in self.tools if not (t in seen or seen.add(t))]
+
+
+async def _refresh() -> None:
+    """写操作后立即刷新进程缓存（失败只记日志，不影响接口返回）。
+
+    之前是 ``loop.create_task(load_agent_registry())``：不持引用、不记异常，
+    加载失败时接口仍返回"保存成功"，设备端却拿不到新的派发工具。
+    这里直接 await：单次 SELECT 的开销可忽略，换来"返回成功即已生效"。
+    """
+    try:
+        await load_agent_registry()
+    except Exception as e:
+        logger.warning(f"[Agents] 写操作后刷新注册表失败（下次重启/写入时重试）: {e}")
+
+
+@router.get("")
+async def list_agents(_: UserModel = Depends(require_admin)):
+    async with get_session_ctx() as session:
+        rows = (await session.execute(select(AgentModel))).scalars().all()
+    items = sorted([r.to_dict() for r in rows], key=lambda d: (d.get("sort") or 100, d.get("name") or ""))
+    for it in items:
+        it["dispatch_key"] = agent_dispatch_key(it)
+    return {"code": 0, "message": "ok", "data": items}
+
+
+@router.get("/catalog")
+async def tool_catalog(_: UserModel = Depends(require_admin)):
+    """通用 Agent 工具箱目录（按插件分组，前端渲染勾选器）"""
+    return {"code": 0, "message": "ok", "data": {"tools": get_tool_catalog()}}
+
+
+@router.get("/tasks")
+async def list_agent_tasks(
+    device_id: str = "",
+    limit: int = 20,
+    _: UserModel = Depends(require_admin),
+):
+    """最近的后台 Agent 任务（新任务在前，可按 device_id 过滤）。
+
+    任务只存进程内存（重启即丢，阶段 3 再做持久化），这个接口是控制台
+    "它到底做成没有"的唯一入口：设备离线/忙时 _notify_done 只留日志，
+    之前用户侧无处可查。
+    """
+    from src.use_cases.agent_tasks import list_tasks
+
+    items = list_tasks(device_id or "")[: max(1, min(int(limit or 20), 50))]
+    return {
+        "code": 0,
+        "message": "ok",
+        "data": [
+            {
+                "task_id": t.task_id,
+                "device_id": t.device_id,
+                "tool_name": t.tool_name,
+                "real_tool": t.real_tool,
+                "agent_name": t.agent_name,
+                "agent_id": t.agent_id,
+                "agent_type": t.agent_type,
+                "status": t.status,
+                # 阶段进度：前端据此显示"它在干什么"，不用再只有一个黑箱的"执行中"
+                "phase": t.phase,
+                "phase_updated_at": t.phase_updated_at,
+                "attempts": t.attempts,
+                "step": t.step,
+                "summary": t.summary,
+                "created_at": t.created_at,
+                "finished_at": t.finished_at,
+            }
+            for t in items
+        ],
+    }
+
+
+@router.post("")
+async def create_agent(req: AgentSaveRequest, _: UserModel = Depends(require_admin)):
+    if not req.description.strip():
+        raise HTTPException(400, "能力描述不能为空（设备端 LLM 靠它决定派给谁）")
+    req.validate_type()
+    is_general = req.agent_type == AGENT_TYPE_GENERAL
+    async with get_session_ctx() as session:
+        agent = AgentModel(
+            id=new_agent_id(),
+            name=req.name.strip(),
+            description=req.description.strip(),
+            tool_name="general" if is_general else "make_app",
+            agent_type=req.agent_type,
+            tools=_json.dumps(req.tools, ensure_ascii=False),
+            prompt=req.prompt.strip(),
+            icon_char=req.icon_char.strip(),
+            enabled=req.enabled,
+            builtin=False,
+            sort=req.sort,
+        )
+        session.add(agent)
+        data = agent.to_dict()
+    data["dispatch_key"] = agent_dispatch_key(data)
+    await _refresh()
+    logger.info(f"[Agents] 新建 Agent: {agent.name} ({agent.id}, type={req.agent_type}, "
+                f"tools={len(req.tools) if is_general else 0})")
+    return {"code": 0, "message": "ok", "data": data}
+
+
+@router.put("/{agent_id}")
+async def update_agent(agent_id: str, req: AgentSaveRequest, _: UserModel = Depends(require_admin)):
+    async with get_session_ctx() as session:
+        agent = await session.get(AgentModel, agent_id)
+        if not agent:
+            raise HTTPException(404, "Agent 不存在")
+        if agent.builtin:
+            # 内置 Agent 类型/绑定工具不动（dispatch_key 稳定性依赖它），其余字段可改
+            agent.name = req.name.strip() or agent.name
+            agent.description = req.description.strip()
+            agent.prompt = req.prompt.strip()
+            agent.icon_char = req.icon_char.strip()
+            agent.enabled = req.enabled
+            agent.sort = req.sort
+        else:
+            req.validate_type()
+            is_general = req.agent_type == AGENT_TYPE_GENERAL
+            agent.name = req.name.strip() or agent.name
+            agent.description = req.description.strip()
+            agent.prompt = req.prompt.strip()
+            agent.icon_char = req.icon_char.strip()
+            agent.enabled = req.enabled
+            agent.sort = req.sort
+            agent.agent_type = req.agent_type
+            agent.tool_name = "general" if is_general else "make_app"
+            agent.tools = _json.dumps(req.tools, ensure_ascii=False)
+        data = agent.to_dict()
+    data["dispatch_key"] = agent_dispatch_key(data)
+    await _refresh()
+    logger.info(f"[Agents] 更新 Agent: {agent.name} ({agent_id}) enabled={req.enabled}")
+    return {"code": 0, "message": "ok", "data": data}
+
+
+@router.delete("/{agent_id}")
+async def delete_agent(agent_id: str, _: UserModel = Depends(require_admin)):
+    async with get_session_ctx() as session:
+        agent = await session.get(AgentModel, agent_id)
+        if not agent:
+            raise HTTPException(404, "Agent 不存在")
+        await session.delete(agent)
+        name, builtin = agent.name, agent.builtin
+    await _refresh()
+    logger.info(f"[Agents] 删除 Agent: {name} ({agent_id}, builtin={builtin})")
+    return {"code": 0, "message": "ok", "data": {"id": agent_id}}
+
+
+@router.post("/reset")
+async def reset_builtin_agents(_: UserModel = Depends(require_admin)):
+    """恢复内置三 Agent：补种缺失的内置项（已存在的跳过，不覆盖用户改动）"""
+    from src.infrastructure.db.models.agent import AgentModel as _A
+    added = []
+    async with get_session_ctx() as session:
+        existing_ids = set((await session.execute(select(_A.id))).scalars().all())
+        for d in DEFAULT_AGENTS:
+            if d["id"] in existing_ids:
+                continue
+            session.add(_A(**d))
+            added.append(d["name"])
+    await _refresh()
+    logger.info(f"[Agents] 重置内置 Agent，补种: {added or '无缺失'}")
+    return {"code": 0, "message": "ok", "data": {"added": added}}

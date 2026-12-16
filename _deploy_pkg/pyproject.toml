@@ -1,0 +1,193 @@
+[project]
+name = "espai-server"
+version = "0.1.0"
+description = "ESP-AI FastAPI server"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi==0.136.0",
+    "uvicorn[standard]==0.45.0",
+    "websockets==14.2",
+    "websocket-client==1.9.0",
+    "gtts==2.5.4",
+    "numpy==2.2.6",
+    "openai==2.32.0",
+    "colorama==0.4.6",
+    "mcp==1.27.0",
+    "fastmcp==2.12.4",
+    "python-dotenv==1.2.2",
+    "pydantic-settings==2.14.0",
+    "prometheus-fastapi-instrumentator>=7.0",
+    "pillow>=12.2.0",
+    "packaging>=26.2",
+    "pyogg==0.6.14a1; sys_platform == 'win32'",  # PyOgg 仅发布 Windows wheel，Linux 由 xiaozhi codec 懒加载兜底
+    "lupa==2.8",  # Lua 运行时：app_factory 的 Lua 应用试跑（lua_check worker 子进程）必需
+    "sqlalchemy>=2.0.0",
+    "aiosqlite>=0.20.0",
+    "passlib>=1.7.4",
+    "pyjwt==2.12.1",
+    "bcrypt>=5.0.0",
+    "qrcode[pil]==8.1",
+    "aiofiles==24.1.0",
+    "psutil>=6.0.0",
+    "annotated-types==0.7.0",
+    "anyio==4.13.0",
+    "attrs==26.1.0",
+    "certifi==2026.2.25",
+    "cffi==2.0.0",
+    "charset-normalizer==3.4.7",
+    "click==8.1.8",
+    "cryptography==47.0.0",
+    "cyclopts==4.11.0",
+    "distro==1.9.0",
+    "dnspython==2.8.0",
+    "docstring-parser==0.18.0",
+    "docutils==0.22.4",
+    "email-validator==2.3.0",
+    "exceptiongroup==1.3.1",
+    "h11==0.16.0",
+    "httpcore==1.0.9",
+    "httptools==0.7.1",
+    "httpx==0.28.1",
+    "httpx-sse==0.4.3",
+    "idna==3.11",
+    "jinja2==3.1.6",
+    "jiter==0.14.0",
+    "jsonschema==4.26.0",
+    "jsonschema-path==0.4.6",
+    "jsonschema-specifications==2025.9.1",
+    "lazy-object-proxy==1.12.0",
+    "markdown-it-py==4.0.0",
+    "markupsafe==3.0.3",
+    "mdurl==0.1.2",
+    "more-itertools==11.0.2",
+    "mpmath==1.3.0",
+    "networkx==3.4.2",
+    "openapi-core==0.23.1",
+    "openapi-pydantic==0.5.1",
+    "openapi-schema-validator==0.8.1",
+    "openapi-spec-validator==0.8.5",
+    "pathable==0.5.0",
+    "pycparser==3.0",
+    "pydantic==2.13.3",
+    "pydantic-core==2.46.3",
+    "python-multipart==0.0.27",
+    "pywin32==311; sys_platform == 'win32'",  # Windows 专用，Linux CI/部署跳过
+    "pyyaml==6.0.3",
+    "referencing==0.37.0",
+    "requests==2.33.1",
+    "rich==15.0.0",
+    "rpds-py==0.30.0",
+    "sniffio==1.3.1",
+    "sse-starlette==3.4.1",
+    "starlette==1.0.0",
+    "sympy==1.14.0",
+    "tqdm==4.67.3",
+    "typing-extensions==4.15.0",
+    "typing-inspection==0.4.2",
+    "urllib3==2.6.3",
+    "watchfiles==1.1.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "pytest-cov>=4.0",
+    "httpx>=0.27",
+    "mypy>=1.0",
+    "ruff>=0.6",
+    "types-requests>=2.0",
+]
+
+# ============================================================
+# pytest
+# ============================================================
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+# ============================================================
+# ruff — unified linter + formatter (replaces flake8/isort/black)
+# ============================================================
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+exclude = [
+    ".git",
+    ".venv",
+    "__pycache__",
+    "build",
+    "dist",
+    "docs",
+]
+
+[tool.ruff.lint]
+select = [
+    "F",     # Pyflakes
+    "E",     # pycodestyle errors
+    "W",     # pycodestyle warnings
+    "I",     # isort
+    "UP",    # pyupgrade
+    "B",     # flake8-bugbear
+    "SIM",   # flake8-simplify
+    "N",     # pep8-naming
+    "C4",    # flake8-comprehensions
+]
+ignore = [
+    "B904",   # Use raise from (noisy on existing code)
+    "SIM108", # Use ternary operator (style preference)
+    "SIM110", # Use any() (style preference)
+    "N818",   # Exception class name suffix
+]
+fixable = ["ALL"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "B011"]
+"src/infrastructure/config.py" = ["E501"]
+"src/__init__.py" = ["F401"]
+"src/infrastructure/__init__.py" = ["F401"]
+"src/domain/__init__.py" = ["F401"]
+"src/use_cases/__init__.py" = ["F401"]
+"src/interfaces/__init__.py" = ["F401"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+skip-magic-trailing-comma = false
+docstring-code-format = true
+
+# ============================================================
+# coverage.py 配置
+# ============================================================
+[tool.coverage.run]
+source = ["src"]
+branch = true
+omit = [
+    "src/docs/*",
+    "src/*/__init__.py",
+    "*/__pycache__/*",
+]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false
+exclude_lines = [
+    "pragma: no cover",
+    "def __repr__",
+    "raise NotImplementedError",
+    "if __name__ == .__main__.:",
+    "if TYPE_CHECKING:",
+    "@abstractmethod",
+]
+
+# ============================================================
+# mypy 回迁路线图
+# ============================================================
+# [tool.mypy]
+# 当前 mypy 配置在 mypy.ini 中。逐步迁移到 pyproject.toml：
+# 阶段 1 (当前):  strict=false + check_untyped_defs + no_implicit_optional
+# 阶段 2 (目标): disallow_untyped_defs=true
+# 阶段 3 (目标): disallow_incomplete_defs=true
+# 阶段 4 (目标): disallow_untyped_decorators=true
+# 阶段 5 (目标): strict=true

@@ -1,0 +1,467 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>微信绑定</title>
+<style>
+:root {
+  --mint: #10b981; --mint-deep: #059669; --mint-soft: rgba(16,185,129,0.1);
+  --mint-border: rgba(16,185,129,0.25); --text-main: #12212e; --text-sub: #5b6b78;
+  --bg: #e9f0f4; --border: rgba(0,0,0,0.06); --danger: #ef4444; --danger-soft: rgba(239,68,68,0.1);
+  --radius: 18px; --radius-sm: 12px; --shadow: 0 2px 10px rgba(23,52,74,0.06);
+  --glass: linear-gradient(155deg, rgba(255,255,255,0.85), rgba(255,255,255,0.55));
+  --glass-border: rgba(255,255,255,0.6);
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; padding: 0; font-family: 'PingFang SC', 'HarmonyOS Sans SC', 'Microsoft YaHei', system-ui, sans-serif;
+  background: var(--bg); color: var(--text-main); min-height: 100vh;
+}
+.container { max-width: 640px; margin: 0 auto; padding: 20px 16px 40px; }
+
+/* Hero Bar */
+.hero-bar {
+  position: relative; overflow: hidden; padding: 28px 30px; border-radius: var(--radius);
+  background: var(--glass); border: 1px solid var(--glass-border); backdrop-filter: blur(14px) saturate(160%);
+  margin-bottom: 20px;
+}
+.watermark {
+  position: absolute; right: -8px; bottom: -18px; font-size: 90px; font-weight: 900;
+  color: rgba(16,185,129,0.08); line-height: 1; pointer-events: none; user-select: none;
+}
+.hero-title { font-size: 22px; font-weight: 700; margin: 0; }
+.hero-title .highlight { color: var(--mint-deep); }
+.hero-sub { font-size: 13px; color: var(--text-sub); margin: 4px 0 0; }
+
+/* QR Section */
+.qr-section {
+  display: flex; flex-direction: column; align-items: center; padding: 32px 24px;
+  background: var(--glass); border: 1px solid var(--glass-border); border-radius: var(--radius);
+  backdrop-filter: blur(14px) saturate(160%); gap: 20px; margin-bottom: 20px;
+}
+.qr-header { text-align: center; }
+.qr-header h3 { margin: 0 0 4px; font-size: 18px; }
+.qr-hint { font-size: 13px; color: var(--text-sub); margin: 0; }
+.qr-body { display: flex; flex-direction: column; align-items: center; gap: 12px; }
+.qr-placeholder { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 40px; color: var(--text-sub); }
+.qr-image-wrap { display: flex; flex-direction: column; align-items: center; gap: 12px; }
+.qr-image { width: 220px; height: 220px; border-radius: 12px; box-shadow: 0 4px 20px rgba(0,0,0,0.08); }
+.qr-status { font-size: 13px; color: var(--text-sub); margin: 0; }
+.qr-actions { display: flex; gap: 12px; }
+
+/* Status Bar */
+.status-bar {
+  display: flex; align-items: center; gap: 8px; padding: 14px 20px;
+  background: var(--glass); border: 1px solid var(--glass-border); border-radius: var(--radius-sm);
+  backdrop-filter: blur(14px) saturate(160%); font-size: 13px; margin-bottom: 16px;
+}
+.status-dot { width: 8px; height: 8px; border-radius: 50%; background: #ccc; display: inline-block; }
+.status-dot.online { background: #22c55e; box-shadow: 0 0 8px rgba(34,197,94,0.4); }
+.sep { color: var(--border); margin: 0 4px; }
+
+/* Bindings */
+.bind-list { display: flex; flex-direction: column; gap: 12px; }
+.bind-card {
+  display: flex; align-items: center; justify-content: space-between; padding: 16px 20px;
+  background: var(--glass); border: 1px solid var(--glass-border); border-radius: var(--radius);
+  backdrop-filter: blur(14px) saturate(160%); gap: 12px;
+}
+.bind-info { display: flex; align-items: center; gap: 14px; flex: 1; min-width: 0; }
+.bind-avatar {
+  width: 40px; height: 40px; border-radius: 12px; display: flex; align-items: center;
+  justify-content: center; font-size: 16px; font-weight: 700; color: #fff;
+  background: linear-gradient(135deg, var(--mint), var(--mint-deep)); flex-shrink: 0;
+}
+.bind-detail { min-width: 0; }
+.bind-device { font-size: 14px; font-weight: 600; margin: 0; }
+.bind-chat { font-size: 12px; color: var(--text-sub); margin: 2px 0 0; }
+.bind-group { color: var(--mint-deep); font-size: 11px; }
+.bind-time { font-size: 11px; color: var(--text-sub); margin: 2px 0 0; opacity: 0.7; }
+.bind-empty { text-align: center; padding: 40px 20px; color: var(--text-sub); }
+.bind-empty p { margin: 4px 0; }
+
+/* Pairing Code */
+.pair-section {
+  padding: 20px 24px; background: var(--glass); border: 1px solid var(--glass-border);
+  border-radius: var(--radius); backdrop-filter: blur(14px) saturate(160%); margin-bottom: 16px;
+}
+.pair-title { font-size: 15px; font-weight: 700; margin: 0 0 6px; }
+.pair-hint { font-size: 13px; color: var(--text-sub); margin: 0 0 14px; line-height: 1.6; }
+.pair-row { display: flex; gap: 10px; align-items: center; }
+.pair-select {
+  flex: 1; padding: 9px 12px; font-size: 13px; color: var(--text-main);
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: #fff; outline: none;
+}
+.pair-select:focus { border-color: var(--mint-deep); }
+.pair-result {
+  margin-top: 14px; padding: 16px; text-align: center;
+  background: var(--mint-soft); border: 1px dashed var(--mint-border); border-radius: var(--radius-sm);
+}
+.pair-code { font-size: 34px; font-weight: 800; letter-spacing: 8px; color: var(--mint-deep); }
+.pair-sub { font-size: 13px; color: var(--text-sub); margin-top: 6px; }
+.pair-exp { display: block; font-size: 12px; margin-top: 4px; opacity: 0.8; }
+
+/* Buttons */
+.btn {
+  display: inline-flex; align-items: center; gap: 6px; padding: 8px 20px;
+  font-size: 13px; font-weight: 600; border: none; border-radius: var(--radius-sm);
+  cursor: pointer; transition: all 0.25s; text-decoration: none;
+}
+.btn-primary { background: var(--mint); color: #fff; }
+.btn-primary:hover { background: var(--mint-deep); transform: translateY(-1px); }
+.btn-primary:disabled { opacity: 0.5; cursor: not-allowed; }
+.btn-ghost { background: transparent; color: var(--text-main); padding: 6px 14px; }
+.btn-ghost:hover { background: var(--mint-soft); }
+.btn-outline {
+  border: 1px solid var(--border); background: transparent; color: var(--text-main);
+  padding: 8px 20px; font-size: 13px; border-radius: var(--radius-sm); cursor: pointer;
+  transition: all 0.25s;
+}
+.btn-outline:hover { border-color: var(--mint-deep); color: var(--mint-deep); background: var(--mint-soft); }
+.btn-sm { padding: 6px 16px; font-size: 12px; border-radius: var(--radius-sm); }
+.spinner {
+  width: 32px; height: 32px; border: 3px solid var(--mint-soft);
+  border-top-color: var(--mint-deep); border-radius: 50%; animation: spin 0.8s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+.toast {
+  position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%);
+  padding: 10px 24px; background: var(--glass); border: 1px solid var(--glass-border);
+  border-radius: var(--radius-sm); font-size: 13px; font-weight: 500;
+  backdrop-filter: blur(14px) saturate(160%); box-shadow: 0 10px 32px rgba(23,52,74,0.10); z-index: 2000;
+  animation: fadeInUp 0.3s ease;
+}
+@keyframes fadeInUp { from { opacity: 0; transform: translateX(-50%) translateY(16px); } to { opacity: 1; transform: translateX(-50%) translateY(0); } }
+</style>
+</head>
+<body>
+<div class="container" id="app">
+  <div class="hero-bar">
+    <span class="watermark">W</span>
+    <div class="hero-text">
+      <h2 class="hero-title">微信<span class="highlight">绑定</span></h2>
+      <p class="hero-sub">扫码登录 · 设备绑定 · 消息管理</p>
+    </div>
+  </div>
+
+  <!-- 未登录：二维码 -->
+  <div id="qrSection" class="qr-section">
+    <div class="qr-header">
+      <h3>微信扫码登录</h3>
+      <p class="qr-hint">使用微信扫描二维码，即可将设备与微信打通</p>
+    </div>
+    <div class="qr-body">
+      <div id="qrPlaceholder" class="qr-placeholder" style="display:flex">
+        <button class="btn btn-primary" onclick="startQr()">获取二维码</button>
+      </div>
+      <div id="qrImageWrap" class="qr-image-wrap" style="display:none">
+        <img id="qrImage" class="qr-image" alt="微信二维码" />
+        <p id="qrStatus" class="qr-status"></p>
+        <button id="qrRegenBtn" class="btn btn-primary btn-sm" style="display:none" onclick="startQr()">重新生成</button>
+      </div>
+    </div>
+    <div id="qrActions" class="qr-actions" style="display:none">
+      <button class="btn btn-outline" onclick="cancelQr()">取消</button>
+    </div>
+  </div>
+
+  <!-- 已登录：绑定管理 -->
+  <div id="bindSection" style="display:none">
+    <div class="status-bar">
+      <span class="status-dot online"></span>
+      <span>微信已登录</span>
+      <span class="sep">|</span>
+      <span class="text-sub" id="bindCount">共 0 个绑定</span>
+      <button class="btn btn-ghost btn-sm" onclick="showQrLogin()" style="margin-left:auto">重新登录</button>
+      <button class="btn btn-ghost btn-sm" onclick="loadBindings()">刷新</button>
+    </div>
+
+    <!-- 配对码生成 -->
+    <div class="pair-section">
+      <h3 class="pair-title">微信绑定设备</h3>
+      <p class="pair-hint">选择设备生成一次性配对码（10 分钟有效），然后在微信里给机器人发送：<b>绑定 配对码</b>（如「绑定 482916」）</p>
+      <div class="pair-row">
+        <select id="pairDevice" class="pair-select"><option value="">加载设备中…</option></select>
+        <button id="pairBtn" class="btn btn-primary" onclick="createPairingCode()">生成配对码</button>
+      </div>
+      <div id="pairResult" class="pair-result" style="display:none">
+        <div class="pair-code" id="pairCode">------</div>
+        <div class="pair-sub">在微信中发送：<b>绑定 <span id="pairCodeEcho">------</span></b><span id="pairExpires" class="pair-exp"></span></div>
+      </div>
+    </div>
+
+    <div id="bindList" class="bind-list">
+      <div class="bind-empty">
+        <p>暂无绑定关系</p>
+        <p class="text-sub" style="font-size:13px">生成配对码后，在微信中发送「绑定 配对码」完成绑定</p>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+let qrPollTimer = null;
+let bindings = [];
+
+function getToken() { return localStorage.getItem('espai_token') || ''; }
+
+function showToast(msg) {
+  const old = document.querySelector('.toast');
+  if (old) old.remove();
+  const el = document.createElement('div');
+  el.className = 'toast';
+  el.textContent = msg;
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), 2200);
+}
+
+async function api(path, method = 'GET', body = null) {
+  const token = getToken();
+  const headers = { 'Content-Type': 'application/json' };
+  if (token) headers['Authorization'] = 'Bearer ' + token;
+  try {
+    const res = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : null });
+    return await res.json();
+  } catch (e) {
+    return { code: 1, message: String(e) };
+  }
+}
+
+// 插件 exec 桥梁 — 前端调用插件后端 SDK
+async function execApi(method, args = {}) {
+  return await api('/api/v1/plugins/wechat_bot/exec', 'POST', { method, args });
+}
+
+async function startQr() {
+  document.getElementById('qrPlaceholder').style.display = 'flex';
+  document.getElementById('qrPlaceholder').innerHTML = '<div class="spinner"></div><p>正在生成二维码…</p>';
+  document.getElementById('qrImageWrap').style.display = 'none';
+  document.getElementById('qrActions').style.display = 'none';
+  document.getElementById('qrRegenBtn').style.display = 'none';
+
+  const res = await execApi('qr_start');
+  if (res.code === 0 && res.data) {
+    document.getElementById('qrPlaceholder').style.display = 'none';
+    document.getElementById('qrImageWrap').style.display = 'flex';
+    document.getElementById('qrImage').src = res.data.qr_data_url || '';
+    document.getElementById('qrStatus').textContent = '请使用微信扫描二维码';
+    startPolling();
+  } else {
+    document.getElementById('qrPlaceholder').innerHTML = '<button class="btn btn-primary" onclick="startQr()">获取二维码</button>';
+    showToast(res.message || '获取二维码失败');
+  }
+}
+
+async function pollStatus() {
+  try {
+    const res = await execApi('qr_status');
+    if (res.code === 0 && res.data) {
+      // 已配置（自动激活 token 成功后）
+      if (res.data.configured) {
+        document.getElementById('qrActions').style.display = 'none';
+        stopPolling();
+        showLoginState(true);
+        loadBindings();
+        return;
+      }
+      // 二维码流程结束但未配置（应用 token 失败等异常）
+      if (res.data.completed && !res.data.configured) {
+        document.getElementById('qrStatus').textContent = '扫码成功，正在激活...';
+        return;
+      }
+      // 二维码已过期
+      if (res.data.active === false) {
+        document.getElementById('qrRegenBtn').style.display = 'inline-flex';
+        document.getElementById('qrStatus').textContent = '二维码已过期，请重新生成';
+        stopPolling();
+        return;
+      }
+      // 显示状态文案
+      var statusMsg = '';
+      switch (res.data.status) {
+        case 'scanned': statusMsg = '已扫码，请在手机上确认登录'; break;
+        case 'redirected': statusMsg = '登录节点已切换，请在手机上确认'; break;
+        default: statusMsg = res.data.message || '请使用微信扫描二维码';
+      }
+      document.getElementById('qrStatus').textContent = statusMsg;
+    }
+  } catch {}
+}
+
+function startPolling() {
+  stopPolling();
+  qrPollTimer = setInterval(pollStatus, 1000);
+}
+
+function stopPolling() {
+  if (qrPollTimer) { clearInterval(qrPollTimer); qrPollTimer = null; }
+}
+
+async function cancelQr() {
+  try { await execApi('qr_cancel'); } catch {}
+  stopPolling();
+  document.getElementById('qrImageWrap').style.display = 'none';
+  document.getElementById('qrActions').style.display = 'none';
+  document.getElementById('qrPlaceholder').style.display = 'flex';
+  document.getElementById('qrPlaceholder').innerHTML = '<button class="btn btn-primary" onclick="startQr()">获取二维码</button>';
+}
+
+async function loadBindings() {
+  const res = await execApi('bindings');
+  if (res.code === 0 && res.data) {
+    bindings = res.data;
+    renderBindings();
+  }
+}
+
+function renderBindings() {
+  document.getElementById('bindCount').textContent = '共 ' + bindings.length + ' 个绑定';
+  const list = document.getElementById('bindList');
+  if (bindings.length === 0) {
+    list.innerHTML = '<div class="bind-empty"><p>暂无绑定关系</p><p class="text-sub" style="font-size:13px">在微信中向机器人发送消息，即可自动绑定设备</p></div>';
+    return;
+  }
+  list.innerHTML = bindings.map(b => {
+    const firstChar = (b.alias || b.wechat_chat_id || '?')[0].toUpperCase();
+    const deviceKey = (b.device_key || '').slice(0, 20);
+    const chatId = (b.wechat_chat_id || '').slice(0, 20);
+    const time = b.bound_at ? formatTime(b.bound_at) : '—';
+    const isGroup = b.wechat_group_id ? '<span class="bind-group">（群聊）</span>' : '';
+    return `<div class="bind-card">
+      <div class="bind-info">
+        <div class="bind-avatar">${escapeHtml(firstChar)}</div>
+        <div class="bind-detail">
+          <p class="bind-device">设备：${escapeHtml(deviceKey) || '—'}</p>
+          <p class="bind-chat">微信：${escapeHtml(chatId) || '—'} ${isGroup}</p>
+          <p class="bind-time">绑定时间：${time}</p>
+        </div>
+      </div>
+      <button class="btn btn-outline btn-sm" onclick="unbind('${escapeHtml(b.device_key)}')">解绑</button>
+    </div>`;
+  }).join('');
+}
+
+async function unbind(deviceKey) {
+  const res = await execApi('unbind', { device_key: deviceKey });
+  if (res.code === 0) {
+    showToast('解绑成功');
+    // 解绑后跳转到二维码页面，方便重新绑定
+    showQrLogin();
+  } else {
+    showToast(res.message || '解绑失败');
+  }
+}
+
+// ── 配对码：生成微信绑定配对码 ──
+let pairCountdownTimer = null;
+
+async function loadDeviceOptions() {
+  const sel = document.getElementById('pairDevice');
+  const res = await api('/api/v1/devices');
+  const devices = (res && res.code === 0 && Array.isArray(res.data)) ? res.data
+                : (res && res.data && Array.isArray(res.data.devices)) ? res.data.devices : [];
+  sel.innerHTML = '';
+  if (!devices.length) {
+    sel.innerHTML = '<option value="">暂无可绑定设备</option>';
+    document.getElementById('pairBtn').disabled = true;
+    return;
+  }
+  devices.forEach(d => {
+    const id = d.device_id || d.mac || d.key || '';
+    const name = (d.name && d.name.trim()) || id;
+    const opt = document.createElement('option');
+    opt.value = id;
+    opt.textContent = name + (id && id !== name ? `（${id.slice(0, 17)}）` : '');
+    sel.appendChild(opt);
+  });
+  document.getElementById('pairBtn').disabled = false;
+}
+
+async function createPairingCode() {
+  const sel = document.getElementById('pairDevice');
+  const deviceId = sel.value;
+  if (!deviceId) { showToast('请先选择设备'); return; }
+  const btn = document.getElementById('pairBtn');
+  btn.disabled = true; btn.textContent = '生成中…';
+  try {
+    const res = await api('/api/v1/wechat/pairing-code', 'POST', { device_id: deviceId });
+    if (res.code === 0 && res.data && res.data.code) {
+      const code = res.data.code;
+      const expiresIn = res.data.expires_in || 600;
+      document.getElementById('pairCode').textContent = code;
+      document.getElementById('pairCodeEcho').textContent = code;
+      document.getElementById('pairResult').style.display = 'block';
+      startPairCountdown(expiresIn);
+      showToast('配对码已生成，10 分钟内在微信中发送：绑定 ' + code);
+    } else {
+      showToast(res.message || '生成配对码失败');
+    }
+  } finally {
+    btn.disabled = false; btn.textContent = '生成配对码';
+  }
+}
+
+function startPairCountdown(seconds) {
+  if (pairCountdownTimer) clearInterval(pairCountdownTimer);
+  const el = document.getElementById('pairExpires');
+  let left = seconds;
+  const render = () => {
+    const m = Math.floor(left / 60), s = left % 60;
+    el.textContent = `（有效期剩 ${m}:${String(s).padStart(2, '0')}，过期后需重新生成）`;
+  };
+  render();
+  pairCountdownTimer = setInterval(() => {
+    left -= 1;
+    if (left <= 0) {
+      clearInterval(pairCountdownTimer);
+      pairCountdownTimer = null;
+      document.getElementById('pairResult').style.display = 'none';
+      showToast('配对码已过期，请重新生成');
+      return;
+    }
+    render();
+  }, 1000);
+}
+
+function showQrLogin() {
+  showLoginState(false);
+  // 自动触发获取二维码
+  startQr();
+}
+
+function showLoginState(configured) {
+  document.getElementById('qrSection').style.display = configured ? 'none' : 'flex';
+  document.getElementById('bindSection').style.display = configured ? 'block' : 'none';
+}
+
+function formatTime(ts) {
+  if (!ts) return '—';
+  const d = new Date(ts * 1000);
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0') + ' ' + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+}
+
+function escapeHtml(s) {
+  if (!s) return '';
+  const d = document.createElement('div');
+  d.textContent = s;
+  return d.innerHTML;
+}
+
+// 初始加载检查
+async function init() {
+  const res = await execApi('qr_status');
+  if (res.code === 0 && res.data?.configured) {
+    showLoginState(true);
+    loadBindings();
+    loadDeviceOptions();
+  } else {
+    // 未配置或 token 失效，显示二维码页面
+    showLoginState(false);
+  }
+}
+
+init();
+</script>
+</body>
+</html>

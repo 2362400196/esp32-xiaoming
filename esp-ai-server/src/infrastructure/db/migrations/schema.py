@@ -35,6 +35,34 @@ async def _ensure_column(conn, table: str, column: str, ddl: str, existing: set[
         logger.warning(f"[DB] 迁移: {table}.{column} ALTER 失败: {e}")
 
 
+async def _migrate_agent_type_to_engine(conn, agents_cols: set[str]) -> None:
+    """把旧 agent_type 列的值迁移到 engine 列（一次性，幂等）。
+
+    旧库只有 agent_type 没有 engine；新库只有 engine 没有 agent_type。
+    迁移策略：如果 agent_type 列存在且 engine 列也存在，把 agent_type
+    的值拷到 engine（agent_type 列之后不再使用，但保留不删以免回滚风险）。
+    绘本 Agent 的 agent_type 原来是 make_app，需要按 tool_name 区分
+    ——tool_name=make_picture_book 的行 engine 设为 picture_book。
+    """
+    if "agent_type" not in agents_cols or "engine" not in agents_cols:
+        return
+    try:
+        rows = await conn.execute(text("SELECT id, agent_type, tool_name FROM agents"))
+        for r in rows.fetchall():
+            aid, atype, tool_name = r[0], r[1], r[2] or ""
+            engine = atype or "make_app"
+            # 绘本 Agent 虽然 agent_type=make_app，但走 picture_book 引擎
+            if tool_name == "make_picture_book":
+                engine = "picture_book"
+            await conn.execute(
+                text("UPDATE agents SET engine = :e WHERE id = :i"),
+                {"e": engine, "i": aid},
+            )
+        logger.info("[DB] 迁移: agents.agent_type → engine 完成")
+    except Exception as e:
+        logger.warning(f"[DB] 迁移: agents.agent_type → engine 失败: {e}")
+
+
 async def init_db() -> None:
     """初始化数据库：创建所有表 + 执行 Schema 迁移（幂等）
 
@@ -138,11 +166,13 @@ async def init_db() -> None:
         await _ensure_column(conn, "devices", "llm_config",
             "ALTER TABLE devices ADD COLUMN llm_config JSON NOT NULL DEFAULT '{}'",
             devices_cols)
-        # agents 表：Agent 类型（make_app 固定管线 / general 工具循环）与工具箱（JSON 数组字符串）
+        # agents 表：执行引擎（make_app/general/picture_book）与工具箱（JSON 数组字符串）
         agents_cols = await _existing_columns(conn, "agents")
-        await _ensure_column(conn, "agents", "agent_type",
-            "ALTER TABLE agents ADD COLUMN agent_type VARCHAR(16) NOT NULL DEFAULT 'make_app'",
+        await _ensure_column(conn, "agents", "engine",
+            "ALTER TABLE agents ADD COLUMN engine VARCHAR(16) NOT NULL DEFAULT 'make_app'",
             agents_cols)
+        # 迁移：旧 agent_type 列的数据迁移到 engine（如果有 agent_type 列且 engine 列为空）
+        await _migrate_agent_type_to_engine(conn, agents_cols)
         await _ensure_column(conn, "agents", "tools",
             "ALTER TABLE agents ADD COLUMN tools TEXT NOT NULL DEFAULT '[]'",
             agents_cols)

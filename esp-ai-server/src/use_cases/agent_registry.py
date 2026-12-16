@@ -4,16 +4,21 @@
 进程内缓存供同步访问（工具 schema 重写、派发路由都在热路径上）：
 
 - ``load_agent_registry()``  异步加载：全量读 agents 表进缓存；表为空时
-  自动播种内置 Agent（Lua 应用/游戏/绘本）。任何失败都保留旧缓存，
+  自动播种内置 Agent（Lua 应用/游戏/绘本/通用）。任何失败都保留旧缓存，
   缓存为空时回退内置默认——绝不因 DB 问题把现有派发链路打断。
 - ``get_agent(key)``         同步取单个（dispatch_key → 定义）
 - ``is_agent_dispatch_key()`` 同步判断某工具名是否是 Agent 派发入口
 - ``rewrite_tool_schemas_for_agent`` 移到本模块（agent_tasks 转发兼容），
   按缓存动态生成轻量派发 schema：
     * 内置 make_app 型：替换原 make_app schema（历史行为不变）
+    * 内置 picture_book 型：替换原 make_picture_book schema
     * 自定义 Agent（dispatch_key=agent_<id>）：追加独立派发工具，
       LLM 可按能力描述自主选择派给哪个 Agent
 - admin 路由增删改后调用 ``load_agent_registry()`` 立即生效，无需重启。
+
+执行引擎与配置分离：
+- ``engine`` 决定"怎么做"（代码层，由官方维护的执行引擎实现）
+- 其余字段决定"叫什么/干什么/用哪些工具"（数据层，用户可编辑）
 """
 from __future__ import annotations
 
@@ -38,8 +43,8 @@ DEFAULT_AGENTS = [
             "（哪怕他说的是「做一个绘本」）——绘本不是装到桌面的应用图标，"
             "那是绘本 Agent 的活，会在屏幕上逐页画插画并朗读。"
         ),
+        "engine": "make_app",
         "tool_name": "make_app",
-        "agent_type": "make_app",
         "tools": "[]",
         "prompt": "",
         "icon_char": "",
@@ -51,8 +56,8 @@ DEFAULT_AGENTS = [
         "id": "builtin_game",
         "name": "游戏 Agent",
         "description": "用户想装游戏时派发给游戏 Agent，从游戏库挑选并安装到桌面。",
+        "engine": "make_app",
         "tool_name": "install_games",
-        "agent_type": "make_app",
         "tools": "[]",
         "prompt": "",
         "icon_char": "",
@@ -74,8 +79,8 @@ DEFAULT_AGENTS = [
             "「图画书」「想听小熊的故事」「睡前故事」「随便编一个」这类要求新内容的话。"
             "用户点名要听某本已知的书（如某个名著、某本现成读物）时，交给通用 Agent 处理。"
         ),
+        "engine": "picture_book",
         "tool_name": "make_picture_book",
-        "agent_type": "make_app",
         "tools": "[]",
         "prompt": "",
         "icon_char": "",
@@ -97,8 +102,8 @@ DEFAULT_AGENTS = [
             "适合查天气后发消息、设闹钟并读日记、组合多个操作等需要灵活编排的场景。"
             "简单的单步查询（查时间/查音量）不需要派发，直接回答即可。"
         ),
+        "engine": "general",
         "tool_name": "",
-        "agent_type": "general",
         "tools": "[]",
         "prompt": "",
         "icon_char": "",
@@ -262,7 +267,7 @@ def _consolidated_tools() -> set[str]:
     """
     covered: set[str] = set()
     for agent in _agent_cache.values():
-        if (agent.get("agent_type") or "make_app") != "general":
+        if (agent.get("engine") or "make_app") != "general":
             continue
         try:
             tools = json.loads(agent.get("tools") or "[]")
@@ -364,7 +369,7 @@ def is_agent_dispatch_key(name: str) -> bool:
     缓存靠启动时 ``load_agent_registry()`` 从 DB 填充，启动早期/DB 异常时
     可能是空的。此时若直接返回 False，派发会静默退化成同步直调——make_app
     这种 20s+ 的操作重新塞进 15s 的工具通道，pipeline 直接把整轮砍掉。
-    内置三 Agent 的 dispatch_key 是静态已知的（= 工具名），可以用默认定义兜底；
+    内置 Agent 的 dispatch_key 是静态已知的（= 工具名），可以用默认定义兜底；
     缓存非空时仍以 DB 里的启停状态为准（用户显式停用就不派发）。
     """
     key = name or ""
@@ -378,10 +383,10 @@ def is_agent_dispatch_key(name: str) -> bool:
 def build_light_schema(agent: dict) -> dict:
     """为一个 Agent 生成轻量派发工具 schema（LLM 只报需求，重活后台做）"""
     key = _dispatch_key(agent)
-    is_make_app = (agent.get("tool_name") == "make_app")
+    engine = agent.get("engine") or "make_app"
     desc = (agent.get("description") or "").strip() or f"派发给{agent.get('name') or 'Agent'}后台执行。"
     props = {}
-    if is_make_app:
+    if engine == "make_app" and agent.get("tool_name") == "make_app":
         props = {
             "name": {"type": "string", "description": "桌面显示名，2~4 个汉字"},
             "description": {
@@ -392,10 +397,10 @@ def build_light_schema(agent: dict) -> dict:
             "app_id": {"type": "string", "description": "改已有应用时传其 id，新应用不要传"},
         }
         required = ["name", "description"]
-    elif agent.get("tool_name") == "make_picture_book":
-        # 绘本 Agent 的真实工具参数是 topic/pages/age，不能用通用的「description」
+    elif engine == "picture_book":
+        # 绘本引擎的真实工具参数是 topic/pages/age，不能用通用的「description」
         # 字段——否则 _filter_tool_args 会把 description 丢掉，绘本只能按默认
-        # 主题“一个温暖的小故事”生成，用户的指定主题/页数/年龄全丢。
+        # 主题"一个温暖的小故事"生成，用户的指定主题/页数/年龄全丢。
         props = {
             "topic": {
                 "type": "string",
@@ -405,8 +410,8 @@ def build_light_schema(agent: dict) -> dict:
             "age": {"type": "integer", "description": "目标年龄，默认 4（用户说三岁就传 3）"},
         }
         required = []
-    else:
-        # 非生成型工具（install_games/install_ebooks）：参数就是用户点名的名字。
+    elif engine == "make_app":
+        # 非生成型 make_app 工具（install_games/install_ebooks）：参数就是用户点名的名字。
         # 必须写清楚是"点名的名字"而不是"一整段需求"——后台现在按它精确
         # 匹配商店条目，传一大段描述虽然也能命中，但极易多装或装错。
         if agent.get("tool_name") == "install_ebooks":
@@ -424,6 +429,15 @@ def build_light_schema(agent: dict) -> dict:
             "description": {"type": "string", "description": param_desc},
         }
         required = []
+    else:
+        # general 型：不预设参数，LLM 只报需求，Agent 后台自主规划执行
+        props = {
+            "task": {
+                "type": "string",
+                "description": "用户的完整需求描述，越具体越好，不需要写代码或指定工具",
+            },
+        }
+        required = ["task"]
     return {
         "type": "function",
         "function": {
@@ -443,7 +457,7 @@ def rewrite_tool_schemas_for_agent(schemas):
 
     - 收编工具（有启用的通用 Agent 接活）→ 直接撤下一线菜单，
       LLM 按各 Agent 的能力描述把需求派出去，Agent 后台自己调
-    - 注册表里有对应内置 Agent 的工具（make_app）→ 替换为轻量 schema
+    - 注册表里有对应内置 Agent 的工具（make_app/make_picture_book）→ 替换为轻量 schema
     - 自定义 Agent → 追加独立派发工具（agent_<id>），LLM 按能力描述自主路由
     - 注册表为空（DB 异常/启动早期）→ 用内置默认 Agent 重建，至少保证
       make_app 仍是轻量派发 schema，不退回"让 LLM 现写代码"的重型菜单
@@ -484,3 +498,21 @@ def rewrite_tool_schemas_for_agent(schemas):
             continue
         out.append(build_light_schema(agent))
     return out
+
+
+__all__ = [
+    "DEFAULT_AGENTS",
+    "AGENT_TOOL_CATALOG",
+    "CONSOLIDATED_TOOLS",
+    "get_tool_catalog",
+    "catalog_tool_names",
+    "catalog_desc_of",
+    "dispatch_key",
+    "new_agent_id",
+    "load_agent_registry",
+    "get_agent",
+    "list_cached_agents",
+    "is_agent_dispatch_key",
+    "build_light_schema",
+    "rewrite_tool_schemas_for_agent",
+]

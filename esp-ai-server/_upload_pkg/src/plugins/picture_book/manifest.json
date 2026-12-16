@@ -1,0 +1,16 @@
+{
+    "id": "picture_book",
+    "name": "绘本工坊",
+    "version": "1.0.0",
+    "author": "system",
+    "description": "孩子想听故事时，现场编故事、逐页画插画，做成一本会讲话的绘本在设备上播放",
+    "api_version": "1.0",
+    "optional": true,
+    "requires": [],
+    "permissions": [
+        "device",
+        "llm",
+        "file_write"
+    ],
+    "config_fields": []
+}

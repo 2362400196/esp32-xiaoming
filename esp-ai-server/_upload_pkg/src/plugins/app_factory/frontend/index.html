@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>应用工厂</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { margin: 0; padding: 20px; font: 14px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  h1 { font-size: 16px; font-weight: 600; margin: 0 0 4px; }
+  p.hint { margin: 0 0 16px; opacity: .65; font-size: 13px; }
+  ul { list-style: none; margin: 0; padding: 0; }
+  li { display: flex; gap: 10px; align-items: center; padding: 10px 0; border-bottom: 1px solid rgba(128,128,128,.22); }
+  li:last-child { border-bottom: 0; }
+  .nm { font-weight: 500; }
+  .ds { opacity: .6; font-size: 12px; }
+  .empty { opacity: .55; padding: 24px 0; text-align: center; }
+</style>
+</head>
+<body>
+<h1>应用工厂</h1>
+<p class="hint">对设备说"给我做个记账本"这类话，AI 会写好脚本装到桌面。这里列出已经装上的。</p>
+<ul id="list"><li class="empty">加载中…</li></ul>
+<script>
+(function () {
+  const el = document.getElementById('list');
+  const token = localStorage.getItem('token') || '';
+  const deviceId = new URLSearchParams(location.search).get('device_id')
+    || localStorage.getItem('current_device_id') || '';
+
+  function render(apps) {
+    if (!apps.length) {
+      el.innerHTML = '<li class="empty">桌面上还没有 AI 做的应用</li>';
+      return;
+    }
+    el.innerHTML = apps.map(function (a) {
+      return '<li><div><div class="nm">' + esc(a.name || a.id) + '</div>'
+        + '<div class="ds">' + esc(a.desc || a.script || '') + '</div></div></li>';
+    }).join('');
+  }
+
+  function esc(s) {
+    return String(s).replace(/[&<>"]/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c];
+    });
+  }
+
+  fetch('/api/v1/plugins/app_factory/exec', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
+    body: JSON.stringify({ action: 'list_installed', params: { device_id: deviceId } })
+  })
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      const data = (d && d.data) || d || {};
+      render((data && data.apps) || []);
+    })
+    .catch(function () { el.innerHTML = '<li class="empty">读取失败</li>'; });
+})();
+</script>
+</body>
+</html>

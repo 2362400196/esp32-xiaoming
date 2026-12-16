@@ -1,0 +1,18 @@
+{
+    "id": "skill_system",
+    "name": "本领库",
+    "version": "1.0.0",
+    "author": "system",
+    "description": "教语音助手新本领：管理它会的玩法（猜数字、讲故事等），支持创建、安装、发布",
+    "api_version": "1.0",
+    "optional": true,
+    "frontend": true,
+    "frontend_config": {
+        "nav_label": "本领库",
+        "nav_icon": "chart",
+        "width": "full"
+    },
+    "requires": [],
+    "config_fields": [],
+    "permissions": ["llm", "db", "kv"]
+}
