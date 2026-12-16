@@ -407,10 +407,6 @@ async function doDelete(a) {
   }
 }
 
-function askRemote(a, mode) {
-  openDevicePicker(mode, a)
-}
-
 async function onFileChange(e) {
   const file = e.target.files?.[0]
   e.target.value = ''
