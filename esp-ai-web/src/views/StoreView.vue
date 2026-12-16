@@ -241,36 +241,66 @@
       </div>
     </transition>
 
-    <!-- ======================= 卸载确认弹窗 ======================= -->
-    <transition name="pop">
-      <div v-if="confirmUninstall" class="detail-mask" @click.self="confirmUninstall = null">
-        <div class="confirm-panel glass">
-          <div class="confirm-icon">
-            <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="var(--danger)" stroke-width="1.5" stroke-linecap="round">
-              <circle cx="12" cy="12" r="10"/>
-              <line x1="12" y1="8" x2="12" y2="13"/>
-              <line x1="12" y1="16" x2="12.01" y2="16"/>
-            </svg>
-          </div>
-          <h3 class="confirm-title">确认卸载「{{ confirmUninstall?.name }}」？</h3>
-          <p class="confirm-desc">卸载后将清空该插件的所有配置数据，此操作不可撤销。</p>
-          <div class="confirm-actions">
-            <button class="btn btn-cancel" @click="confirmUninstall = null">取消</button>
-            <button class="btn btn-danger" @click="doUninstall(confirmUninstall)">确认卸载</button>
-          </div>
-        </div>
-      </div>
-    </transition>
+    <!-- ======================= 设备选择弹窗 ======================= -->
+    <DevicePicker
+      v-model:open="devicePickerOpen"
+      :devices="props.devices"
+      :loading="pickerLoading"
+      :title="pickerMode === 'install' ? '选择安装设备' : '选择卸载设备'"
+      :subtitle="pickerMode === 'install'
+        ? `勾选要安装「${pickerPlugin?.name || ''}」的设备（可多选）`
+        : `勾选要从「${pickerPlugin?.name || ''}」卸载的设备（可多选）`"
+      :confirm-text="pickerMode === 'install' ? '确认安装' : '确认卸载'"
+      @confirm="onDeviceConfirm"
+    />
   </div>
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import { api, isLoggedIn } from '../api'
+import DevicePicker from '../components/DevicePicker.vue'
+
+const props = defineProps({
+  devices: { type: Array, default: () => [] },
+})
 
 const emit = defineEmits(['toast', 'plugin-changed'])
 
 const isLoggedInUser = computed(() => isLoggedIn())
+
+// ===== 设备选择弹窗 =====
+const devicePickerOpen = ref(false)
+const pickerMode = ref('') // 'install' | 'uninstall'
+const pickerPlugin = ref(null)
+const pickerLoading = ref(false)
+
+/** 打开安装/卸载的设备选择弹窗 */
+function openDevicePicker(mode, p) {
+  pickerMode.value = mode
+  pickerPlugin.value = p
+  devicePickerOpen.value = true
+}
+
+/** 确认选择设备后执行安装/卸载 */
+async function onDeviceConfirm(deviceIds) {
+  const p = pickerPlugin.value
+  if (!p) { devicePickerOpen.value = false; return }
+  devicePickerOpen.value = false
+  pickerLoading.value = true
+  p.installing = true
+
+  if (pickerMode.value === 'install') {
+    await installPluginToDevices(p, deviceIds)
+  } else {
+    await uninstallPluginFromDevices(p, deviceIds)
+  }
+
+  p.installing = false
+  pickerLoading.value = false
+  pickerPlugin.value = null
+  pickerMode.value = ''
+}
 
 // ===== 市场 =====
 const marketList = ref([])
@@ -284,7 +314,6 @@ const page = ref(1)
 const pageSize = 20
 const localInstalled = ref([])
 const optionalInstalled = ref(new Set())
-const confirmUninstall = ref(null)
 
 /** 判断插件是否已安装（市场插件或内置可选插件） */
 function isInstalled(p) {
@@ -292,64 +321,78 @@ function isInstalled(p) {
   return localInstalled.value.some(x => x.name === p.slug || x.slug === p.slug)
 }
 
-/** 安装插件：市场插件走下载流程，可选插件走 API */
-async function installPlugin(p) {
-  p.installing = true
+/** 安装插件：可选插件弹窗选设备，市场插件走下载流程后也弹窗选设备 */
+function installPlugin(p) {
   if (p.is_optional) {
-    const res = await api.installOptionalPlugin(p.slug)
-    if (res.status === 200 && res.data?.code === 0) {
-      optionalInstalled.value = new Set([...optionalInstalled.value, p.slug])
-      p.installed = true
-      emit('plugin-changed')
-      emit('toast', `「${p.name}」已安装`)
-    } else {
-      emit('toast', (res.data && res.data.message) || '安装失败')
-    }
+    openDevicePicker('install', p)
   } else {
+    // 市场插件：先下载安装，再选设备启用
     emit('toast', `正在下载「${p.name}」…`)
-    try {
-      const dlRes = await fetch(`/api/v1/marketplace/plugins/${encodeURIComponent(p.slug)}/download`)
-      if (!dlRes.ok) throw new Error('下载失败')
-      const blob = await dlRes.blob()
-      const file = new File([blob], `${p.slug}-${p.latest_version}.zip`, { type: 'application/zip' })
-      const res = await api.installPluginZip(file)
-      if (res.status === 200 && res.data?.code === 0) {
-        emit('plugin-changed')
-        emit('toast', `「${p.name}」安装成功`)
-        await loadLocalInstalled()
-      } else {
-        emit('toast', res.data?.message || '安装失败')
-      }
-    } catch (e) {
-      emit('toast', '下载失败：' + e.message)
-    }
+    fetch(`/api/v1/marketplace/plugins/${encodeURIComponent(p.slug)}/download`)
+      .then(r => { if (!r.ok) throw new Error('下载失败'); return r.blob() })
+      .then(blob => {
+        const file = new File([blob], `${p.slug}-${p.latest_version}.zip`, { type: 'application/zip' })
+        return api.installPluginZip(file)
+      })
+      .then(res => {
+        if (res.status === 200 && res.data?.code === 0) {
+          emit('plugin-changed')
+          emit('toast', `「${p.name}」安装成功，请选择目标设备`)
+          // 市场插件安装后，也需要选设备启用
+          openDevicePicker('install', p)
+        } else {
+          emit('toast', res.data?.message || '安装失败')
+        }
+      })
+      .catch(e => emit('toast', '下载失败：' + e.message))
+      .finally(() => {
+        p.installing = false
+      })
   }
-  p.installing = false
 }
 
-/** 卸载可选插件 — 弹出确认对话框（系统插件不可卸载） */
+/** 安装可选插件到多台设备 */
+async function installPluginToDevices(p, deviceIds) {
+  if (deviceIds.length === 0) {
+    emit('toast', '请至少选择一台设备')
+    return
+  }
+  const res = await api.installOptionalPlugin(p.slug, deviceIds)
+  if (res.status === 200 && res.data?.code === 0) {
+    optionalInstalled.value = new Set([...optionalInstalled.value, p.slug])
+    p.installed = true
+    emit('plugin-changed')
+    const count = res.data.data?.affected?.length || deviceIds.length
+    emit('toast', `「${p.name}」已安装到 ${count} 台设备`)
+  } else {
+    emit('toast', (res.data && res.data.message) || '安装失败')
+  }
+}
+
+/** 卸载可选插件 — 弹出设备选择弹窗 */
 function uninstallPlugin(p) {
   if (!p.is_optional || p.system) return
-  confirmUninstall.value = p
+  openDevicePicker('uninstall', p)
 }
 
-/** 执行卸载（确认后） */
-async function doUninstall(p) {
-  confirmUninstall.value = null
-  if (!p.is_optional) return
-  p.installing = true
-  const res = await api.uninstallOptionalPlugin(p.slug)
+/** 从多台设备卸载可选插件 */
+async function uninstallPluginFromDevices(p, deviceIds) {
+  if (deviceIds.length === 0) {
+    emit('toast', '请至少选择一台设备')
+    return
+  }
+  const res = await api.uninstallOptionalPlugin(p.slug, deviceIds)
   if (res.status === 200 && res.data?.code === 0) {
     const s = new Set(optionalInstalled.value)
     s.delete(p.slug)
     optionalInstalled.value = s
     p.installed = false
     emit('plugin-changed')
-    emit('toast', (res.data && res.data.message) || `「${p.name}」已卸载`)
+    const count = res.data.data?.affected?.length || deviceIds.length
+    emit('toast', `「${p.name}」已从 ${count} 台设备卸载`)
   } else {
     emit('toast', (res.data && res.data.message) || '卸载失败')
   }
-  p.installing = false
 }
 
 /** 可选插件是否属于当前分类（provides 能力匹配） */

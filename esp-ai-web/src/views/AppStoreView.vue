@@ -151,46 +151,29 @@
       </div>
     </transition>
 
-    <!-- 远程安装/卸载确认 -->
-    <transition name="pop">
-      <div v-if="confirmRemote" class="detail-mask" @click.self="confirmRemote = null">
-        <div class="confirm-panel glass">
-          <div class="confirm-icon">
-            <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="var(--danger)" stroke-width="1.5" stroke-linecap="round">
-              <path v-if="confirmRemote.mode === 'uninstall'" d="M4 7h16"/>
-              <path v-if="confirmRemote.mode === 'uninstall'" d="M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>
-              <path v-if="confirmRemote.mode === 'uninstall'" d="M6 7l1 13a1 1 0 0 0 1 .9h8a1 1 0 0 0 1-.9l1-13"/>
-              <template v-else>
-                <path d="M12 3v12"/>
-                <path d="M7 10l5 5 5-5"/>
-                <path d="M5 21h14"/>
-              </template>
-            </svg>
-          </div>
-          <h3 class="confirm-title">
-            确认{{ confirmRemote.mode === 'install' ? '安装' : '从设备卸载' }}「{{ confirmRemote.app.title }}」？
-          </h3>
-          <p class="confirm-desc">
-            {{ confirmRemote.mode === 'install'
-              ? `将向「${currentDeviceName}」下发安装指令，设备会自动从商店下载该应用。`
-              : `将向「${currentDeviceName}」下发卸载指令，删除设备上的应用脚本（应用商店内的文件不受影响）。` }}
-          </p>
-          <div class="confirm-actions">
-            <button class="btn btn-cancel" @click="confirmRemote = null">取消</button>
-            <button class="btn btn-danger" @click="doRemote()">确认{{ confirmRemote.mode === 'install' ? '安装' : '卸载' }}</button>
-          </div>
-        </div>
-      </div>
-    </transition>
+    <!-- 设备选择弹窗（安装/卸载应用到目标设备） -->
+    <DevicePicker
+      v-model:open="devicePickerOpen"
+      :devices="props.devices"
+      :loading="pickerLoading"
+      :title="pickerMode === 'install' ? '选择安装设备' : '选择卸载设备'"
+      :subtitle="pickerMode === 'install'
+        ? `勾选要安装「${pickerApp?.title || ''}」的设备（可多选）`
+        : `勾选要从「${pickerApp?.title || ''}」卸载的设备（可多选）`"
+      :confirm-text="pickerMode === 'install' ? '确认安装' : '确认卸载'"
+      @confirm="onDeviceConfirm"
+    />
   </div>
 </template>
 
 <script setup>
 import { ref, computed, onMounted, watch } from 'vue'
 import { api, getUser } from '../api'
+import DevicePicker from '../components/DevicePicker.vue'
 
 const props = defineProps({
   currentDevice: { type: Object, default: null },
+  devices: { type: Array, default: () => [] },
 })
 
 const emit = defineEmits(['toast'])
@@ -223,7 +206,101 @@ const permissions = computed(() => {
 })
 
 const confirmDelete = ref(null)
-const confirmRemote = ref(null)   // { app, mode: 'install' | 'uninstall' }
+
+// ===== 设备选择弹窗 =====
+const devicePickerOpen = ref(false)
+const pickerMode = ref('') // 'install' | 'uninstall'
+const pickerApp = ref(null)
+const pickerLoading = ref(false)
+
+function openDevicePicker(mode, app) {
+  pickerMode.value = mode
+  pickerApp.value = app
+  devicePickerOpen.value = true
+}
+
+async function onDeviceConfirm(deviceIds) {
+  const app = pickerApp.value
+  if (!app) { devicePickerOpen.value = false; return }
+  devicePickerOpen.value = false
+  pickerLoading.value = true
+  app._busy = true
+
+  if (pickerMode.value === 'install') {
+    await installToDevices(app, deviceIds)
+  } else {
+    await uninstallFromDevices(app, deviceIds)
+  }
+
+  app._busy = false
+  pickerLoading.value = false
+  pickerApp.value = null
+  pickerMode.value = ''
+}
+
+/** 向多台设备批量安装应用 */
+async function installToDevices(app, deviceIds) {
+  if (deviceIds.length === 0) {
+    emit('toast', '请至少选择一台设备')
+    return
+  }
+  let okCount = 0
+  let failCount = 0
+  for (const devId of deviceIds) {
+    const res = await api.appInstall(devId, app.id)
+    if (res.status === 200 && res.data?.code === 0) {
+      okCount++
+    } else {
+      failCount++
+      console.warn(`[应用商店] 向设备 ${devId} 安装「${app.title}」失败:`, res.data)
+    }
+  }
+  if (okCount > 0) {
+    installedMap.value = { ...installedMap.value, [app.id]: true }
+  }
+  if (failCount > 0 && okCount > 0) {
+    emit('toast', `「${app.title}」已向 ${okCount} 台设备下发安装指令，${failCount} 台失败`)
+  } else if (okCount > 0) {
+    emit('toast', `已向 ${okCount} 台设备下发「${app.title}」安装指令`)
+  } else {
+    emit('toast', `「${app.title}」安装下发失败，请检查设备状态`)
+  }
+}
+
+/** 从多台设备批量卸载应用 */
+async function uninstallFromDevices(app, deviceIds) {
+  if (deviceIds.length === 0) {
+    emit('toast', '请至少选择一台设备')
+    return
+  }
+  let okCount = 0
+  let failCount = 0
+  for (const devId of deviceIds) {
+    const res = await api.appUninstall(devId, app.id)
+    if (res.status === 200 && res.data?.code === 0) {
+      okCount++
+    } else {
+      failCount++
+      console.warn(`[应用商店] 从设备 ${devId} 卸载「${app.title}」失败:`, res.data)
+    }
+  }
+  if (okCount > 0) {
+    const map = { ...installedMap.value }
+    delete map[app.id]
+    installedMap.value = map
+  }
+  if (failCount > 0 && okCount > 0) {
+    emit('toast', `「${app.title}」已从 ${okCount} 台设备下发卸载指令，${failCount} 台失败`)
+  } else if (okCount > 0) {
+    emit('toast', `已从 ${okCount} 台设备下发「${app.title}」卸载指令`)
+  } else {
+    emit('toast', `「${app.title}」卸载下发失败，请检查设备状态`)
+  }
+}
+
+function askRemote(a, mode) {
+  openDevicePicker(mode, a)
+}
 
 /* ===== 设备已装应用（固件开机同步时上报的快照） ===== */
 const installedMap = ref({})       // app_id → true
@@ -331,30 +408,7 @@ async function doDelete(a) {
 }
 
 function askRemote(a, mode) {
-  if (!deviceKey.value) { emit('toast', '请先选择设备'); return }
-  confirmRemote.value = { app: a, mode }
-}
-
-async function doRemote() {
-  const { app, mode } = confirmRemote.value
-  confirmRemote.value = null
-  app._busy = true
-  const apiFn = mode === 'install' ? api.appInstall : api.appUninstall
-  const res = await apiFn(deviceKey.value, app.id)
-  app._busy = false
-  if (res.status === 200 && res.data?.code === 0) {
-    if (mode === 'install') {
-      installedMap.value = { ...installedMap.value, [app.id]: true }
-      emit('toast', `已向设备下发「${app.title}」安装指令`)
-    } else {
-      const map = { ...installedMap.value }
-      delete map[app.id]
-      installedMap.value = map
-      emit('toast', `已向设备下发「${app.title}」卸载指令`)
-    }
-  } else {
-    emit('toast', errMsg(res.data))
-  }
+  openDevicePicker(mode, a)
 }
 
 async function onFileChange(e) {

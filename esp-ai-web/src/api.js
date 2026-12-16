@@ -342,9 +342,15 @@ export const api = {
     agentTasks: (deviceId = '') => request('/api/v1/agents/tasks'
       + (deviceId ? '?device_id=' + encodeURIComponent(deviceId) : '')),
     createAgent: (data) => request('/api/v1/agents', 'POST', data),
-    updateAgent: (id, data) => request('/api/v1/agents/' + encodeURIComponent(id), 'PUT', data),
+    updateAgent: (id, data, deviceIds) => {
+      const qs = deviceIds && deviceIds.length
+        ? '?device_ids=' + deviceIds.map(encodeURIComponent).join('&')
+        : ''
+      return request('/api/v1/agents/' + encodeURIComponent(id) + qs, 'PUT', data)
+    },
     deleteAgent: (id) => request('/api/v1/agents/' + encodeURIComponent(id), 'DELETE'),
     resetAgents: () => request('/api/v1/agents/reset', 'POST'),
+    agentRequiredPlugins: (id) => request('/api/v1/agents/' + encodeURIComponent(id) + '/required-plugins'),
     // 网站设置
     siteSettings: () => request('/api/v1/site/settings'),
     adminSiteSettings: () => request('/api/v1/admin/site-settings'),
@@ -388,8 +394,18 @@ export const api = {
   luaDevDelete: (id) => request('/api/v1/lua/dev/scripts/' + encodeURIComponent(id), 'DELETE'),
   // 可选插件（商店安装/卸载）
   optionalPlugins: () => request('/api/v1/plugins/optional'),
-  installOptionalPlugin: (name) => request('/api/v1/plugins/optional/' + encodeURIComponent(name) + '/install', 'POST'),
-  uninstallOptionalPlugin: (name) => request('/api/v1/plugins/optional/' + encodeURIComponent(name) + '/uninstall', 'POST'),
+  installOptionalPlugin: (name, deviceIds) => {
+    const qs = deviceIds && deviceIds.length
+      ? '?device_ids=' + deviceIds.map(encodeURIComponent).join('&')
+      : ''
+    return request('/api/v1/plugins/optional/' + encodeURIComponent(name) + '/install' + qs, 'POST')
+  },
+  uninstallOptionalPlugin: (name, deviceIds) => {
+    const qs = deviceIds && deviceIds.length
+      ? '?device_ids=' + deviceIds.map(encodeURIComponent).join('&')
+      : ''
+    return request('/api/v1/plugins/optional/' + encodeURIComponent(name) + '/uninstall' + qs, 'POST')
+  },
   // 可用的服务提供商（asr/llm/tts，按插件安装状态过滤）
   serviceProviders: (kind = '', deviceId = '') => {
     const qs = new URLSearchParams()

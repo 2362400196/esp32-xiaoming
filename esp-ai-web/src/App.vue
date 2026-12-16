@@ -18,8 +18,8 @@
             :selected="currentDevice" :loading="loading"
             @select="selectDevice" @speak="speakToDevice" @stop="stopDevice" @settings="openDeviceSettings"
             @unbind="onDeviceUnbind" @bound="onDeviceBound" @toast="toast" />
-          <StoreView v-else-if="tab === 'store'" :key="'store'" @toast="toast" @plugin-changed="syncPluginNav" />
-          <AppStoreView v-else-if="tab === 'apps'" :key="'apps'" :current-device="currentDevice" @toast="toast" />
+          <StoreView v-else-if="tab === 'store'" :key="'store'" :devices="devices" @toast="toast" @plugin-changed="syncPluginNav" />
+          <AppStoreView v-else-if="tab === 'apps'" :key="'apps'" :current-device="currentDevice" :devices="devices" @toast="toast" />
           <DeveloperView v-else-if="tab === 'developer'" :key="'developer'" :current-device="currentDevice" :devices="devices" @toast="toast" @editor-change="onEditorChange" />
           <ControlView v-else-if="tab === 'control'" :key="'control'" :current-device="currentDevice"
             :devices="devices" :plugin-count="pluginCount"
@@ -27,7 +27,7 @@
           <LuaTriggerView v-else-if="tab === 'automation'" :key="'automation'" :current-device="currentDevice"
             :devices="devices"
             @toast="toast" @select-device="selectDevice" />
-          <AgentView v-else-if="tab === 'agents'" :key="'agents'" @toast="toast" />
+          <AgentView v-else-if="tab === 'agents'" :key="'agents'" :devices="devices" @toast="toast" />
 
           <EmotionView v-else-if="tab === 'emotion'" :key="'emotion'" :current-device="currentDevice"
             :devices="devices"

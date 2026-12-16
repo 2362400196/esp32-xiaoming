@@ -848,11 +848,12 @@ async def list_service_providers(
 async def install_optional_plugin(
     name: str,
     user=Depends(get_current_user),
-    device_id: str | None = None,
+    device_ids: list[str] = Query(None, description="目标设备 ID 列表（可多选），缺省使用用户第一台设备"),
 ):
     """安装可选插件（启用该插件在设备上的工具）。
 
-    可选参数 device_id 指定目标设备，默认使用用户第一个设备。
+    参数 device_ids 指定目标设备列表（可多选），缺省使用用户第一台设备。
+    插件代码全局安装，安装后自动将插件加入所选设备的 enabled_plugins 白名单。
     """
     from src.infrastructure.plugin_loader import is_optional_plugin, is_system_plugin
 
@@ -861,8 +862,25 @@ async def install_optional_plugin(
     if is_system_plugin(name):
         return {"code": 1, "message": f"「{name}」是系统核心插件，随服务器提供，无需安装", "data": None}
 
-    enabled = await _update_device_plugins(user, name, install=True, device_id=device_id)
-    return {"code": 0, "message": f"「{name}」已安装", "data": {"enabled_plugins": sorted(enabled)}}
+    # 未传 device_ids 时，回退到用户第一台设备
+    if not device_ids:
+        from src.infrastructure.db.session import get_session_ctx
+        from src.infrastructure.db.models.device import DeviceModel
+        from sqlalchemy import select
+        async with get_session_ctx() as session:
+            result = await session.execute(
+                select(DeviceModel.device_id)
+                .where(DeviceModel.user_id == user.id)
+                .limit(1)
+            )
+            first = result.scalar_one_or_none()
+            device_ids = [first] if first else []
+
+    if not device_ids:
+        return {"code": 1, "message": "未找到可用设备，请先添加设备", "data": None}
+
+    result = await _update_device_plugins_batch(user, name, install=True, device_ids=device_ids)
+    return {"code": 0, "message": f"「{name}」已安装到 {len(result['affected'])} 台设备", "data": result}
 
 
 def _clear_plugin_data(plugin_name: str) -> None:
@@ -934,10 +952,11 @@ def _clear_wechat_data(project_root) -> None:
 async def uninstall_optional_plugin(
     name: str,
     user=Depends(get_current_user),
-    device_id: str | None = None,
+    device_ids: list[str] = Query(None, description="目标设备 ID 列表（可多选），缺省使用用户第一台设备"),
 ):
     """卸载可选插件。
 
+    参数 device_ids 指定目标设备列表（可多选），缺省使用用户第一台设备。
     系统插件（author=system 或提供 asr/llm/tts 核心服务）→ 拒绝卸载（核心服务，随服务器提供）。
     用户安装的插件 → 禁用 + 停止子进程 + 删除插件目录。
     """
@@ -955,8 +974,22 @@ async def uninstall_optional_plugin(
     if is_system_plugin(name):
         return {"code": 1, "message": f"「{name}」是系统核心插件，不可卸载", "data": None}
 
-    # 先从设备禁用（当前用户的设备）
-    enabled = await _update_device_plugins(user, name, install=False, device_id=device_id)
+    # 未传 device_ids 时，回退到用户第一台设备
+    if not device_ids:
+        from src.infrastructure.db.session import get_session_ctx
+        from src.infrastructure.db.models.device import DeviceModel
+        from sqlalchemy import select
+        async with get_session_ctx() as session:
+            result = await session.execute(
+                select(DeviceModel.device_id)
+                .where(DeviceModel.user_id == user.id)
+                .limit(1)
+            )
+            first = result.scalar_one_or_none()
+            device_ids = [first] if first else []
+
+    # 先从所选设备禁用（批量操作）
+    batch_result = await _update_device_plugins_batch(user, name, install=False, device_ids=device_ids)
 
     # 从所有设备的 enabled_plugins 白名单移除该插件（清理失败不影响卸载主流程）
     try:
@@ -1011,7 +1044,15 @@ async def uninstall_optional_plugin(
     msg = f"「{name}」已卸载"
     if deleted:
         msg += "（插件目录已删除）"
-    return {"code": 0, "message": msg, "data": {"enabled_plugins": sorted(enabled), "deleted": deleted}}
+    return {
+        "code": 0,
+        "message": msg,
+        "data": {
+            "affected": batch_result["affected"],
+            "results": batch_result["results"],
+            "deleted": deleted,
+        },
+    }
 
 
 async def _get_user_enabled_plugins(user) -> set[str]:
@@ -1102,7 +1143,7 @@ async def _reset_device_service_provider(plugin_name: str) -> list[str]:
 
 
 async def _update_device_plugins(user, plugin_name: str, install: bool, device_id: str | None = None) -> list[str]:
-    """为用户的设备添加/移除可选插件。"""
+    """为用户的单个设备添加/移除可选插件。"""
     from src.infrastructure.db.session import get_session_ctx
     from src.infrastructure.db.models.device import DeviceModel
     from sqlalchemy import select
@@ -1137,3 +1178,51 @@ async def _update_device_plugins(user, plugin_name: str, install: bool, device_i
     _hot_reload_device_config(model.device_id)
 
     return list(enabled)
+
+
+async def _update_device_plugins_batch(user, plugin_name: str, install: bool, device_ids: list[str]) -> dict:
+    """为多台设备批量添加/移除可选插件。
+
+    返回 {"affected": [设备id列表], "results": {device_id: enabled_plugins}}，
+    单台设备失败不影响其余设备。
+    """
+    from src.infrastructure.db.session import get_session_ctx
+    from src.infrastructure.db.models.device import DeviceModel
+    from sqlalchemy import select
+    from src.infrastructure.web import _hot_reload_device_config
+
+    results: dict[str, list[str]] = {}
+    affected: list[str] = []
+
+    async with get_session_ctx() as session:
+        for dev_id in device_ids:
+            result = await session.execute(
+                select(DeviceModel).where(
+                    DeviceModel.device_id == dev_id,
+                    DeviceModel.user_id == user.id,
+                )
+            )
+            model = result.scalar_one_or_none()
+            if model is None:
+                logger.warning(f"[插件] 批量操作：设备 {dev_id} 不存在或不属于当前用户，跳过")
+                continue
+
+            enabled = set(model.enabled_plugins or [])
+            if install:
+                enabled.add(plugin_name)
+            else:
+                enabled.discard(plugin_name)
+
+            model.enabled_plugins = list(enabled)
+            session.add(model)
+            results[dev_id] = list(enabled)
+            affected.append(dev_id)
+
+    # 热重载所有受影响的在线设备
+    for dev_id in affected:
+        try:
+            _hot_reload_device_config(dev_id)
+        except Exception as e:
+            logger.warning(f"[插件] 批量操作：设备 {dev_id} 热重载失败: {e}")
+
+    return {"affected": affected, "results": results}

@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import json as _json
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
@@ -50,6 +50,31 @@ router = APIRouter(prefix="/api/v1/agents", tags=["agents"])
 
 # 生成应用型可绑定的后台执行工具（固定管线专用；install_* 内置直调不对外）
 ALLOWED_TOOLS = {"make_app"}
+
+# 工具 → 可选插件的映射（收编工具需要对应插件安装到设备才能被 Agent 调用）
+TOOL_TO_PLUGIN = {
+    "http_request": "http_request",
+    "execute_lua": "lua_script",
+    "stop_lua": "lua_script",
+    "list_sd_files": "sd_card",
+    "read_sd_file": "sd_card",
+    "write_sd_file": "sd_card",
+    "family_board_list_devices": "family_board",
+    "family_board_send": "family_board",
+    "family_board_read": "family_board",
+}
+
+
+def agent_required_plugins(tools: list[str]) -> list[str]:
+    """根据 Agent 勾选的工具列表，返回需要安装的可选插件列表（去重保序）。"""
+    plugins: list[str] = []
+    seen: set[str] = set()
+    for t in tools:
+        plugin = TOOL_TO_PLUGIN.get(t)
+        if plugin and plugin not in seen:
+            seen.add(plugin)
+            plugins.append(plugin)
+    return plugins
 
 
 class AgentSaveRequest(BaseModel):
@@ -110,6 +135,50 @@ async def list_agents(_: UserModel = Depends(get_current_user)):
 async def tool_catalog(_: UserModel = Depends(get_current_user)):
     """通用 Agent 工具箱目录（按插件分组，前端渲染勾选器）"""
     return {"code": 0, "message": "ok", "data": {"tools": get_tool_catalog()}}
+
+
+@router.get("/{agent_id}/required-plugins")
+async def agent_required_plugins_api(agent_id: str, _: UserModel = Depends(get_current_user)):
+    """返回 Agent 依赖的可选插件列表，以及这些插件在各设备上的安装状态。
+
+    前端在启用 Agent 时调用此接口，若依赖插件未在目标设备安装，
+    则弹出设备选择器让用户选设备安装。
+    """
+    async with get_session_ctx() as session:
+        agent = await session.get(AgentModel, agent_id)
+        if not agent:
+            raise HTTPException(404, "Agent 不存在")
+        tools = agent.tools or "[]"
+        try:
+            tool_list = _json.loads(tools) if tools else []
+        except (ValueError, TypeError):
+            tool_list = []
+        plugins = agent_required_plugins(tool_list)
+
+        # 查询所有设备的 enabled_plugins，检查插件安装状态
+        from src.infrastructure.db.models.device import DeviceModel
+        devices = (await session.execute(select(DeviceModel))).scalars().all()
+        device_status: list[dict] = []
+        for d in devices:
+            enabled = set(d.enabled_plugins or [])
+            missing = [p for p in plugins if p not in enabled]
+            device_status.append({
+                "device_id": d.device_id,
+                "device_name": d.name,
+                "online": getattr(d, "online", False),
+                "missing_plugins": missing,
+            })
+
+    return {
+        "code": 0,
+        "message": "ok",
+        "data": {
+            "agent_id": agent_id,
+            "agent_name": agent.name,
+            "plugins": plugins,
+            "devices": device_status,
+        },
+    }
 
 
 @router.get("/tasks")
@@ -185,7 +254,12 @@ async def create_agent(req: AgentSaveRequest, _: UserModel = Depends(get_current
 
 
 @router.put("/{agent_id}")
-async def update_agent(agent_id: str, req: AgentSaveRequest, _: UserModel = Depends(get_current_user)):
+async def update_agent(
+    agent_id: str,
+    req: AgentSaveRequest,
+    _: UserModel = Depends(get_current_user),
+    device_ids: list[str] = Query(None, description="启用 Agent 时，自动安装依赖插件到这些设备（可多选）"),
+):
     async with get_session_ctx() as session:
         agent = await session.get(AgentModel, agent_id)
         if not agent:
@@ -212,10 +286,31 @@ async def update_agent(agent_id: str, req: AgentSaveRequest, _: UserModel = Depe
             agent.tool_name = "make_picture_book" if is_picture_book else ("general" if is_general else "make_app")
             agent.tools = _json.dumps(req.tools, ensure_ascii=False)
         data = agent.to_dict()
+
+    # 启用 Agent 时，自动在所选设备安装依赖插件
+    plugin_install_result = None
+    if req.enabled and device_ids and device_ids:
+        try:
+            tool_list = _json.loads(agent.tools or "[]") if agent.tools else []
+            plugins = agent_required_plugins(tool_list)
+            if plugins:
+                from src.infrastructure.routes.plugins import _update_device_plugins_batch
+                plugin_install_result = await _update_device_plugins_batch(
+                    _user=_, plugin_name=plugins[0], install=True, device_ids=device_ids
+                )
+                # 多个插件：逐个安装
+                for plugin_name in plugins[1:]:
+                    await _update_device_plugins_batch(
+                        _user=_, plugin_name=plugin_name, install=True, device_ids=device_ids
+                    )
+                logger.info(f"[Agents] Agent {agent.name} 启用，已在 {len(device_ids)} 台设备安装依赖插件: {plugins}")
+        except Exception as e:
+            logger.warning(f"[Agents] Agent {agent.name} 依赖插件安装失败（不影响启用）: {e}")
+
     data["dispatch_key"] = agent_dispatch_key(data)
     await _refresh()
     logger.info(f"[Agents] 更新 Agent: {agent.name} ({agent_id}) enabled={req.enabled}")
-    return {"code": 0, "message": "ok", "data": data}
+    return {"code": 0, "message": "ok", "data": data, "plugin_install": plugin_install_result}
 
 
 @router.delete("/{agent_id}")

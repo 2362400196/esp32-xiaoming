@@ -44,7 +44,7 @@
         </div>
         <div class="action-row">
           <button class="row-btn" @click="openEditor(a)">编辑</button>
-          <button class="row-btn" @click="toggleAgent(a)">{{ a.enabled ? '停用' : '启用' }}</button>
+          <button class="row-btn" @click="onToggleClick(a)">{{ a.enabled ? '停用' : '启用' }}</button>
           <button class="row-btn danger" @click="removeAgent(a)">删除</button>
         </div>
       </div>
@@ -267,12 +267,28 @@
       </div>
     </transition>
     </Teleport>
+
+    <!-- 设备选择弹窗（启用 Agent 时安装依赖插件到目标设备） -->
+    <DevicePicker
+      v-model:open="devicePickerOpen"
+      :devices="props.devices"
+      :loading="pickerLoading"
+      title="选择启用设备"
+      :subtitle="`启用「${pickerAgent?.name || ''}」时，将自动把依赖插件安装到所选设备（可多选）`"
+      confirm-text="确认启用"
+      @confirm="onDeviceConfirm"
+    />
   </div>
 </template>
 
 <script setup>
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { api } from '../api'
+import DevicePicker from '../components/DevicePicker.vue'
+
+const props = defineProps({
+  devices: { type: Array, default: () => [] },
+})
 
 const emit = defineEmits(['toast'])
 
@@ -282,6 +298,37 @@ const editorOpen = ref(false)
 const saving = ref(false)
 const confirmDel = ref(null)
 const form = ref(defaultForm())
+
+// ===== 设备选择弹窗（启用 Agent 时安装依赖插件） =====
+const devicePickerOpen = ref(false)
+const pickerAgent = ref(null)
+const pickerLoading = ref(false)
+
+function openDevicePicker(agent) {
+  pickerAgent.value = agent
+  devicePickerOpen.value = true
+}
+
+async function onDeviceConfirm(deviceIds) {
+  const agent = pickerAgent.value
+  if (!agent) { devicePickerOpen.value = false; return }
+  devicePickerOpen.value = false
+  pickerLoading.value = true
+  await toggleAgent(agent, deviceIds)
+  pickerLoading.value = false
+  pickerAgent.value = null
+}
+
+/** 点击启用/停用按钮：启用时弹出设备选择器，停用直接执行 */
+function onToggleClick(a) {
+  if (a.enabled) {
+    // 停用：直接执行
+    toggleAgent(a)
+  } else {
+    // 启用：弹出设备选择器（自动安装依赖插件）
+    openDevicePicker(a)
+  }
+}
 
 // 工具箱目录（通用 Agent 可勾选的工具白名单，按插件分组）
 const catalog = ref([])
@@ -459,15 +506,23 @@ async function saveAgent() {
   saving.value = false
 }
 
-async function toggleAgent(a) {
+async function toggleAgent(a, deviceIds = null) {
   try {
-    const res = body(await api.updateAgent(a.id, {
+    const payload = {
       name: a.name, description: a.description, prompt: a.prompt || '', icon_char: a.icon_char || '',
       enabled: !a.enabled, engine: a.engine || 'make_app', tools: a.tools || [],
-    }))
+    }
+    // 启用 Agent 且传入了 device_ids 时，后端会自动安装依赖插件到所选设备
+    const res = deviceIds
+      ? body(await api.updateAgent(a.id, payload, deviceIds))
+      : body(await api.updateAgent(a.id, payload))
     if (res && res.code === 0) {
       a.enabled = !a.enabled
-      emit('toast', a.enabled ? '已启用，立即生效' : '已停用，下一轮会话生效')
+      if (deviceIds && a.enabled) {
+        emit('toast', `已启用，依赖插件已安装到 ${deviceIds.length} 台设备`)
+      } else {
+        emit('toast', a.enabled ? '已启用，立即生效' : '已停用，下一轮会话生效')
+      }
     } else {
       emit('toast', (res && res.message) || '操作失败')
     }
