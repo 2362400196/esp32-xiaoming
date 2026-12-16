@@ -2,7 +2,7 @@
 
 设计原则（用户拍板的交互形态）：
 - 普通问答的快速工具（查天气、放音乐）保持同步直调，行为不变；
-- 耗时任务（现场写 Lua 应用、装游戏、传有声书）派发给对应 Agent 后台执行：
+- 耗时任务（现场写 Lua 应用、装游戏、做绘本）派发给对应 Agent 后台执行：
     派发时 → 设备屏显"{Agent} 执行中…"，LLM 回复"已交给 XX，完成后叫你"
     完成时 → 服务端主动合成 TTS 推给设备播报结果（设备空闲时），
              设备忙时降级为屏显，避免撞音频流
@@ -37,7 +37,6 @@ from src.domain.entities import SessionState  # noqa: E402
 LONG_TASK_AGENTS = {
     "make_app": "Lua 应用 Agent",
     "install_games": "游戏 Agent",
-    "install_ebooks": "有声书 Agent",
     # 绘本要逐页调模型画插画，一本 6 页实测一分钟上下，必须走后台
     "make_picture_book": "绘本 Agent",
 }
