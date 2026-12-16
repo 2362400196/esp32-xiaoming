@@ -493,21 +493,48 @@ def _extract_json(text: str):
 
 
 async def _run_general_agent(tool_manager, task: AgentTask) -> str:
-    """通用 Agent 后台执行：人设 + 工具箱的 LLM 自主循环。
+    """通用 Agent 后台执行：规划 + 多步工具循环 + 进度播报。
 
     文本协议（不依赖供应商 function-calling，任何 LLM 都能跑）：
-    模型每轮只回一个 JSON —— {"tool":..,"args":..} 调工具 / {"done":..} 完成 / {"fail":..} 放弃。
+    - 规划阶段：模型回复 JSON {"plan": [{"step":1,"action":"...","tool":"..."}], "note":"..."}
+    - 执行阶段：每轮只回一个 JSON ——
+        {"tool":..,"args":..} 调工具 / {"done":..} 完成 / {"fail":..} 放弃
     工具经 tool_manager.call_tool 真实执行，结果回传进对话继续下一轮。
+    关键步骤执行后主动向设备推送进度，让过程可感知。
     返回面向用户的总结文本；失败抛 RuntimeError。
     """
     from src.use_cases.agent_registry import catalog_desc_of, catalog_tool_names
 
-    # 白名单含开发者脚本（lua_script_*）；脚本被删掉时这里会把它过滤掉，
-    # 不会让 Agent 拿着一个不存在的工具去调。
-    allowed = catalog_tool_names()
-    tool_names = [t for t in (task.agent_tools or []) if t in allowed]
+    # 工具集改为运行时动态生成：从当前设备实际可用的全部工具取，
+    # 不再依赖创建时的静态白名单。插件没装的工具不会出现，
+    # 插件装完后自动可用，无需改 Agent 配置。
+    schemas = tool_manager.get_all_tools_schema()
+    available_names = {
+        (s or {}).get("function", {}).get("name", "")
+        for s in schemas if isinstance(s, dict)
+    }
+    available_names.discard("")
+
+    # 如果有创建时勾选的工具，与运行时可用集取交集（创建时勾的
+    # 可能因插件未装而不可用，运行时过滤掉）
+    if task.agent_tools:
+        allowed = catalog_tool_names()
+        tool_names = sorted(
+            t for t in (task.agent_tools or []) if t in allowed and t in available_names
+        )
+    else:
+        # 通用 Agent（tools=[]）：用运行时全部可用工具，自主选择
+        tool_names = sorted(available_names)
+
     if not tool_names:
-        raise RuntimeError("该 Agent 的工具箱是空的，无法执行任务")
+        raise RuntimeError("该设备当前没有可用工具，无法执行任务")
+
+    # 只保留 Agent 工具目录里注册过的 + 系统内置工具，避免把
+    # 供应商管线（asr_*/tts_*）等内部工具暴露给 Agent
+    catalog_names = catalog_tool_names()
+    # 系统内置工具（hello/list_skills/read_skill_document）始终可用
+    builtin_fallback = {"hello", "list_skills", "read_skill_document"}
+    tool_names = [t for t in tool_names if t in catalog_names or t in builtin_fallback]
 
     tool_lines = "\n".join(f"- {n}: {catalog_desc_of(n)}" for n in tool_names)
     task_desc = str(
@@ -518,7 +545,12 @@ async def _run_general_agent(tool_manager, task: AgentTask) -> str:
         f"你是{task.agent_name}，一个运行在 ESP32 智能音箱后台的自主 Agent。\n"
         f"你的专属人设与专长：{task.agent_prompt or '（无，按常识行事）'}\n\n"
         f"你可以使用以下工具完成任务：\n{tool_lines}\n\n"
-        f"工作方式：每轮只回复一个 JSON 对象（不要多余文字、不要 markdown 围栏），三选一：\n"
+        f"工作方式分为两个阶段：\n"
+        f"【第一阶段：规划】先回复一个 JSON 规划任务步骤：\n"
+        f'{{"plan": [{{"step": 1, "action": "这一步做什么", "tool": "预计用的工具名，可空"}}, ...], "note": "给用户的一句话进度说明"}}\n'
+        f"  规划列 1-5 步即可，不要过度拆分；如果任务很简单一步就能完成，plan 也只列一步。\n"
+        f"  note 会直接展示给用户，请用自然的人话，20字以内。\n"
+        f"【第二阶段：执行】规划完成后，每轮只回复一个 JSON 对象（不要多余文字、不要 markdown 围栏），三选一：\n"
         f'{{"tool": "工具名", "args": {{...}}}} —— 调用工具，结果会回传给你，你继续思考下一步\n'
         f'{{"done": "任务完成的简短总结，50字以内，面向用户的口吻"}}\n'
         f'{{"fail": "无法完成任务的原因，50字以内"}}\n'
@@ -530,16 +562,96 @@ async def _run_general_agent(tool_manager, task: AgentTask) -> str:
     ]
 
     # 通用 Agent 每步只回一个 JSON：2048 预算对思考型模型同样会被 reasoning 吃光，
-    # 表现为“回复无法解析”，因此同样关思考并给够预算。
+    # 表现为"回复无法解析"，因此同样关思考并给够预算。
     gw = _make_llm_gateway(tool_manager, max_tokens=4096)
     try:
+        # 阶段一：规划
+        plan_text, messages = await _run_general_planning(gw, task, messages, tool_names, task_desc)
+        if plan_text:
+            _set_phase(task, plan_text)
+            # 向设备推送进度
+            await _push_progress(tool_manager, task.agent_name, plan_text)
+        # 阶段二：执行
         return await _run_general_loop(gw, tool_manager, task, messages, tool_names)
     finally:
         await _close_quietly(gw)
 
 
+async def _run_general_planning(gw, task: AgentTask, messages: list,
+                                tool_names: list, task_desc: str) -> tuple[str, list]:
+    """规划阶段：让 LLM 先输出任务步骤规划，再进入执行。
+
+    返回 (给用户看的规划说明, 更新后的消息列表)。规划说明会通过
+    _set_phase 写入任务状态、通过 _push_progress 推送到设备。
+    规划失败（模型没输出合法 JSON）不中断任务，降级为直接进入执行。
+    """
+    ex = getattr(gw, "generate_ex", None)
+    if callable(ex):
+        res = await asyncio.wait_for(
+            ex(messages, max_tokens=4096, no_thinking=True), timeout=300)
+        reply = str((res or {}).get("content") or "").strip()
+    else:
+        reply = str(await asyncio.wait_for(gw.generate(messages), timeout=300)).strip()
+
+    obj = _extract_json(reply)
+    plan_text = ""
+    if obj is not None and "plan" in obj:
+        steps = obj.get("plan") or []
+        note = str(obj.get("note") or "").strip()
+        if steps:
+            step_lines = []
+            for i, s in enumerate(steps[:5], 1):
+                if isinstance(s, dict):
+                    action = str(s.get("action") or s.get("desc") or "").strip()
+                    if action:
+                        step_lines.append(f"{i}. {action}")
+            if step_lines:
+                if note:
+                    plan_text = note
+                elif len(step_lines) <= 2:
+                    plan_text = "计划：" + "；".join(step_lines)
+                else:
+                    plan_text = f"已规划 {len(step_lines)} 个步骤，开始执行"
+    elif obj is not None and "tool" in obj:
+        # 模型跳过规划直接想调工具：允许，不强制
+        logger.info(f"[AgentTask] 任务 {task.task_id} 模型跳过规划直接进入执行")
+        messages.append({"role": "assistant", "content": reply})
+        return "", messages
+
+    # 把规划结果并入对话，让 LLM 进入执行阶段
+    messages.append({"role": "assistant", "content": reply or "（规划回复为空）"})
+    messages.append({"role": "user", "content":
+        "规划已确认，现在开始按步骤执行。每轮只回复一个 JSON 对象："
+        '{"tool": "工具名", "args": {...}} 调工具，'
+        '或 {"done": "完成总结"}，或 {"fail": "失败原因"}。不要其他文字。'})
+    return plan_text, messages
+
+
+async def _push_progress(tool_manager, agent_name: str, text: str) -> None:
+    """向设备推送执行进度（通过 on_tool_status 屏显指令）。
+
+    复用现有通道，设备端零改动。失败静默，不影响主流程。
+    """
+    channel = getattr(tool_manager, "channel", None)
+    if channel is None:
+        return
+    try:
+        await channel.send_json({
+            "type": "instruct",
+            "command_id": "on_tool_status",
+            "data": f"{agent_name}：{text}",
+        })
+    except Exception as e:
+        logger.debug(f"[AgentTask] 进度推送失败: {e}")
+
+
 async def _run_general_loop(gw, tool_manager, task: AgentTask, messages: list, tool_names: list) -> str:
-    """（内部）通用 Agent 的工具循环主体；不负责关闭网关。"""
+    """（内部）通用 Agent 的工具循环主体；不负责关闭网关。
+
+    改进点：
+    - 工具调用成功后，对关键步骤向设备推送进度
+    - 工具调用失败时，给 LLM 结构化的降级指引（换工具/换参数/换策略）
+    """
     parse_fails = 0
     for step in range(1, MAX_AGENT_STEPS + 1):
         ex = getattr(gw, "generate_ex", None)
@@ -574,6 +686,9 @@ async def _run_general_loop(gw, tool_manager, task: AgentTask, messages: list, t
             continue
         call_args = obj.get("args") if isinstance(obj.get("args"), dict) else {}
         _set_phase(task, f"第 {step} 步：调用 {tool}", step=step)
+        # 向设备推送这一步进度
+        step_progress = f"第 {step} 步：正在{tool}"
+        await _push_progress(tool_manager, task.agent_name, step_progress)
         try:
             logger.info(f"[AgentTask] 任务 {task.task_id} 第 {step} 步调用 {tool} "
                         f"args={str(call_args)[:160]}")
@@ -585,13 +700,28 @@ async def _run_general_loop(gw, tool_manager, task: AgentTask, messages: list, t
                 timeout=90,
             )
             result_text = str(result)
+            # 工具调用成功：对关键步骤推送完成进度
+            if result_text and not any(mark in result_text.lower() for mark in _FAIL_MARKS):
+                done_progress = f"第 {step} 步完成"
+                await _push_progress(tool_manager, task.agent_name, done_progress)
         except Exception as e:
             result_text = f"工具调用出错: {e}"
         logger.info(f"[AgentTask] 任务 {task.task_id} 第 {step} 步工具返回: {result_text[:120]}")
         messages.append({"role": "assistant", "content": reply})
-        messages.append({"role": "user", "content":
-            f"工具 {tool} 返回结果：\n{result_text[:3000]}\n\n"
-            "请继续：调下一个工具，或给出 done/fail。"})
+        # 判断工具结果是否失败，失败时给 LLM 结构化降级指引
+        is_fail = any(mark in result_text.lower() for mark in _FAIL_MARKS) or result_text.startswith("工具调用出错")
+        if is_fail:
+            messages.append({"role": "user", "content":
+                f"工具 {tool} 调用失败，返回：\n{result_text[:3000]}\n\n"
+                "请尝试以下降级策略之一后重新回复 JSON：\n"
+                "1. 换一个工具完成同样的目标\n"
+                "2. 调整参数后重试同一工具\n"
+                "3. 如果确实无法完成，回复 {\"fail\": \"简短原因\"}\n"
+                "不要直接放弃，先尝试换工具或换参数。"})
+        else:
+            messages.append({"role": "user", "content":
+                f"工具 {tool} 返回结果：\n{result_text[:3000]}\n\n"
+                "请继续：调下一个工具，或给出 done/fail。"})
     raise RuntimeError(f"Agent 执行超过 {MAX_AGENT_STEPS} 步仍未完成任务，已中止")
 
 
