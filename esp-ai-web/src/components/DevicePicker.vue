@@ -2,7 +2,7 @@
   <Teleport to="body">
     <transition name="pop">
       <div v-if="open" class="device-picker-mask" @click.self="close">
-        <div class="device-picker-panel glass">
+        <div class="device-picker-panel">
           <button class="detail-close" @click="close">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
               <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
@@ -107,13 +107,14 @@ function confirm() {
 .device-picker-mask {
   position: fixed; inset: 0; z-index: 300;
   display: flex; align-items: center; justify-content: center;
-  background: rgba(15, 23, 42, 0.45); backdrop-filter: blur(12px) saturate(140%);
-  -webkit-backdrop-filter: blur(12px) saturate(140%);
+  background: rgba(15, 23, 42, 0.55); backdrop-filter: blur(8px) saturate(130%);
+  -webkit-backdrop-filter: blur(8px) saturate(130%);
 }
 .device-picker-panel {
   width: min(520px, 94vw); max-height: 86vh;
   display: flex; flex-direction: column;
   padding: min(28px, 4vw) min(32px, 5vw) 22px; border-radius: var(--radius-xl);
+  background: var(--grad-panel);
   box-shadow: var(--shadow-hover), var(--glass-hi); position: relative;
 }
 
