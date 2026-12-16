@@ -1283,7 +1283,19 @@ class FirmwareListResponse(BaseModel):
 
 
 def get_firmware_base_url() -> str:
-    """获取固件下载基础 URL"""
+    """获取固件下载基础 URL
+
+    优先使用配置的对外基址 server_base_url（如 https://esp.zlovey.top），
+    设备走公网域名下载，避免返回容器内网地址导致设备无法访问。
+    未配置时回退到 server.host/port 探测。
+    """
+    try:
+        settings = get_settings()
+        base = (getattr(settings, "server_base_url", "") or "").strip()
+        if base:
+            return base.rstrip("/") + "/firmware"
+    except Exception as e:
+        logger.debug(f"[DeviceAPI] 读取 server_base_url 失败: {e}")
     host = "localhost"
     port = 8088
     try:

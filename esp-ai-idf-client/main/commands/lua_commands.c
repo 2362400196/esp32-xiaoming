@@ -150,6 +150,9 @@ static void lua_exec_task(void *arg)
             if (req.is_stop) {
                 ESP_LOGI(TAG, "停止 Lua，重置 LVGL 对象");
                 lua_lvgl_reset();
+                /* 绘本等脚本通过 device.command("show_image") 显示的图片/文字栏
+                   走的是 eeui_port 的 card 追踪表（不在 Lua 对象表里），必须一起清 */
+                eeui_port_clear_cards();
                 continue;
             }
             esp_err_t err;
@@ -174,6 +177,7 @@ static void lua_exec_task(void *arg)
             if (req.game) {
                 // 游戏结束/退出后清掉游戏画面，恢复正常界面
                 lua_lvgl_reset();
+                eeui_port_clear_cards();
                 /* 自愈：脚本"自己结束"（成功返回或中途出错）而游戏模式还挂着时，
                    设备会停在「游戏模式 + 空白画布」。此时 keys_in_game() 仍为
                    true，长按/短按 BOOT 只是把事件推进游戏按键队列——没有脚本

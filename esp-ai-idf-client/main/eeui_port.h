@@ -233,6 +233,16 @@ void eeui_port_lvgl_unlock(void);
 void eeui_port_show_card(const char *json_str);
 
 /**
+ * 显示图片（show_image 指令）
+ * @param json_str JSON: {"url":"http://...或data:image/jpeg;base64,...","w":宽,"h":高}
+ *   - url 为 HTTP(S) URL 或 base64 data URL
+ *   - w/h 可选（缺省时固件下载后从 JPEG 头解析）
+ * 固件下载 JPEG → 解码为 RGB565A8 → LVGL lv_image 全屏渲染。
+ * 图片对象随 show_card 卡片一同在会话边界清除。无屏板型自动忽略。
+ */
+void eeui_port_show_image(const char *json_str);
+
+/**
  * 清除 show_card 卡片（会话边界调用：唤醒/会话结束/断线时恢复表情显示）
  * 会话内（TTS 播报等表情变化）卡片保持显示，不会被清除
  */

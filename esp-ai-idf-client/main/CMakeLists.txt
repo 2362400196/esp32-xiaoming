@@ -202,6 +202,7 @@ idf_component_register(
     REQUIRES esp_wifi esp_event nvs_flash esp_netif esp_http_client esp_coex
              esp_websocket_client esp_lcd esp_timer cjson esp-sr esp_http_server
              bt
+             espressif__esp_new_jpeg
              ${PROV_REQUIRES}
              esp_adc app_update spiffs
              fatfs sdmmc esp_driver_sdmmc

@@ -268,6 +268,23 @@ static bool add_params_as_data(cJSON *payload, cJSON *params, uint8_t kind,
         return true;
     }
 
+    /* JSON：整串透传（sd_write 的 path+content、show_card、show_image{url,text}）。
+       必须在"单键对象"检查之前处理——多键表是 JSON 类型的正常用法。 */
+    if (kind == (CMD_DATA_JSON - 1)) {
+        if (!params) {
+            snprintf(err, errlen, "missing parameter");
+            return false;
+        }
+        char *s = cJSON_PrintUnformatted(params);
+        if (!s) {
+            snprintf(err, errlen, "encode failed");
+            return false;
+        }
+        cJSON_AddStringToObject(payload, "data", s);
+        cJSON_free(s);
+        return true;
+    }
+
     /* 取"唯一那个值"：单键对象则取它的值；纯标量由调用方包成单键对象 */
     cJSON *only = NULL;
     if (cJSON_IsObject(params)) {

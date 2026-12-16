@@ -335,6 +335,19 @@ static esp_err_t cmd_show_card(cJSON *json)
     return ESP_OK;
 }
 
+// show_image: 显示图片（JPEG），data 为 JSON: {"url":"...","w":宽,"h":高}
+// url 支持 HTTP(S) 或 base64 data URL；固件下载→解码→LVGL 全屏渲染
+static esp_err_t cmd_show_image(cJSON *json)
+{
+    cJSON *data = cJSON_GetObjectItem(json, "data");
+    if (data && cJSON_IsString(data)) {
+        eeui_port_show_image(data->valuestring);
+    } else {
+        ESP_LOGW(TAG, "show_image: data 字段缺失或非字符串");
+    }
+    return ESP_OK;
+}
+
 // refresh_launcher: AI 装完/卸载完应用后，让桌面立刻重读注册表并重建格子。
 // 不靠"用户下次打开菜单"这种被动时机——AI 说完"已经卸载了"，屏幕上还留着
 // 旧图标，用户会以为没生效，还得自己按键刷一下（实测反馈就是这个）。
@@ -391,6 +404,13 @@ void register_display_commands(void)
         .cap = CMD_CAP_STANDARD, .data_kind = CMD_DATA_JSON,
         .resource = CMD_RES_DISPLAY
     };
+    static command_entry_t cmd_show_image_entry = {
+        .type = "instruct", .command_id = "show_image",
+        .handler = cmd_show_image, .description = "显示图片（JPEG，HTTP/base64）",
+        /* 图片全屏渲染，独占显示，保留资源锁 */
+        .cap = CMD_CAP_STANDARD, .data_kind = CMD_DATA_JSON,
+        .resource = CMD_RES_DISPLAY
+    };
     static command_entry_t cmd_refresh = {
         .type = "instruct", .command_id = "refresh_emo",
         .handler = cmd_refresh_emo, .description = "重新下载表情包（不改当前表情）",
@@ -420,9 +440,10 @@ void register_display_commands(void)
     command_registry_add(&cmd_screen_on_entry);
     command_registry_add(&cmd_status_led_entry);
     command_registry_add(&cmd_show_card_entry);
+    command_registry_add(&cmd_show_image_entry);
     command_registry_add(&cmd_refresh);
     command_registry_add(&cmd_set_emotion_entry);
     command_registry_add(&cmd_rotation);
     command_registry_add(&cmd_refresh_launcher_entry);
-    ESP_LOGI(TAG, "显示指令注册完成: set_brightness, get_brightness, screen_off, screen_on, status_led, show_card, set_emotion, refresh_emo, set_rotation, refresh_launcher");
+    ESP_LOGI(TAG, "显示指令注册完成: set_brightness, get_brightness, screen_off, screen_on, status_led, show_card, show_image, set_emotion, refresh_emo, set_rotation, refresh_launcher");
 }

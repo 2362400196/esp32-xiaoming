@@ -24,6 +24,8 @@
 #include "esp_lcd_panel_vendor.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_wifi.h"
+#include "esp_http_client.h"
+#include "esp_jpeg_dec.h"
 
 #include "lvgl.h"
 #include "libs/gif/lv_gif.h"
@@ -2485,6 +2487,339 @@ void eeui_port_show_card(const char *json_str)
     cJSON_Delete(root);
     lvgl_unlock();
     ESP_LOGI(TAG, "show_card 渲染完成");
+}
+
+// ==================== 图片显示（show_image 指令）====================
+// 服务端下发 JSON: {"url":"http://... 或 data:image/jpeg;base64,...","w":宽,"h":高}
+// 流程：解析 url → 下载 JPEG 到 PSRAM → esp_new_jpeg 解码为 RGB565_LE →
+//       LVGL lv_image 全屏渲染。图片对象挂到 s_card_objects，随 show_card
+//       卡片一同在会话边界（eeui_port_clear_cards）清除。
+// 像素缓冲随 LV_EVENT_DELETE 释放（与 launcher_icon_from_pixels 一致）。
+
+typedef struct {
+    lv_image_dsc_t dsc;
+    uint8_t *pixels;
+} show_image_data_t;
+
+static void show_image_delete_cb(lv_event_t *e)
+{
+    show_image_data_t *d = (show_image_data_t *)lv_event_get_user_data(e);
+    if (d) {
+        if (d->pixels) free(d->pixels);
+        free(d);
+    }
+}
+
+// 从 HTTP(S) URL 下载到内存（PSRAM）
+static uint8_t *http_download_to_psram(const char *url, size_t *out_len)
+{
+    esp_http_client_config_t cfg = {};
+    cfg.url = url;
+    cfg.timeout_ms = 15000;
+    cfg.buffer_size = 4096;
+    cfg.max_redirection_count = 3;
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) return NULL;
+
+    esp_err_t err = esp_http_client_open(client, 0);
+    if (err != ESP_OK) {
+        esp_http_client_cleanup(client);
+        ESP_LOGW(TAG, "show_image: HTTP open 失败: %s", esp_err_to_name(err));
+        return NULL;
+    }
+    int content_length = esp_http_client_fetch_headers(client);
+    if (content_length <= 0) {
+        // 部分服务器不返回 Content-Length，尝试读一次判断
+        content_length = 0;
+    }
+    size_t total = 0;
+    // 先分配 64KB，不够再动态扩
+    size_t cap = 64 * 1024;
+    uint8_t *buf = (uint8_t *)heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) {
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        return NULL;
+    }
+    while (1) {
+        if (content_length > 0 && total >= (size_t)content_length) break;
+        if (total >= cap) {
+            // 扩容：翻倍
+            size_t new_cap = cap * 2;
+            uint8_t *nbuf = (uint8_t *)heap_caps_realloc(buf, new_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (!nbuf) {
+                ESP_LOGW(TAG, "show_image: PSRAM 不足，无法扩容到 %zu bytes", new_cap);
+                free(buf);
+                esp_http_client_close(client);
+                esp_http_client_cleanup(client);
+                return NULL;
+            }
+            buf = nbuf;
+            cap = new_cap;
+        }
+        int read_len = esp_http_client_read(client, (char *)buf + total, cap - total);
+        if (read_len <= 0) break;
+        total += (size_t)read_len;
+    }
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+    *out_len = total;
+    return buf;
+}
+
+// 解码 JPEG 为 RGB565_LE 像素（PSRAM），返回宽高
+static uint8_t *jpeg_decode_to_rgb565(const uint8_t *jpeg_data, size_t jpeg_len,
+                                       int *out_w, int *out_h)
+{
+    jpeg_dec_config_t cfg = DEFAULT_JPEG_DEC_CONFIG();
+    cfg.output_type = JPEG_PIXEL_FORMAT_RGB565_LE;
+
+    jpeg_dec_handle_t dec = NULL;
+    if (jpeg_dec_open(&cfg, &dec) != JPEG_ERR_OK) {
+        ESP_LOGW(TAG, "show_image: jpeg_dec_open 失败");
+        return NULL;
+    }
+
+    jpeg_dec_io_t io = {};
+    io.inbuf = (uint8_t *)jpeg_data;
+    io.inbuf_len = (int)jpeg_len;
+
+    jpeg_dec_header_info_t info = {};
+    if (jpeg_dec_parse_header(dec, &io, &info) != JPEG_ERR_OK) {
+        ESP_LOGW(TAG, "show_image: JPEG 头解析失败");
+        jpeg_dec_close(dec);
+        return NULL;
+    }
+    *out_w = info.width;
+    *out_h = info.height;
+
+    int outbuf_len = 0;
+    if (jpeg_dec_get_outbuf_len(dec, &outbuf_len) != JPEG_ERR_OK) {
+        ESP_LOGW(TAG, "show_image: get_outbuf_len 失败");
+        jpeg_dec_close(dec);
+        return NULL;
+    }
+    // 16 字节对齐分配（JPEG 解码器要求）。优先 PSRAM，避免占满内部 RAM。
+    uint8_t *pixels = (uint8_t *)heap_caps_aligned_calloc(
+        16, 1, (size_t)outbuf_len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!pixels) {
+        ESP_LOGW(TAG, "show_image: 输出缓冲分配失败 (%d bytes)", outbuf_len);
+        jpeg_dec_close(dec);
+        return NULL;
+    }
+    io.outbuf = pixels;
+    io.out_size = outbuf_len;
+    if (jpeg_dec_process(dec, &io) != JPEG_ERR_OK) {
+        ESP_LOGW(TAG, "show_image: JPEG 解码失败");
+        free(pixels);
+        jpeg_dec_close(dec);
+        return NULL;
+    }
+    jpeg_dec_close(dec);
+    return pixels;
+}
+
+// 简易 base64 解码（标准字母表，忽略空白）。返回解码字节数，-1 表示失败。
+static int b64_decode(const char *src, uint8_t *dst, size_t dst_cap)
+{
+    static signed char table[256];
+    static bool inited = false;
+    if (!inited) {
+        for (int i = 0; i < 256; i++) table[i] = -1;
+        const char *m = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for (int i = 0; i < 64; i++) table[(unsigned char)m[i]] = (signed char)i;
+        inited = true;
+    }
+    size_t out = 0;
+    int val = 0, bits = 0;
+    for (const char *p = src; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '=') break;
+        int v = table[c];
+        if (v < 0) {
+            if (c == ' ' || c == '\n' || c == '\r' || c == '\t') continue;
+            return -1;
+        }
+        val = (val << 6) | v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (out >= dst_cap) return -1;
+            dst[out++] = (uint8_t)((val >> bits) & 0xFF);
+        }
+    }
+    return (int)out;
+}
+
+void eeui_port_show_image(const char *json_str)
+{
+    if (!s_lvgl_mutex || s_display == NULL) return;  // 无屏/未初始化
+    if (!json_str) return;
+
+    ESP_LOGI(TAG, "show_image 收到: %.120s", json_str);
+
+    // 解析 JSON：{"url": "...", "text": "...", "bg": "0C0E12"}
+    // url 可为空（纯文字页：绘本无插画页/文字卡片）
+    cJSON *root = cJSON_Parse(json_str);
+    if (!root) {
+        ESP_LOGW(TAG, "show_image: JSON 解析失败");
+        return;
+    }
+    cJSON *url_item = cJSON_GetObjectItem(root, "url");
+    const char *url = cJSON_GetStringValue(url_item);
+    cJSON *text_item = cJSON_GetObjectItem(root, "text");
+    const char *text = cJSON_GetStringValue(text_item);
+    cJSON *bg_item = cJSON_GetObjectItem(root, "bg");
+    const char *bg_hex = cJSON_GetStringValue(bg_item);
+    if ((!url || !url[0]) && (!text || !text[0])) {
+        ESP_LOGW(TAG, "show_image: url/text 都为空，忽略");
+        cJSON_Delete(root);
+        return;
+    }
+
+    uint8_t *pixels = NULL;
+    int w = 0, h = 0;
+    if (url && url[0]) {
+        // 相对路径（如 /picture_book_images/x.jpg）用设备配置的服务器基址补全
+        char full_url[512];
+        if (url[0] == '/' && url[1] != '\0') {
+            const char *base = websocket_get_http_base();
+            if (base && base[0] != '\0') {
+                snprintf(full_url, sizeof(full_url), "%s%s", base, url);
+                url = full_url;
+            }
+        }
+
+        // 1. 下载 JPEG（base64 data URL 或 HTTP URL）
+        uint8_t *jpeg_buf = NULL;
+        size_t jpeg_len = 0;
+        if (strncmp(url, "data:", 5) == 0) {
+            // base64 data URL: data:image/jpeg;base64,xxx
+            const char *b64 = strchr(url, ',');
+            if (b64) {
+                b64++;
+                size_t b64_len = strlen(b64);
+                size_t est = (b64_len / 4) * 3 + 4;
+                jpeg_buf = (uint8_t *)heap_caps_malloc(est, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                if (jpeg_buf) {
+                    int out_len = b64_decode(b64, jpeg_buf, est);
+                    if (out_len > 0) {
+                        jpeg_len = (size_t)out_len;
+                    } else {
+                        free(jpeg_buf);
+                        jpeg_buf = NULL;
+                    }
+                }
+            }
+        } else {
+            jpeg_buf = http_download_to_psram(url, &jpeg_len);
+        }
+        if (!jpeg_buf || jpeg_len == 0) {
+            ESP_LOGW(TAG, "show_image: 图片下载失败（有文字则降级为文字页）");
+        } else {
+            ESP_LOGI(TAG, "show_image: 图片下载完成 (%zu bytes)", jpeg_len);
+            // 2. 解码为 RGB565_LE
+            pixels = jpeg_decode_to_rgb565(jpeg_buf, jpeg_len, &w, &h);
+            free(jpeg_buf);
+            if (!pixels || w <= 0 || h <= 0) {
+                ESP_LOGW(TAG, "show_image: 图片解码失败");
+                pixels = NULL;
+            } else {
+                ESP_LOGI(TAG, "show_image: 解码完成 %dx%d", w, h);
+            }
+        }
+    }
+
+    // 3. LVGL 渲染
+    if (!lvgl_lock(300)) {
+        ESP_LOGW(TAG, "show_image: LVGL 锁获取失败");
+        if (pixels) free(pixels);
+        cJSON_Delete(root);
+        return;
+    }
+
+    // 先清除旧卡片/图片
+    card_clear_objects();
+
+    int scr_w = lv_display_get_horizontal_resolution(s_display);
+    int scr_h = lv_display_get_vertical_resolution(s_display);
+
+    if (pixels && w > 0 && h > 0) {
+        show_image_data_t *d = (show_image_data_t *)malloc(sizeof(*d));
+        if (d) {
+            memset(d, 0, sizeof(*d));
+            d->pixels = pixels;
+            d->dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+            d->dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+            d->dsc.header.w = (uint32_t)w;
+            d->dsc.header.h = (uint32_t)h;
+            d->dsc.header.stride = (uint32_t)(w * 2);
+            d->dsc.data_size = (uint32_t)(w * h * 2);
+            d->dsc.data = pixels;
+
+            lv_obj_t *img = lv_image_create(lv_scr_act());
+            lv_image_set_src(img, &d->dsc);
+            // 等比缩放到屏幕内（zoom 256 = 100%）
+            uint32_t zx = (uint32_t)(256 * scr_w / (w > 0 ? w : 1));
+            uint32_t zy = (uint32_t)(256 * scr_h / (h > 0 ? h : 1));
+            uint32_t z = zx < zy ? zx : zy;
+            if (z < 256) {
+                // 仅当图片超出屏幕时缩放；小图保持原始大小居中
+                lv_image_set_scale_x(img, z);
+                lv_image_set_scale_y(img, z);
+            }
+            lv_obj_center(img);
+            lv_obj_add_event_cb(img, show_image_delete_cb, LV_EVENT_DELETE, d);
+            card_track_obj(img);
+            ESP_LOGI(TAG, "show_image 渲染图片完成: %dx%d", w, h);
+        } else {
+            free(pixels);
+        }
+    } else {
+        // 无图（或图下载失败）：铺一层深色背景，作为纯文字页
+        lv_obj_t *bg = lv_obj_create(lv_scr_act());
+        lv_obj_remove_flag(bg, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_size(bg, scr_w, scr_h);
+        lv_obj_set_pos(bg, 0, 0);
+        lv_obj_set_style_bg_color(bg, card_color(bg_hex ? bg_hex : "0C0E12"), 0);
+        lv_obj_set_style_bg_opa(bg, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(bg, 0, 0);
+        lv_obj_set_style_radius(bg, 0, 0);
+        lv_obj_set_style_pad_all(bg, 0, 0);
+        card_track_obj(bg);
+    }
+
+    // 4. 文字栏：底部半透明黑条 + 中文 label（绘本每页的文字，自动换行）
+    // 注意：不能用 LV_SIZE_CONTENT 高度 + flex + lv_obj_align 的组合——实测在
+    // LVGL 9 上这种「自动高度的底部栏」会让布局/绘制每帧写坏内存，几秒后
+    // wakenet 任务在 PSRAM 上 load access fault 崩溃重启（屏幕变空白）。
+    // 改为固定高度、固定坐标（与已验证稳定的 show_card 简单卡片同源写法）。
+    if (text && text[0]) {
+        const int bar_h = 76;   // 3 行 16px 文字 + 上下 padding 8*2
+        lv_obj_t *bar = lv_obj_create(lv_scr_act());
+        lv_obj_remove_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_size(bar, scr_w, bar_h);
+        lv_obj_set_pos(bar, 0, scr_h - bar_h);
+        lv_obj_set_style_bg_color(bar, lv_color_make(0, 0, 0), 0);
+        lv_obj_set_style_bg_opa(bar, 190, 0);
+        lv_obj_set_style_border_width(bar, 0, 0);
+        lv_obj_set_style_radius(bar, 0, 0);
+        lv_obj_set_style_pad_all(bar, 8, 0);
+        card_track_obj(bar);
+
+        lv_obj_t *lbl = lv_label_create(bar);
+        lv_obj_set_pos(lbl, 0, 0);
+        lv_obj_set_width(lbl, scr_w - 16);
+        lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
+        lv_obj_set_style_text_font(lbl, &font_puhui_16_4, 0);
+        lv_obj_set_style_text_color(lbl, lv_color_white(), 0);
+        lv_label_set_text(lbl, text);
+        card_track_obj(lbl);
+        ESP_LOGI(TAG, "show_image 文字栏渲染完成: '%s'", text);
+    }
+
+    cJSON_Delete(root);
+    lvgl_unlock();
 }
 
 // 清除 show_card 卡片（会话边界调用：唤醒/会话结束/断线时让卡片让位恢复表情）
