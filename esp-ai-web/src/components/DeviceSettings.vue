@@ -132,8 +132,16 @@
         <section v-else-if="activeTab === 'llm'" key="llm" class="tab-pane">
           <div class="block">
             <p class="block-label">引擎</p>
-            <div class="engine-row"><button class="engine-chip active">DeepSeek</button></div>
+            <div class="engine-row">
+              <button v-for="e in llmEngines" :key="e.id" class="engine-chip"
+                :class="{ active: llmEngine === e.id, 'engine-chip-dim': e.installed === false }"
+                :title="e.installed === false ? '对应插件未安装，请在插件商店安装' : ''"
+                @click="llmEngine = e.id">{{ e.name }}</button>
+            </div>
           </div>
+          <!-- 内置引擎（DeepSeek）保留专门 UI；其他 LLM 提供商（通用 OpenAI 兼容等）
+               完全由插件声明的 config_schema 驱动，新增厂商不用改前端 -->
+          <template v-if="llmEngine === 'openai'">
           <div class="block">
             <p class="block-label">API Key</p>
             <div class="input-wrap">
@@ -154,6 +162,13 @@
               </button>
             </div>
           </div>
+          </template>
+          <template v-else>
+            <SchemaConfigForm v-model="llmExtra" :fields="llmSchemas[llmEngine] || []" />
+            <p v-if="!(llmSchemas[llmEngine] || []).length" class="form-tip">
+              该引擎未声明配置项，可直接使用；如需专有参数请升级对应插件。
+            </p>
+          </template>
           <div class="block">
             <div class="toggle-row">
               <div class="toggle-label">
@@ -636,6 +651,8 @@ const tabs = [
   { id: 'display', label: '显示' },
   { id: 'connection', label: '连接' },
 ]
+// 插件配置不再放在设备设置里：ASR / LLM / TTS 走本页的引擎配置，
+// 其余插件各有独立页面（导航「我的插件」），设备设置不再保留通用插件表单。
 // ASR 引擎列表由服务端按"插件是否安装"下发，默认只有内置的火山引擎
 const asrEngines = ref([
   { id: 'volcengine', name: '字节跳动', installed: true },
@@ -647,12 +664,19 @@ const ttsEngines = ref([
 // provider → 该 provider 要填的配置字段（插件 manifest 声明 / 内置兜底）
 const asrSchemas = ref({})
 const ttsSchemas = ref({})
+const llmSchemas = ref({})
+// LLM 引擎列表同样来自服务端：内置 DeepSeek（provider=openai）+ 已安装的 LLM 插件
+const llmEngines = ref([
+  { id: 'openai', name: 'DeepSeek', installed: true },
+])
 // 非内置 provider 的配置值：字段名由插件自己决定，前端不预设任何键
 const asrExtra = ref({})
 const ttsExtra = ref({})
+const llmExtra = ref({})
 // 设备已保存的完整分块配置：切换引擎时用来回填该引擎自己的字段
 const savedAsrBlocks = ref({})
 const savedTtsBlocks = ref({})
+const savedLlmBlocks = ref({})
 const BUILTIN_ASR = ['volcengine', 'tencent']
 
 // 切换引擎时回填该引擎的配置（否则切到另一家会看到上一家的残留值）
@@ -661,6 +685,17 @@ watch(asrEngine, (p) => {
 })
 watch(ttsEngine, (p) => {
   ttsExtra.value = p === 'volcengine' ? {} : { ...(savedTtsBlocks.value[p] || {}) }
+})
+watch(llmEngine, (p) => {
+  if (p === 'openai') {
+    // 切回内置 DeepSeek：恢复它自己保存的凭据，别把另一家的 Key 显示在 DeepSeek 表单里
+    const blk = savedLlmBlocks.value.openai || {}
+    form.value.llm_api_key = blk.api_key || ''
+    form.value.llm_model = blk.model || 'deepseek-v4-flash'
+    llmExtra.value = {}
+  } else {
+    llmExtra.value = { ...(savedLlmBlocks.value[p] || {}) }
+  }
 })
 
 /** 拉取某类服务的可用提供商，以及每个 provider 的配置字段声明（schema） */
@@ -673,7 +708,9 @@ async function loadProviders(kind) {
     // 兼容未升级的服务端（无 /plugins/providers）：内置引擎 + 商店里已安装的插件
     const opt = await api.optionalPlugins()
     const installed = (opt.data?.data || []).filter(p => p.installed && (p.provides?.[kind] || []).length)
-    list = [{ provider: 'volcengine', label: '字节跳动', installed: true }]
+    const fallbackProvider = kind === 'llm' ? 'openai' : 'volcengine'
+    const fallbackLabel = kind === 'llm' ? 'DeepSeek' : '字节跳动'
+    list = [{ provider: fallbackProvider, label: fallbackLabel, installed: true }]
     for (const p of installed) {
       const provider = (p.provides[kind] || [])[0]
       const label = String(p.title || p.name || provider).replace(/\s*(ASR|TTS|LLM)\s*提供商\s*$/, '')
@@ -707,6 +744,15 @@ async function loadTtsProviders() {
   ttsSchemas.value = r.schemas
 }
 
+/** 拉取当前设备可用的 LLM 提供商（内置 DeepSeek + 已安装的 LLM 插件） */
+async function loadLlmProviders() {
+  const r = await loadProviders('llm')
+  if (!r.engines.length) return
+  // 内置 provider=openai 在设置页里一直叫 DeepSeek，保持老用户熟悉的叫法
+  llmEngines.value = r.engines.map(e => (e.id === 'openai' ? { ...e, name: 'DeepSeek' } : e))
+  llmSchemas.value = r.schemas
+}
+
 /** 设备已保存的引擎若不在可用列表（插件被卸载），仍保留芯片但标注未安装 */
 function ensureEngineChip(provider) {
   if (!provider || asrEngines.value.some(e => e.id === provider)) return
@@ -719,6 +765,12 @@ function ensureTtsEngineChip(provider) {
   if (!provider || ttsEngines.value.some(e => e.id === provider)) return
   const label = provider === 'tencent' ? '腾讯云' : provider
   ttsEngines.value = [...ttsEngines.value, { id: provider, name: `${label}（未安装）`, installed: false }]
+}
+
+/** LLM 侧同上：设备存了某引擎但插件被卸载时，保留芯片并标注未安装 */
+function ensureLlmEngineChip(provider) {
+  if (!provider || llmEngines.value.some(e => e.id === provider)) return
+  llmEngines.value = [...llmEngines.value, { id: provider, name: `${provider}（未安装）`, installed: false }]
 }
 const llmModels = [
   { name: 'deepseek-v4-flash', type: 'deepseek-v4-flash', desc: '快速响应' },
@@ -757,7 +809,9 @@ async function load() {
   if (!props.device?.mac) return
   loading.value = true
   // 引擎列表与配置并行拉取：引擎可见性取决于该设备的插件安装状态
-  const [res] = await Promise.all([api.getConfig(props.device.mac), loadAsrProviders(), loadTtsProviders()])
+  const [res] = await Promise.all([
+    api.getConfig(props.device.mac), loadAsrProviders(), loadTtsProviders(), loadLlmProviders(),
+  ])
   if (res.status === 200 && res.data?.code === 0) {
     const cfg = res.data.data || {}
     const asrCfg = cfg.asr_config || {}
@@ -822,8 +876,11 @@ async function load() {
       ttsModel.value = isVoice3(savedVoice) ? 'seed-tts-3.0' : 'seed-tts-2.0'
     }
     ttsEngine.value = ttsType
+    // 记住已保存的 LLM 分块后再切引擎，切换 watch 才能回填到对应 provider
+    savedLlmBlocks.value = cfg.llm_config || {}
     llmEngine.value = llmType
     ensureTtsEngineChip(ttsEngine.value)
+    ensureLlmEngineChip(llmEngine.value)
     // 记住已保存的全量分块，供切换引擎时回填
     savedAsrBlocks.value = asrCfg
     savedTtsBlocks.value = ttsAll
@@ -840,6 +897,9 @@ async function load() {
     ttsExtra.value = ttsEngine.value === 'volcengine'
       ? {}
       : { ...(ttsAll[ttsEngine.value] || {}) }
+    llmExtra.value = llmEngine.value === 'openai'
+      ? {}
+      : { ...((cfg.llm_config || {})[llmEngine.value] || {}) }
     customPrompt.value = !!form.value.llm_system_prompt
     memoryOn.value = cfg.llm?.memory_enabled === true || cfg.llm?.memory_enabled === undefined
     robotMode.value = cfg.robot_mode === 'true' || cfg.robot_mode === true
@@ -1082,21 +1142,24 @@ async function save() {
         ...ttsExtra.value,
       }
     : { ...ttsExtra.value }
-  const body = {
-    asr_provider: asrEngine.value,
-    asr_config: { [asrEngine.value]: asrBlock },
-    llm_api_key: form.value.llm_api_key,
-    llm_base_url: 'https://api.deepseek.com/v1',
-    // LLM 凭据按 provider 分块提交，另一家配置不受影响
-    llm_type: llmEngine.value,
-    llm_config: {
-      [llmEngine.value]: {
+  // LLM 配置块：内置 DeepSeek 保留专门 UI（base_url 固定 DeepSeek）；
+  // 其他引擎（通用 OpenAI 兼容等）原样提交 schema 表单里的值
+  const llmBlock = llmEngine.value === 'openai'
+    ? {
         api_key: form.value.llm_api_key,
         base_url: 'https://api.deepseek.com/v1',
         model: form.value.llm_model,
-      },
-    },
-    llm_model: form.value.llm_model,
+      }
+    : { ...llmExtra.value }
+  const body = {
+    asr_provider: asrEngine.value,
+    asr_config: { [asrEngine.value]: asrBlock },
+    llm_api_key: llmBlock.api_key || '',
+    llm_base_url: llmBlock.base_url || '',
+    // LLM 凭据按 provider 分块提交，另一家配置不受影响
+    llm_type: llmEngine.value,
+    llm_config: { [llmEngine.value]: llmBlock },
+    llm_model: llmBlock.model || '',
     llm_system_prompt: customPrompt.value ? form.value.llm_system_prompt : '',
     memory_enabled: memoryOn.value,
     memory_max_messages: form.value.llm_memory_max || 20,

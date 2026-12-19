@@ -70,9 +70,13 @@ function handleMessage(e) {
 
 async function handleApiCall(msg) {
   const { id, path, method, body } = msg
-  // 用 AbortController 实现 fetch 超时（10 秒），避免请求挂起导致插件前端无响应
+  // 用 AbortController 实现 fetch 超时，避免请求挂起导致插件前端无响应。
+  // 生图 / 试编故事这类长任务（走插件 exec 桥）远超 10 秒，按路径放宽到 120 秒；
+  // 其余请求维持 10 秒，不牺牲普通页面的响应体验。
+  const isLongTask = path.includes('/plugins/picture_book/exec')
+  const timeoutMs = isLongTask ? 120000 : 10000
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), 10000)
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
     const token = localStorage.getItem('espai_token') || ''
     const headers = { 'Content-Type': 'application/json' }
