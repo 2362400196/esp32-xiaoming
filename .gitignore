@@ -134,3 +134,29 @@ _ci_jobs.txt
 .loomy-skill-learned-*/
 # 绘本插件的离线预览产物（preview.py 生成，调试用）
 _preview/
+
+# ========== 视频/音频素材（2026-12-19） ==========
+# .vvp（逐帧 JPEG 文本包）、.avi（MJPEG+PCM）、解出来的 MP3 base64、源片
+# 单个动辄 70~130 MB，超过 GitHub 单文件 100 MB 硬限制，一律不入库：
+# 设备侧素材放到 SD 卡，服务端素材由 tools/ 下的转换脚本按需重新生成。
+*.vvp
+*.avi
+*.mp3.b64
+*.mp4
+*.mkv
+/mp4_to_avi_out/
+/esp-ai-server/src/plugins/video_player/ebook/*.vvp
+/esp-ai-server/src/plugins/video_player/ebook/*.avi
+/esp-ai-server/src/plugins/video_player/ebook/*.mp3.b64
+
+# ========== 临时调试产物（2026-12-19） ==========
+# 串口抓包、一次性诊断脚本、插件打包产物、调试笔记
+/serial_*.txt
+/diag_*.py
+/debug-sd-clock.md
+/pb_web_dist.tgz
+/esp-ai-server/src/plugins/pb_plugin.tgz
+/esp-ai-server/.aud.py
+/esp-ai-server/.dy*.py
+/esp-ai-server/.fps_test.py
+/esp-ai-server/.matrix*.py
