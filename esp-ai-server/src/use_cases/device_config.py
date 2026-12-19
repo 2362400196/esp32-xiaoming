@@ -128,16 +128,20 @@ class DeviceConfig:
         )
 
     def get_llm_config(self, provider: str | None = None) -> dict:
-        """取指定 provider 的 LLM 凭据（分块优先，旧列兜底）。"""
+        """取指定 provider 的 LLM 配置块（分块优先，旧列兜底）。
+
+        保留块内的插件扩展字段（temperature / max_tokens / extra_body /
+        image_model / image_base_url / image_api_key 等），供通用 OpenAI 兼容
+        LLM 插件与绘本生图读取；api_key / base_url / model 缺省时回退旧列。
+        """
         blocks = self.llm_config_blocks or {}
-        blk = select_provider_block(
+        blk = dict(select_provider_block(
             blocks, provider or self.llm_type, DEFAULT_PROVIDERS["llm"]
-        )
-        return {
-            "api_key": blk.get("api_key") or self.llm_api_key or "",
-            "base_url": blk.get("base_url") or self.llm_base_url or "",
-            "model": blk.get("model") or self.llm_model or "",
-        }
+        ) or {})
+        blk["api_key"] = blk.get("api_key") or self.llm_api_key or ""
+        blk["base_url"] = blk.get("base_url") or self.llm_base_url or ""
+        blk["model"] = blk.get("model") or self.llm_model or ""
+        return blk
 
     def get_effective_tts_config(self, device_id: str = None) -> dict:
         return self.get_tts_config()

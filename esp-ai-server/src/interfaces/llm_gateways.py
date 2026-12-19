@@ -31,6 +31,7 @@ MAX_TOOL_ROUNDS = 10
 # play_audio 直接丢弃，且 tts_task_id 与 pipeline 撞号会被当成同一段的分片。
 _SLOW_TOOL_HINTS = {
     "make_app": "好，稍等一下，我马上给你做。",
+    "make_picture_book": "好，我这就给你编一本绘本，稍等一下。",
     "install_games": "好，我这就给你装，稍等一下。",
     "install_ebooks": "好，我这就把书传上去，稍等一下。",
 }

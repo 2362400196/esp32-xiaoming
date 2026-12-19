@@ -120,6 +120,8 @@ class AgentTask:
     quiet: bool = False
     # 播报重试标记（内部，不对外暴露）：确认不到播放完成时只重试一次
     _retried_notify: bool = field(default=False, repr=False)
+    # 微信派发的任务：完成/失败时把结果回执到这个微信会话（设备离线也能收到）
+    wechat_chat_id: str = ""
 
 
 # 进程内任务注册表（MVP 内存态；设备重连后按 device_id 查询最近任务，
@@ -174,6 +176,8 @@ async def dispatch_long_task(tool_manager, tool_name: str, arguments: dict) -> s
     a_engine = agent.get("engine") or (
         "general" if (tool_name.startswith("agent_") and not agent.get("tool_name")) else "make_app"
     )
+    _task_args = dict(arguments or {})
+    _wechat_chat_id = str(_task_args.pop("_wechat_chat_id", "") or "")
     task = AgentTask(
         task_id=uuid.uuid4().hex[:12],
         # tool_name 存派发入口名（内置=工具名，自定义=agent_<id>，仅日志/追踪用）
@@ -186,7 +190,8 @@ async def dispatch_long_task(tool_manager, tool_name: str, arguments: dict) -> s
         agent_prompt=str(agent.get("prompt") or ""),
         agent_tools=[str(t) for t in (a_tools or [])],
         device_id=getattr(tool_manager, "device_id", "") or "",
-        arguments=dict(arguments or {}),
+        arguments=_task_args,
+        wechat_chat_id=_wechat_chat_id,
     )
     _tasks[task.task_id] = task
     # 防膨胀：只留最近 50 条
@@ -250,7 +255,7 @@ def _make_llm_gateway(tool_manager, max_tokens: int = 16384):
 
     # OpenAI 兼容 provider 白名单：这些直连语义确定；其余（自定义插件协议）
     # 仍然交给插件，避免直连把插件特有的鉴权/字段搞坏。
-    _OPENAI_COMPAT = {"", "openai", "deepseek", "moonshot", "siliconflow", "zhipu",
+    _OPENAI_COMPAT = {"", "openai", "openai_compatible", "deepseek", "moonshot", "siliconflow", "zhipu",
                       "qwen", "dashscope", "openrouter", "azure_openai"}
     if config["api_key"] and (provider or "") in _OPENAI_COMPAT:
         from src.interfaces.llm_gateways import OpenAILLMGateway
@@ -827,6 +832,21 @@ def _speech_text(text: str, limit: int = SPEECH_TEXT_LIMIT) -> str:
     return t[:limit].rstrip("、，,;； ") + "……细节在图上看吧。"
 
 
+async def _notify_wechat_done(task: "AgentTask", text: str) -> None:
+    """微信派发的任务完成后，把结果回执到对应微信会话（与设备是否在线无关）。"""
+    if not task.wechat_chat_id:
+        return
+    try:
+        from src.infrastructure.web import get_app
+        app = get_app()
+        bot = getattr(app.state, "wechat_bot", None) if app else None
+        if bot:
+            await bot.send_text(task.wechat_chat_id, text)
+            logger.info(f"[AgentTask] 微信回执已发送: {text[:50]}")
+    except Exception as e:
+        logger.warning(f"[AgentTask] 微信回执发送失败: {e}")
+
+
 async def _notify_done(task: AgentTask) -> None:
     """任务完成通知：等设备空闲 → TTS 播报；等不到（或连不上）→ 降级屏显。
 
@@ -841,6 +861,14 @@ async def _notify_done(task: AgentTask) -> None:
         if not app or not registry:
             logger.warning(f"[AgentTask] 任务 {task.task_id} 完成但无法通知（app/registry 不可用）")
             return
+
+        # 微信回执：先发（设备离线也能收到结果）
+        if task.status == "done":
+            _wx_text = (f"{task.agent_name}的任务完成了。{task.summary}".strip()
+                        if task.summary else f"{task.agent_name}的任务完成了。")
+        else:
+            _wx_text = f"{task.agent_name}的任务没能完成：{task.summary}"
+        await _notify_wechat_done(task, _wx_text)
 
         device = registry.resolve(task.device_id) if task.device_id else None
         if not device:

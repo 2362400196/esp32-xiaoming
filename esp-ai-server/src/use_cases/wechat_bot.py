@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import secrets
 import time
 from dataclasses import dataclass, field
@@ -782,12 +783,16 @@ class WeChatBot:
     async def _process_media_item(
         self, item: dict, chat_id: str, from_user_id: str, message_id: str
     ) -> None:
-        """处理媒体消息（图片/文件等），下载并解密"""
+        """处理媒体消息（图片/文件等），下载并解密
+
+        type=2: 图片 → base64 data URL，触发 on_attachment
+        type=3/4/5: 文件 → 存服务端临时目录，触发 on_attachment（带 file_path）
+        """
         item_type = item.get("type", 0)
         logger.info(f"[WeChat] 收到媒体消息: type={item_type}, chat_id={chat_id}")
 
-        # 仅处理图片（type=2）
-        if item_type != 2:
+        # 仅处理图片(2)与文件(3/4/5)
+        if item_type not in (2, 3, 4, 5):
             return
 
         # 提取媒体信息
@@ -800,9 +805,11 @@ class WeChatBot:
         encrypt_param = media.get("encrypt_query_param", "")
         aes_key_b64 = media.get("aes_key", "")
         mid_size = holder.get("mid_size", 0)
+        # 文件名（微信文件消息带 file_name）
+        file_name = holder.get("file_name", "") or media.get("file_name", "") or ""
 
         if not full_url and not encrypt_param:
-            logger.warning(f"[WeChat] 图片缺少下载地址")
+            logger.warning(f"[WeChat] 媒体缺少下载地址")
             return
 
         # 下载加密数据
@@ -813,23 +820,43 @@ class WeChatBot:
         # AES-ECB 解密
         plaintext = self._aes_ecb_decrypt(encrypted_data, aes_key_b64)
         if not plaintext:
-            logger.warning(f"[WeChat] 图片解密失败")
+            logger.warning(f"[WeChat] 媒体解密失败")
             return
 
-        # 转为 base64 data URL
-        import base64
-        img_b64 = base64.b64encode(plaintext).decode()
-        img_data_url = f"data:image/jpeg;base64,{img_b64}"
-        logger.info(f"[WeChat] 图片已下载解密 ({len(plaintext)} bytes)")
+        logger.info(f"[WeChat] 媒体已下载解密 ({len(plaintext)} bytes), type={item_type}")
 
-        # 触发 on_attachment 回调
-        if self.on_attachment:
-            await self.on_attachment(self, chat_id, from_user_id, message_id, {
-                "type": "image",
-                "data_url": img_data_url,
-                "chat_id": chat_id,
-                "sender_id": from_user_id,
-            })
+        if item_type == 2:
+            # 图片：转 base64 data URL
+            import base64
+            img_b64 = base64.b64encode(plaintext).decode()
+            img_data_url = f"data:image/jpeg;base64,{img_b64}"
+            # 触发 on_attachment 回调
+            if self.on_attachment:
+                await self.on_attachment(self, chat_id, from_user_id, message_id, {
+                    "type": "image",
+                    "data_url": img_data_url,
+                    "chat_id": chat_id,
+                    "sender_id": from_user_id,
+                })
+        else:
+            # 文件：存服务端静态目录（与 /wechat_files 挂载一致），触发 on_attachment
+            from src.use_cases.wechat_media import save_wechat_media
+            safe_name = re.sub(r'[^\w.\-]', '_', file_name) if file_name else f"file_{message_id}"
+            try:
+                file_path, file_url = save_wechat_media(plaintext, filename=safe_name)
+                logger.info(f"[WeChat] 文件已保存: {file_path} ({len(plaintext)} bytes)")
+            except Exception as e:
+                logger.error(f"[WeChat] 文件保存失败: {e}")
+                return
+            if self.on_attachment:
+                await self.on_attachment(self, chat_id, from_user_id, message_id, {
+                    "type": "file",
+                    "file_path": file_path,
+                    "file_url": file_url,
+                    "file_name": safe_name,
+                    "chat_id": chat_id,
+                    "sender_id": from_user_id,
+                })
 
     async def _download_media(self, full_url: str, encrypt_param: str, max_size: int) -> bytes | None:
         """从微信 CDN 下载加密的媒体数据"""

@@ -314,6 +314,13 @@ class MessageLoopMixin:
 
                         elif t == "client_out_audio_over":
                             logger.info(f"[WS] Received client_out_audio_over, tts_playing={session.tts_playing}, fsm={fsm.get()}, waiting_wake={session._waiting_wake_audio}, tts_playback_done={session.tts_playback_done.is_set()}")
+                            # 旁路订阅者先跑：它们只要"播完了"这个事实，不参与
+                            # 轮次判定（绘本逐页朗读靠它翻页）。异常不能影响会话。
+                            for _cb in list(getattr(session, "audio_over_listeners", [])):
+                                try:
+                                    _cb()
+                                except Exception as _e:
+                                    logger.warning(f"[WS] audio_over 订阅者异常: {_e}")
                             # 只在 _do_wake_start 正在等待唤醒音频完成时才 set _wake_audio_played
                             # 额外校验轮次号，防止上一轮迟到的 client_out_audio_over 串扰本轮唤醒
                             # 这解决了"第二次唤醒只播尾音"的问题
@@ -424,6 +431,26 @@ class MessageLoopMixin:
                                 logger.warning(
                                     f"[WS] 设备 {device_key[:16]} 的指令清单为空或格式不对，"
                                     "将用内置兜底清单"
+                                )
+
+                        elif t == "device_info":
+                            # 设备握手时上报的板型信息（板名/屏幕宽高/音频编解码器/
+                            # 扩展组件）。屏幕宽高取自固件面板初始化用的同一份 board
+                            # 配置（eeui_port 与 board_get_info_json 同源），插件据此
+                            # 挑分辨率匹配的片源；老固件不上报时由插件按 240x240 兜底。
+                            payload = data.get("data")
+                            if isinstance(payload, dict):
+                                registry = get_device_registry()
+                                if registry:
+                                    registry.set_device_info(device_key, payload)
+                                logger.info(
+                                    f"[WS] 设备 {device_key[:16]} 上报板型信息: "
+                                    f"{payload.get('display') or 'unknown'} "
+                                    f"{payload.get('display_w')}x{payload.get('display_h')}"
+                                )
+                            else:
+                                logger.debug(
+                                    f"[WS] 设备 {device_key[:16]} 的板型信息格式不对，忽略"
                                 )
 
                         elif t.startswith("intercom_"):

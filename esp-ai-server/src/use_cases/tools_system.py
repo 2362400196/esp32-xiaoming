@@ -1058,6 +1058,13 @@ _shared_tool_manager = ToolManager()
 # 高危工具集合：可在创建通道时整体禁用（如开放 API / 不可信通道）
 DANGEROUS_TOOLS: set[str] = {"execute_lua"}
 
+# 慢工具独立超时（秒）：这些工具要现场生成内容，默认 15s 会被掐断。
+# make_picture_book 一本绘本要编故事 + 逐页生图 + 分块写设备，实跑 1~2 分钟；
+# Agent 模式会走后台派发，但 Agent 模式关闭时 DeepSeek 直调也应当能跑完。
+TOOL_TIMEOUT_OVERRIDES: dict[str, int] = {
+    "make_picture_book": 600,
+}
+
 
 class PerUserToolManager:
     def __init__(
@@ -1388,7 +1395,7 @@ class PerUserToolManager:
         timeout: Optional[int] = None,
         max_retries: Optional[int] = None,
     ) -> str:
-        timeout = timeout or self._tool_timeout
+        timeout = timeout or TOOL_TIMEOUT_OVERRIDES.get(tool_name) or self._tool_timeout
         max_retries = max_retries or self._tool_max_retries
 
         # 高危工具熔断：通道禁用高危工具时直接拒绝（在权限检查之前，避免任何执行路径）

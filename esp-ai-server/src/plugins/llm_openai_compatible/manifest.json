@@ -1,0 +1,128 @@
+{
+  "id": "llm_openai_compatible",
+  "name": "通用 OpenAI 兼容",
+  "version": "1.0.0",
+  "author": "esp-ai",
+  "description": "接入任意兼容 OpenAI /chat/completions 协议的大模型服务：OpenAI、DeepSeek、通义千问、Kimi、智谱、硅基流动、OpenRouter、Ollama、One-API 等。支持 SSE 真流式、工具调用、思考模型（reasoning_content），并可配置生图模型用于绘本插画。",
+  "api_version": "1.0",
+  "optional": true,
+  "permissions": [
+    "network"
+  ],
+  "provides": {
+    "llm": [
+      "openai_compatible"
+    ]
+  },
+  "config_fields": [
+    {
+      "key": "api_key",
+      "label": "API Key",
+      "type": "password",
+      "secret": true,
+      "placeholder": "sk-..."
+    },
+    {
+      "key": "base_url",
+      "label": "接口地址",
+      "type": "text",
+      "required": true,
+      "placeholder": "https://api.openai.com/v1"
+    },
+    {
+      "key": "model",
+      "label": "模型",
+      "type": "text",
+      "required": true,
+      "placeholder": "gpt-4o-mini / deepseek-chat / qwen-plus"
+    },
+    {
+      "key": "image_model",
+      "label": "生图模型（绘本插画）",
+      "type": "text",
+      "placeholder": "gpt-image-1 / wan2.2-t2i-flash"
+    }
+  ],
+  "config_schema": {
+    "llm": {
+      "openai_compatible": [
+        {
+          "key": "api_key",
+          "label": "API Key",
+          "type": "password",
+          "secret": true,
+          "placeholder": "sk-...",
+          "help": "本地或免鉴权服务（如 Ollama）可留空，留空时不发送 Authorization 头"
+        },
+        {
+          "key": "base_url",
+          "label": "接口地址",
+          "type": "text",
+          "required": true,
+          "placeholder": "https://api.openai.com/v1",
+          "help": "填服务基础地址（通常以 /v1 结尾）；只填域名会自动补 /v1/chat/completions，也可直接填完整 /chat/completions 地址"
+        },
+        {
+          "key": "model",
+          "label": "模型",
+          "type": "text",
+          "required": true,
+          "placeholder": "gpt-4o-mini / deepseek-chat / qwen-plus"
+        },
+        {
+          "key": "temperature",
+          "label": "温度（temperature）",
+          "type": "number",
+          "min": 0,
+          "max": 2,
+          "step": 0.1,
+          "placeholder": "0.7（留空使用服务端默认）"
+        },
+        {
+          "key": "max_tokens",
+          "label": "最大输出 Token",
+          "type": "number",
+          "min": 1,
+          "max": 131072,
+          "step": 1,
+          "placeholder": "2048（留空不限制）"
+        },
+        {
+          "key": "extra_headers",
+          "label": "附加请求头（JSON，可选）",
+          "type": "textarea",
+          "placeholder": "{\"HTTP-Referer\": \"https://example.com\"}",
+          "help": "会合并到请求头，例如 OpenRouter 的来源标识；留空则不追加"
+        },
+        {
+          "key": "extra_body",
+          "label": "附加请求参数（JSON，可选）",
+          "type": "textarea",
+          "placeholder": "{\"enable_thinking\": false}",
+          "help": "会合并到请求体，例如关闭通义千问思考模式；留空则不追加"
+        },
+        {
+          "key": "image_model",
+          "label": "生图模型（绘本插画，可选）",
+          "type": "text",
+          "placeholder": "gpt-image-1 / wan2.2-t2i-flash / doubao-seedream-4-0",
+          "help": "绘本插画使用的图像生成模型；留空则绘本降级为纯文字"
+        },
+        {
+          "key": "image_base_url",
+          "label": "生图接口地址（可选）",
+          "type": "text",
+          "placeholder": "留空复用上方接口地址",
+          "help": "生图服务与对话服务不在同一家时填写（OpenAI 兼容 /v1/images/generations 协议）"
+        },
+        {
+          "key": "image_api_key",
+          "label": "生图 API Key（可选）",
+          "type": "password",
+          "secret": true,
+          "placeholder": "留空复用上方 API Key"
+        }
+      ]
+    }
+  }
+}

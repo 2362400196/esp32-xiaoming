@@ -220,6 +220,7 @@ def _get_relevant_tools_param(tool_manager, user_text: str = ""):
 # 正确做法是 yield 一句文本，走正常 TTS 队列（与最终回复同一条通道）。
 _SLOW_TOOL_HINTS = {
     "make_app": "好，稍等一下，我马上给你做。",
+    "make_picture_book": "好，我这就给你编一本绘本，稍等一下。",
     "install_games": "好，我这就给你装，稍等一下。",
     "install_ebooks": "好，我这就把书传上去，稍等一下。",
 }

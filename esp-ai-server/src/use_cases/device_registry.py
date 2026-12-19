@@ -110,6 +110,8 @@ class DeviceRegistry:
                 "pending_instruct": None,
                 # 设备握手上报的指令清单（含等级/资源），为空表示用内置兜底清单
                 "device_commands": None,
+                # 设备握手上报的板型信息（板名/屏幕宽高/音频编解码器/扩展组件）
+                "device_info": None,
                 "register_time": time.time(),
             }
             if mac:
@@ -328,6 +330,41 @@ class DeviceRegistry:
         if not device:
             return None
         return device.get("device_commands") or None
+
+    def set_device_info(self, device_id: str, info: dict) -> None:
+        """存设备握手上报的板型信息（device_info 消息）。
+
+        只留用得上的字段，宽高做范围校验：非法值直接丢掉，读取方（如
+        video_player）按默认 240x240 兜底。老固件没有这条消息就一直是 None。
+        """
+        device = self.resolve(device_id)
+        if not device or not isinstance(info, dict):
+            return
+        clean = {
+            "name": str(info.get("name") or "")[:64],
+            "display": str(info.get("display") or "")[:16],
+            "audio_codec": str(info.get("audio_codec") or "")[:16],
+            "extras": info.get("extras") if isinstance(info.get("extras"), list) else [],
+        }
+        for key in ("display_w", "display_h"):
+            try:
+                value = int(info.get(key))
+            except (TypeError, ValueError):
+                continue
+            if 0 < value <= 4096:
+                clean[key] = value
+        device["device_info"] = clean
+        logger.info(
+            f"[DeviceRegistry] 设备 {device_id} 上报板型: "
+            f"{clean['display'] or 'unknown'} {clean.get('display_w')}x{clean.get('display_h')}"
+        )
+
+    def get_device_info(self, device_id: str) -> dict:
+        """取设备上报的板型信息；未上报返回空字典（调用方自行兜底）。"""
+        device = self.resolve(device_id)
+        if not device:
+            return {}
+        return device.get("device_info") or {}
 
     def set_ota_updating(self, device_id: str, updating: bool):
         device = self.resolve(device_id)

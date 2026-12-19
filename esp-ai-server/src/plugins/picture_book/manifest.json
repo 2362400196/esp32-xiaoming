@@ -1,16 +1,89 @@
 {
     "id": "picture_book",
     "name": "绘本工坊",
-    "version": "1.0.0",
+    "version": "1.4.0",
     "author": "system",
     "description": "孩子想听故事时，现场编故事、逐页画插画，做成一本会讲话的绘本在设备上播放",
     "api_version": "1.0",
     "optional": true,
+    "frontend": true,
+    "frontend_config": {
+        "nav_label": "绘本工坊",
+        "nav_icon": "star",
+        "width": "full"
+    },
     "requires": [],
     "permissions": [
         "device",
         "llm",
+        "file_read",
         "file_write"
     ],
-    "config_fields": []
+    "config_fields": [
+        {
+            "key": "image_api_key",
+            "label": "生图模型 API Key",
+            "type": "password",
+            "secret": true,
+            "placeholder": "生图服务的 API Key（如通义万相 DashScope Key）",
+            "help": "绘本每页插画由这个生图模型绘制；留空则回退设备大模型配置里的生图字段或服务端 IMAGE_* 环境变量"
+        },
+        {
+            "key": "image_base_url",
+            "label": "生图接口地址",
+            "type": "text",
+            "placeholder": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "help": "OpenAI 兼容 /images/generations 接口的基础地址（通常以 /v1 结尾）"
+        },
+        {
+            "key": "image_model",
+            "label": "生图模型",
+            "type": "text",
+            "placeholder": "wan2.2-t2i-flash / gpt-image-1 / doubao-seedream-4-0",
+            "help": "绘本插画使用的生图模型；留空时绘本降级为纯文字页面"
+        },
+        {
+            "key": "image_size",
+            "label": "插画尺寸",
+            "type": "select",
+            "default": "1024x1024",
+            "options": [
+                {
+                    "label": "1024×1024（推荐）",
+                    "value": "1024x1024"
+                },
+                {
+                    "label": "768×768",
+                    "value": "768x768"
+                },
+                {
+                    "label": "512×512",
+                    "value": "512x512"
+                }
+            ],
+            "help": "设备小屏会等比缩放显示，1024 方形最清晰"
+        },
+        {
+            "key": "llm_api_key",
+            "label": "故事大模型 API Key（可选）",
+            "type": "password",
+            "secret": true,
+            "placeholder": "留空则复用设备当前对话大模型",
+            "help": "填写后绘本故事由这里配置的文本模型生成，不依赖设备当前对话模型"
+        },
+        {
+            "key": "llm_base_url",
+            "label": "故事大模型接口地址（可选）",
+            "type": "text",
+            "placeholder": "https://api.deepseek.com/v1",
+            "help": "OpenAI 兼容 /chat/completions 服务的基础地址"
+        },
+        {
+            "key": "llm_model",
+            "label": "故事大模型（可选）",
+            "type": "text",
+            "placeholder": "deepseek-chat / deepseek-v4-flash / doubao-seed-2-1-lite-260915",
+            "help": "故事文本生成模型；三项（Key / 地址 / 模型）均留空时复用设备当前大模型"
+        }
+    ]
 }

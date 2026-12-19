@@ -63,7 +63,19 @@ async def handle_lua_ai_request(handler, req: dict) -> None:
             return
         from src.use_cases.sdk.infrastructure import speak_to_device
         logger.info(f"[LuaAI] 设备 {device_id} 请求播报: {text[:50]}")
-        ok = await speak_to_device(device_id, text)
+        # 同一条设备连接上的 ai.tts 串行执行：绘本连翻页/小游戏连触发时，
+        # 三次请求会同时开三条 TTS 流，音频交错下发会把设备的 WS 连接顶掉
+        # （真机实测：三页 TTS 同时开始的那一瞬间掉线重连）。排队播不影响
+        # 正常节奏——脚本按字数估算等待时长，正常情况下队列里最多一条。
+        lock = getattr(handler, "_lua_tts_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            try:
+                handler._lua_tts_lock = lock
+            except AttributeError:
+                pass
+        async with lock:
+            ok = await speak_to_device(device_id, text)
         if not ok:
             logger.warning(f"[LuaAI] 设备 {device_id} 播报提交失败")
         await reply(bool(ok), "" if ok else "speak failed")

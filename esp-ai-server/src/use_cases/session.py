@@ -181,6 +181,11 @@ class Session:
         # 当前是否有已下发、尚未收到 client_out_audio_over 的音频播放。
         # 用于过滤迟到的/意外的播放完成上报，防止误取消新一轮 pipeline。
         self._pending_out_audio_over = False
+        # 播放完成回执的旁路订阅者（无副作用，只收通知，不改变会话轮次）。
+        # 绘本逐页朗读要按"这一页真的播完了"翻页：走 _pending_out_audio_over
+        # 那条路会把 FSM 拉到 IDLE 并触发下一轮 ASR（游戏模式下开麦），
+        # 真机上表现为播到第二页设备掉线重启；这里只通知、不动会话状态。
+        self.audio_over_listeners: list = []
         # 最近一次下发 session_end 的时间（0 = 从没发过）。
         # 设备收到 session_end 后要关麦、停喇叭、重启唤醒检测、降频省电，
         # 这段拆解动作期间塞音频只会播出前几个字就断（06:58 事故）。

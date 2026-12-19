@@ -76,6 +76,14 @@ class RunnerMixin:
 
         llm = self.llm_processor
         self._tool_manager = getattr(llm, "tool_manager", None)
+        # 把用户原话挂到 ToolManager 上：插件判断"要不要新做一个"这类意图时
+        # 不能只看模型给的参数——模型会把"重新生成"这类词从 topic 里裁掉。
+        if self._tool_manager is not None:
+            try:
+                self._tool_manager.current_user_text = iat_text or ""
+                self._tool_manager.current_user_text_at = time.time()
+            except Exception:
+                pass
         memory_enabled = True
         memory_max = 10
         if self.user_config:

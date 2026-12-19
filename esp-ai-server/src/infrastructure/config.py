@@ -94,6 +94,12 @@ class LLMConfig(BaseModel):
     max_tokens: int = Field(default=2000)
     stream: bool = Field(default=True)
 
+    # 图像生成配置（OpenAI 兼容 /v1/images/generations 接口）
+    # 留空时复用 llm.api_key/base_url，用 llm.model 作为图像模型
+    image_model: str = Field(default="", description="图像生成模型名，留空则复用 llm.model")
+    image_api_key: str = Field(default="", description="图像生成 API Key，留空则复用 llm.api_key")
+    image_base_url: str = Field(default="", description="图像生成 base_url，留空则复用 llm.base_url")
+
     memory_enabled: bool = Field(default=True)
     memory_max_messages: int = Field(default=20)
     memory_max_tokens: int = Field(default=2000)
@@ -316,6 +322,10 @@ class Settings(BaseSettings):
     database_sync_url: str = Field(default="", description="数据库同步连接串")
     database_echo: bool = Field(default=False, description="是否输出 SQL 日志")
 
+    # 服务端对外基址（设备通过此地址下载图片/文件）
+    # 留空时设备用 WebSocket 连接的 host 拼 URL（见 picture_book plugin）
+    server_base_url: str = Field(default="", description="服务端对外基址，如 https://esp.zlovey.top")
+
     asr_provider: str = Field(default="")
     asr_tencent_app_id: str = Field(default="")
     asr_tencent_secret_id: str = Field(default="")
@@ -340,6 +350,10 @@ class Settings(BaseSettings):
     llm_system_prompt: str = Field(default="")
     llm_temperature: float = Field(default=0.0)
     llm_max_tokens: int = Field(default=0)
+    # 图像生成（留空则复用 llm_* 配置）
+    image_model: str = Field(default="")
+    image_api_key: str = Field(default="")
+    image_base_url: str = Field(default="")
     llm_memory_enabled: bool = Field(default=True)
     llm_memory_max_messages: int = Field(default=0)
     llm_memory_max_tokens: int = Field(default=0)
@@ -513,6 +527,13 @@ class Settings(BaseSettings):
             self.llm.temperature = self.llm_temperature
         if self.llm_max_tokens > 0:
             self.llm.max_tokens = self.llm_max_tokens
+        # 图像生成配置：留空则复用 LLM 的 api_key/base_url/model
+        if self.image_model:
+            self.llm.image_model = self.image_model
+        if self.image_api_key:
+            self.llm.image_api_key = self.image_api_key
+        if self.image_base_url:
+            self.llm.image_base_url = self.image_base_url
         if not self.llm_memory_enabled:
             self.llm.memory_enabled = False
         if self.llm_memory_max_messages > 0:

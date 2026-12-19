@@ -295,9 +295,25 @@ class SetupMixin:
             llm_plugin_config = {"provider": llm_provider}
             # 凭据按 provider 从分块配置里取（切到别的 provider 不会读到上一家的 Key）
             _llm_creds = user_config.get_llm_config(llm_provider) if user_config else {}
-            if is_multi_mode and user_config and _llm_creds.get("api_key"):
+            # 设备级 LLM 是否已配置：openai 保持旧语义（必须有 api_key，避免把设置页
+            # 只保存了默认 base_url/model 的空配置当成生效配置）；其他 provider
+            # （如通用 OpenAI 兼容插件）允许 key 为空（本地免鉴权服务），填了
+            # base_url 或 model 即视为已配置。
+            _use_device_llm = bool(
+                is_multi_mode and user_config and (
+                    _llm_creds.get("api_key")
+                    or (
+                        llm_provider != "openai"
+                        and (_llm_creds.get("base_url") or _llm_creds.get("model"))
+                    )
+                )
+            )
+            if _use_device_llm:
+                # 先透传整块配置：插件自述的扩展字段（temperature / max_tokens /
+                # extra_headers / extra_body / image_model 等）需要原样到达插件
+                llm_plugin_config.update(dict(_llm_creds))
                 llm_plugin_config.update({
-                    "api_key": _llm_creds["api_key"],
+                    "api_key": _llm_creds.get("api_key") or "",
                     "base_url": _llm_creds.get("base_url") or "",
                     "model": _llm_creds.get("model") or "",
                     "system_prompt": user_config.llm_system_prompt or "",
@@ -319,9 +335,9 @@ class SetupMixin:
             )
             if llm_processor is None:
                 # 回退到传统网关
-                if is_multi_mode and user_config and _llm_creds.get("api_key"):
+                if _use_device_llm:
                     llm_config = {
-                        "api_key": _llm_creds["api_key"],
+                        "api_key": _llm_creds.get("api_key") or "",
                         "base_url": _llm_creds.get("base_url") or "",
                         "model": _llm_creds.get("model") or "",
                         "system_prompt": user_config.llm_system_prompt or "",

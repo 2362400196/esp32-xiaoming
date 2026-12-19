@@ -111,11 +111,26 @@ async def lifespan(app: FastAPI):
               name="ui-wallpapers")
     logger.info(f"[Static] User UI wallpaper mounted: /ui-wallpapers -> {user_wallpaper_dir}")
 
+    # 挂载微信文件静态路由（设备侧下载大图/文件用）
+    # 必须在根路径 / 的 web-dist 挂载之前注册：Starlette 按挂载注册顺序匹配，
+    # 根挂载会兜底所有未匹配路径，晚注册的业务静态路径会被其拦截返回 404。
+    _wechat_files_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "wechat_files")
+    os.makedirs(_wechat_files_dir, exist_ok=True)
+    app.mount("/wechat_files", StaticFiles(directory=_wechat_files_dir), name="wechat_files")
+
+    # 挂载绘本图片静态路由（设备侧下载绘本插画、插件页试画预览用）
+    # 同样必须在根路径 / 挂载之前注册，否则 /picture_book_images/xxx 会被
+    # web-dist 根挂载兜底拦截，返回 404 导致预览图无法显示。
+    _pb_images_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "picture_book_images")
+    os.makedirs(_pb_images_dir, exist_ok=True)
+    app.mount("/picture_book_images", StaticFiles(directory=_pb_images_dir), name="picture_book_images")
+
     # 前端静态资源托管：把前端 dist 产物挂到根路径 /，实现前后端同源。
     # 目录为 src/web_dist（与 firmware、emos 同级）；不存在时跳过，不影响后端单独运行。
     # html=True：访问 / 自动返回 index.html，访问 /assets/xxx 直接返回对应文件。
-    # 注意：必须在路由注册之前挂载，且挂载在最后——前面挂的 /firmware、/emos 等
-    # 业务静态路径优先级更高，前端只兜底根路径及未匹配的静态资源。
+    # 注意：必须在路由注册之前挂载，且挂载在最后——前面挂的 /firmware、/emos、
+    # /wechat_files、/picture_book_images 等业务静态路径优先级更高，
+    # 前端只兜底根路径及未匹配的静态资源。
     web_dist_dir = Path(__file__).parent.parent / "web_dist"
     if web_dist_dir.exists():
         app.mount("/", StaticFiles(directory=str(web_dist_dir), html=True), name="web-dist")
@@ -198,7 +213,10 @@ async def lifespan(app: FastAPI):
         # 启动时初始化 Skill 系统
         try:
             from src.use_cases import skill_system
-            import os
+            # 注：os 已在模块顶部全局导入（第 20 行），此处不再局部 import，
+            # 否则 Python 会将 os 视为 lifespan 局部变量，导致此前引用 os 的
+            # 代码（如 /wechat_files、/picture_book_images 静态挂载）触发
+            # UnboundLocalError。
             skills_dir = os.path.join(os.path.dirname(__file__), "..", "skills")
             data_dir = os.path.join(os.path.dirname(__file__), "..", "data")
             skill_system.init(skills_dir, data_dir=data_dir)
@@ -275,10 +293,24 @@ async def lifespan(app: FastAPI):
         bind_mgr = get_wechat_binding_manager()
         app.state.wechat_binding_manager = bind_mgr
 
-        # 注册消息/图片回调（由 wechat_bot 插件提供，共用逻辑，无论是否启用）
-        from src.plugins.wechat_bot.handler import on_wechat_message, on_wechat_image
+        # 注册消息/图片/文件回调（由 wechat_bot 插件提供，共用逻辑，无论是否启用）
+        from src.plugins.wechat_bot.handler import on_wechat_message, on_wechat_image, on_wechat_file
         bot.on_message = on_wechat_message
-        bot.on_attachment = on_wechat_image
+
+        # on_attachment 统一入口：按 payload.type 分发到图片或文件处理
+        async def _on_wechat_attachment(bot_inst, chat_id, sender_id, message_id, payload):
+            ptype = (payload or {}).get("type", "")
+            if ptype == "image":
+                await on_wechat_image(bot_inst, chat_id, sender_id, message_id, payload)
+            elif ptype == "file":
+                await on_wechat_file(bot_inst, chat_id, sender_id, message_id, payload)
+            else:
+                logger.debug(f"[WeChat] 未知附件类型: {ptype}")
+        bot.on_attachment = _on_wechat_attachment
+
+        # 说明：/wechat_files 与 /picture_book_images 的静态挂载已在上方
+        # （根路径 web-dist 挂载之前）统一注册，此处不再重复挂载，
+        # 避免 Starlette 重复注册同名路由。
 
         # 自动启动轮询（get_or_create_bot 构造时已从 .env/持久化文件加载 token：
         # 有 token 则 configured=True，无 token 需扫码登录）
@@ -395,6 +427,16 @@ async def lifespan(app: FastAPI):
                 logger.info("[Shutdown] Shared tool manager closed")
         except Exception as e:
             logger.error(f"[Shutdown] Error closing shared tool manager: {e}")
+
+    # 关掉插件沙箱子进程。不主动关的话：父进程先退，子进程 stdout 管道 EOF
+    # 会被 supervisor 判成"子进程异常退出（code=-9）"并触发自动重启，日志里
+    # 那串 [插件沙箱] ptwot4k 子进程异常退出 就是这么来的，和业务无关。
+    try:
+        from src.infrastructure.plugin_host.supervisor import get_plugin_supervisor
+        await get_plugin_supervisor().shutdown()
+        logger.info("[Shutdown] Plugin sandboxes closed")
+    except Exception as e:
+        logger.error(f"[Shutdown] Error closing plugin sandboxes: {e}")
 
     # 关闭并发控制模块（线程池，最后关）
     shutdown()

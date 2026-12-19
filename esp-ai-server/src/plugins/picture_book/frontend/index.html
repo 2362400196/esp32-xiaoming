@@ -1,0 +1,1087 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>绘本工坊</title>
+<style>
+/* 主题 token 由服务端统一注入（/api/v1/plugins/theme.css），这里只写本页结构。
+   页面在 iframe 里跑，拿不到主站样式，所以宁可少写颜色、多写布局。 */
+* { box-sizing: border-box; }
+body {
+  margin: 0; padding: 0;
+  background: var(--bg, #e9f0f4);
+  color: var(--text-main, #12212e);
+  font-family: 'PingFang SC', 'HarmonyOS Sans SC', 'Microsoft YaHei', system-ui, sans-serif;
+  min-height: 100vh;
+}
+.container { max-width: 880px; margin: 0 auto; padding: 22px 16px 48px; }
+
+/* header */
+.header { margin-bottom: 18px; }
+.header h1 { font-size: 21px; font-weight: 800; margin: 0 0 6px; display: flex; align-items: center; gap: 10px; }
+.header h1 small { font-size: 11px; font-weight: 600; color: var(--text-light, #8fa0ad); background: rgba(0,0,0,.05); padding: 2px 8px; border-radius: 99px; }
+.header p { font-size: 13px; color: var(--text-sub, #5b6b78); margin: 0; line-height: 1.6; }
+
+/* device bar */
+.device-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  margin-bottom: 16px; padding: 11px 16px;
+  background: var(--glass, linear-gradient(155deg, rgba(255,255,255,.72), rgba(255,255,255,.38)));
+  border: 1px solid var(--glass-border, rgba(255,255,255,.72));
+  border-radius: var(--radius-sm, 12px); font-size: 13px;
+  backdrop-filter: blur(14px) saturate(160%);
+  box-shadow: var(--shadow, 0 2px 10px rgba(23,52,74,.06));
+}
+.device-bar .label { color: var(--text-sub, #5b6b78); }
+.device-bar .name { font-weight: 600; }
+.device-bar .warn { color: var(--danger, #ef4444); font-weight: 600; font-size: 12px; }
+
+/* card */
+.card {
+  background: var(--glass, linear-gradient(155deg, rgba(255,255,255,.72), rgba(255,255,255,.38)));
+  border: 1px solid var(--glass-border, rgba(255,255,255,.72));
+  border-radius: var(--radius, 18px);
+  padding: 20px; margin-bottom: 14px;
+  backdrop-filter: blur(14px) saturate(160%);
+  box-shadow: var(--shadow, 0 2px 10px rgba(23,52,74,.06));
+}
+.card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+.card-title { font-size: 15px; font-weight: 700; margin: 0; display: flex; align-items: center; gap: 8px; }
+.card-title .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--mint, #10b981); }
+.card-sub { font-size: 12px; color: var(--text-sub, #5b6b78); margin: -8px 0 14px; line-height: 1.6; }
+
+/* badge */
+.badge { font-size: 11px; padding: 3px 9px; border-radius: 99px; font-weight: 600; white-space: nowrap; }
+.badge-on { background: var(--mint-soft, rgba(16,185,129,.12)); color: var(--mint-deep, #059669); }
+.badge-off { background: var(--danger-soft, rgba(239,68,68,.1)); color: var(--danger, #ef4444); }
+.badge-mute { background: rgba(0,0,0,.05); color: var(--text-sub, #5b6b78); }
+
+/* form */
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+@media (max-width: 620px) { .grid2 { grid-template-columns: 1fr; } }
+.field { margin-bottom: 12px; }
+.field:last-child { margin-bottom: 0; }
+.field label { display: block; font-size: 12px; font-weight: 600; color: var(--text-sub, #5b6b78); margin-bottom: 5px; }
+.field .help { font-size: 11px; color: var(--text-light, #8fa0ad); margin-top: 5px; line-height: 1.5; }
+input, select {
+  width: 100%; padding: 9px 12px; font-size: 13px;
+  border: 1px solid var(--border, rgba(0,0,0,.08)); border-radius: 10px;
+  background: rgba(255,255,255,.85); color: var(--text-main, #12212e);
+  outline: none; font-family: inherit; transition: border-color .2s, box-shadow .2s;
+}
+input:focus, select:focus { border-color: var(--mint, #10b981); box-shadow: 0 0 0 3px var(--mint-soft, rgba(16,185,129,.12)); }
+input::placeholder { color: var(--text-light, #8fa0ad); }
+.pw-wrap { position: relative; }
+.pw-wrap input { padding-right: 52px; }
+.pw-toggle {
+  position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
+  border: none; background: transparent; color: var(--text-sub, #5b6b78);
+  font-size: 11px; cursor: pointer; padding: 4px 8px; border-radius: 8px;
+}
+.pw-toggle:hover { background: var(--mint-soft, rgba(16,185,129,.12)); }
+
+/* 模型快捷选择 */
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.chip {
+  font-size: 11px; padding: 5px 10px; border-radius: 99px; cursor: pointer;
+  border: 1px solid var(--border, rgba(0,0,0,.08)); background: rgba(255,255,255,.7);
+  color: var(--text-sub, #5b6b78); transition: all .2s;
+}
+.chip:hover { border-color: var(--mint-border, rgba(16,185,129,.35)); color: var(--mint-deep, #059669); }
+
+/* button */
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  padding: 9px 18px; font-size: 13px; font-weight: 600; border: none;
+  border-radius: 10px; cursor: pointer; transition: all .22s; font-family: inherit;
+}
+.btn-primary { background: var(--mint, #10b981); color: #fff; box-shadow: 0 4px 14px rgba(16,185,129,.24); }
+.btn-primary:hover { background: var(--mint-deep, #059669); transform: translateY(-1px); }
+.btn-ghost { background: rgba(0,0,0,.04); color: var(--text-main, #12212e); }
+.btn-ghost:hover { background: var(--mint-soft, rgba(16,185,129,.12)); }
+.btn:disabled { opacity: .55; cursor: not-allowed; transform: none; box-shadow: none; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; align-items: center; }
+.actions .spacer { flex: 1; }
+
+/* 试画结果 */
+.preview {
+  display: flex; gap: 16px; align-items: flex-start; margin-top: 14px;
+  padding-top: 14px; border-top: 1px dashed var(--border, rgba(0,0,0,.08));
+}
+.preview .thumb {
+  width: 168px; height: 168px; flex-shrink: 0; border-radius: 14px; overflow: hidden;
+  background: rgba(0,0,0,.04); display: flex; align-items: center; justify-content: center;
+  border: 1px solid var(--border, rgba(0,0,0,.06));
+}
+.preview .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.preview .thumb .ph { font-size: 11px; color: var(--text-light, #8fa0ad); text-align: center; padding: 10px; line-height: 1.6; }
+.preview .meta { flex: 1; min-width: 0; font-size: 12px; line-height: 1.9; color: var(--text-sub, #5b6b78); }
+.preview .meta .k { color: var(--text-light, #8fa0ad); }
+.preview .meta .v { color: var(--text-main, #12212e); font-weight: 600; word-break: break-all; }
+.preview .meta .err { color: var(--danger, #ef4444); word-break: break-all; font-weight: 500; }
+.preview .meta .ok { color: var(--mint-deep, #059669); font-weight: 600; }
+
+/* 试编故事 */
+.story-box { margin-top: 12px; font-size: 13px; line-height: 1.8; }
+.story-box .st-title { font-weight: 700; margin-bottom: 6px; }
+.story-box .st-page { padding: 8px 12px; background: rgba(255,255,255,.6); border-radius: 10px; margin-bottom: 6px; }
+.story-box .st-page .no { color: var(--mint-deep, #059669); font-weight: 700; font-size: 11px; margin-right: 6px; }
+
+/* 用法说明 */
+.tips { list-style: none; margin: 0; padding: 0; font-size: 13px; line-height: 1.9; color: var(--text-sub, #5b6b78); }
+.tips li { padding-left: 20px; position: relative; }
+.tips li::before { content: '·'; position: absolute; left: 6px; color: var(--mint, #10b981); font-weight: 800; }
+.tips .kbd { display: inline-block; padding: 1px 7px; border-radius: 6px; background: rgba(0,0,0,.06); font-size: 11px; color: var(--text-main, #12212e); }
+
+/* 绘本库 */
+.book-list { display: flex; flex-direction: column; gap: 8px; }
+.book-item {
+  display: flex; align-items: center; gap: 10px;
+  padding: 10px 12px; border-radius: var(--radius-sm, 12px);
+  background: rgba(255,255,255,.62); border: 1px solid rgba(0,0,0,.05);
+  font-size: 13px;
+}
+.book-item .bi-main { flex: 1; min-width: 0; }
+.book-item .bi-title { font-weight: 700; color: var(--text-main, #12212e); }
+.book-item .bi-meta { font-size: 11px; color: var(--text-sub, #5b6b78); margin-top: 3px; }
+.book-item .btn { padding: 5px 12px; font-size: 12px; }
+.book-empty { font-size: 12px; color: var(--text-sub, #5b6b78); }
+
+.up-page {
+  display: flex; gap: 10px; align-items: flex-start; margin-top: 10px;
+  padding: 10px; border-radius: var(--radius-sm, 12px);
+  background: rgba(255,255,255,.55); border: 1px solid rgba(0,0,0,.05);
+}
+.up-page .up-idx { font-size: 11px; font-weight: 700; color: var(--mint-deep, #059669); padding-top: 6px; width: 34px; }
+.up-page .up-body { flex: 1; min-width: 0; }
+.up-page .up-ops { display: flex; flex-direction: column; gap: 4px; }
+.up-page .up-ops button {
+  width: 24px; height: 22px; line-height: 1; padding: 0; font-size: 11px;
+  border-radius: 6px; border: 1px solid rgba(0,0,0,.08); background: #fff;
+  color: var(--text-sub, #5b6b78); cursor: pointer;
+}
+.up-page .up-ops button:disabled { opacity: .35; cursor: default; }
+.up-page .up-ops button:not(:disabled):hover { color: var(--mint-deep, #059669); border-color: var(--mint, #10b981); }
+.up-page .up-file-name { font-size: 11px; color: var(--text-sub, #5b6b78); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 拖拽上传 */
+.drop-zone {
+  margin-top: 10px; padding: 18px 14px; text-align: center; cursor: pointer;
+  border: 2px dashed rgba(16,185,129,.35); border-radius: var(--radius-sm, 12px);
+  background: rgba(16,185,129,.05); transition: background .18s ease, border-color .18s ease, transform .18s ease;
+}
+.drop-zone:hover { border-color: var(--mint, #10b981); background: rgba(16,185,129,.09); }
+.drop-zone .dz-icon { font-size: 22px; line-height: 1.2; opacity: .85; }
+.drop-zone .dz-text { font-size: 13px; font-weight: 600; color: var(--text-main, #12212e); margin-top: 4px; }
+.drop-zone .dz-sub { font-size: 11px; color: var(--text-sub, #5b6b78); margin-top: 3px; }
+.drop-zone.dz-over {
+  border-color: var(--mint-deep, #059669); background: rgba(16,185,129,.16);
+  transform: scale(1.01);
+}
+.drop-zone.dz-over .dz-text::after { content: '（松手就加进来）'; color: var(--mint-deep, #059669); }
+.up-page textarea {
+  width: 100%; min-height: 56px; resize: vertical; font: inherit; font-size: 13px;
+  padding: 8px 10px; border-radius: 10px; border: 1px solid rgba(0,0,0,.1);
+  background: #fff; color: var(--text-main, #12212e);
+}
+.up-page .up-row { display: flex; gap: 8px; align-items: center; margin-top: 6px; }
+.up-page .up-thumb {
+  width: 44px; height: 44px; border-radius: 8px; object-fit: cover;
+  background: rgba(0,0,0,.05); display: none;
+}
+.up-page input[type=file] { font-size: 11px; flex: 1; min-width: 0; }
+
+/* 绘本库弹窗：入口在卡片上，列表和上传都收进弹窗的两个 tab 里 */
+.modal-mask {
+  position: fixed; inset: 0; z-index: 1500; display: none;
+  align-items: center; justify-content: center; padding: 18px;
+  background: rgba(18,33,46,.34); backdrop-filter: blur(3px);
+}
+.modal-mask.show { display: flex; }
+.modal {
+  width: 100%; max-width: 680px; max-height: 86vh;
+  display: flex; flex-direction: column;
+  background: var(--surface, #fff);
+  border: 1px solid var(--glass-border, rgba(255,255,255,.9));
+  border-radius: var(--radius, 18px);
+  box-shadow: var(--shadow-lg, 0 10px 32px rgba(23,52,74,.16));
+  overflow: hidden; animation: modalIn .2s ease;
+}
+@keyframes modalIn { from { opacity: 0; transform: translateY(10px) scale(.99); } to { opacity: 1; transform: none; } }
+.modal-head { display: flex; align-items: center; justify-content: space-between; padding: 16px 18px 10px; }
+.modal-title { font-size: 15px; font-weight: 800; margin: 0; display: flex; align-items: center; gap: 8px; }
+.modal-title .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--mint, #10b981); }
+.modal-close {
+  border: none; background: rgba(0,0,0,.05); width: 28px; height: 28px;
+  border-radius: 9px; cursor: pointer; font-size: 13px; line-height: 1;
+  color: var(--text-sub, #5b6b78); font-family: inherit;
+}
+.modal-close:hover { background: var(--danger-soft, rgba(239,68,68,.12)); color: var(--danger, #ef4444); }
+.tabs { display: flex; gap: 4px; padding: 0 18px; border-bottom: 1px solid rgba(0,0,0,.07); }
+.tab {
+  padding: 9px 14px; font-size: 13px; font-weight: 600; font-family: inherit;
+  border: none; background: transparent; cursor: pointer; margin-bottom: -1px;
+  color: var(--text-sub, #5b6b78); border-bottom: 2px solid transparent;
+}
+.tab:hover { color: var(--mint-deep, #059669); }
+.tab.active { color: var(--mint-deep, #059669); border-bottom-color: var(--mint, #10b981); }
+.modal-body { padding: 14px 18px 20px; overflow-y: auto; }
+.pane { display: none; }
+.pane.active { display: block; }
+
+/* toast */
+.toast {
+  position: fixed; bottom: 26px; left: 50%; transform: translateX(-50%);
+  padding: 10px 24px; font-size: 13px; font-weight: 500; z-index: 2000;
+  background: var(--glass, rgba(255,255,255,.9)); border: 1px solid var(--glass-border, #fff);
+  border-radius: var(--radius-sm, 12px); box-shadow: var(--shadow-lg, 0 10px 32px rgba(23,52,74,.1));
+  animation: toastIn .28s ease;
+}
+@keyframes toastIn { from { opacity: 0; transform: translateX(-50%) translateY(14px); } to { opacity: 1; transform: translateX(-50%); } }
+
+/* spinner */
+.spin {
+  width: 14px; height: 14px; border: 2px solid rgba(255,255,255,.4);
+  border-top-color: #fff; border-radius: 50%; animation: sp .7s linear infinite;
+}
+.spin.dark { border-color: var(--mint-soft, rgba(16,185,129,.2)); border-top-color: var(--mint-deep, #059669); }
+@keyframes sp { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<div class="container">
+  <div class="header">
+    <h1>绘本工坊 <small>picture_book</small></h1>
+    <p>配好生图模型后，对设备说「讲个故事」，它会现场编故事、逐页画插画，做好直接播放。</p>
+  </div>
+
+  <div class="device-bar">
+    <span class="label">当前设备：<span class="name" id="deviceName">未选择</span></span>
+    <span class="warn" id="deviceWarn" style="display:none">请先在顶部选择设备</span>
+  </div>
+
+  <!-- 生图模型 -->
+  <div class="card">
+    <div class="card-head">
+      <h2 class="card-title"><span class="dot"></span>生图模型</h2>
+      <span class="badge" id="imgStatus">未配置</span>
+    </div>
+    <p class="card-sub">绘本每一页的插画都由这个模型绘制。支持所有 OpenAI 兼容的 /images/generations 接口。</p>
+
+    <div class="field">
+      <label>API Key</label>
+      <div class="pw-wrap">
+        <input id="imgKey" type="password" placeholder="sk-… / 通义万相 DashScope Key" autocomplete="off" />
+        <button class="pw-toggle" type="button" onclick="togglePw('imgKey', this)">显示</button>
+      </div>
+      <div class="help">只保存在本设备配置里，不会回传明文到页面。</div>
+    </div>
+
+    <div class="field">
+      <label>接口地址</label>
+      <input id="imgUrl" placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1" autocomplete="off" />
+    </div>
+
+    <div class="grid2">
+      <div class="field">
+        <label>模型</label>
+        <input id="imgModel" placeholder="wan2.2-t2i-flash" autocomplete="off" />
+      </div>
+      <div class="field">
+        <label>插画尺寸</label>
+        <select id="imgSize">
+          <option value="1024x1024">1024×1024（推荐）</option>
+          <option value="1280x1280">1280×1280（高清，较慢）</option>
+        </select>
+      </div>
+    </div>
+    <div class="chips" id="modelChips"></div>
+
+    <div class="actions">
+      <button class="btn btn-primary" id="btnSaveImg" onclick="saveAll()">保存配置</button>
+      <button class="btn btn-ghost" id="btnTestImg" onclick="testImage()">试画一张</button>
+      <span class="spacer"></span>
+      <span class="badge badge-mute" id="imgHint"></span>
+    </div>
+
+    <div class="preview">
+      <div class="thumb" id="imgThumb"><div class="ph">试画结果会显示在这里</div></div>
+      <div class="meta" id="imgMeta">
+        <div class="k">点「试画一张」，用当前这组配置画一张示例插画，几秒就能知道 Key 和模型对不对。</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 故事大模型 -->
+  <div class="card">
+    <div class="card-head">
+      <h2 class="card-title"><span class="dot" style="background:var(--text-light,#8fa0ad)"></span>故事大模型 <span class="badge badge-mute">可选</span></h2>
+      <span class="badge" id="llmStatus">复用设备对话模型</span>
+    </div>
+    <p class="card-sub">不填就用设备当前对话的大模型来编故事。想让绘本用单独的模型（比如更便宜的、更会写童话的），把下面三项填齐即可。</p>
+
+    <div class="field">
+      <label>API Key</label>
+      <div class="pw-wrap">
+        <input id="llmKey" type="password" placeholder="留空则复用设备对话模型" autocomplete="off" />
+        <button class="pw-toggle" type="button" onclick="togglePw('llmKey', this)">显示</button>
+      </div>
+    </div>
+
+    <div class="field">
+      <label>接口地址</label>
+      <input id="llmUrl" placeholder="https://api.deepseek.com/v1" autocomplete="off" />
+    </div>
+
+    <div class="field">
+      <label>模型</label>
+      <input id="llmModel" placeholder="deepseek-chat / doubao-seed-2-1-lite-260915" autocomplete="off" />
+      <div class="help">Key、地址、模型三项都填了才会启用；缺一项就回退设备对话模型。</div>
+    </div>
+
+    <div class="actions">
+      <button class="btn btn-ghost" id="btnTestStory" onclick="testStory()">试编一段</button>
+    </div>
+    <div class="story-box" id="storyBox" style="display:none"></div>
+  </div>
+
+  <!-- 我的绘本库：入口，列表和上传都收进弹窗 -->
+  <div class="card" id="bookCard">
+    <div class="card-head">
+      <h2 class="card-title"><span class="dot" style="background:var(--accent,#22c55e)"></span>我的绘本库</h2>
+      <span class="badge badge-mute" id="bookCount">—</span>
+    </div>
+    <p class="card-sub">设备 SD 卡 <code>/sdcard/books</code> 里的绘本，最多保留最近 4 本（老的自动清掉）。播放、循环播放、删除，以及上传自己做的绘本，都在弹窗里。</p>
+    <div class="actions" style="margin-top:0">
+      <button class="btn btn-primary" type="button" onclick="openLibrary('list')">打开绘本库</button>
+      <button class="btn btn-ghost" type="button" onclick="openLibrary('upload')">上传自制绘本</button>
+    </div>
+  </div>
+
+  <!-- 绘本库弹窗 -->
+  <div class="modal-mask" id="bookModal">
+    <div class="modal" role="dialog" aria-modal="true" aria-label="我的绘本库">
+      <div class="modal-head">
+        <h3 class="modal-title"><span class="dot"></span>我的绘本库</h3>
+        <button class="modal-close" type="button" onclick="closeLibrary()" title="关闭">✕</button>
+      </div>
+      <div class="tabs">
+        <button class="tab active" type="button" data-tab="list" onclick="switchTab('list')">我的绘本库</button>
+        <button class="tab" type="button" data-tab="upload" onclick="switchTab('upload')">上传自制绘本</button>
+      </div>
+      <div class="modal-body">
+        <div class="pane active" id="paneList">
+          <div class="card-head" style="margin-bottom:10px">
+            <span class="k">点「循环」会按这个顺序一本接一本放，最后一本之后回到开头。</span>
+            <button class="btn btn-ghost" type="button" id="btnRefreshBooks" onclick="refreshBooks(true)">刷新</button>
+          </div>
+          <div id="bookList" class="book-list"><div class="k">加载中…</div></div>
+        </div>
+
+        <div class="pane" id="paneUpload">
+          <div class="field">
+            <label>绘本名字</label>
+            <input id="upTitle" placeholder="例如：小兔子的雨天" maxlength="40" />
+          </div>
+          <div class="drop-zone" id="dropZone">
+            <div class="dz-icon">🖼</div>
+            <div class="dz-text">把绘本图片拖进来（可一次拖多张，按顺序变成一页页）</div>
+            <div class="dz-sub">也可以点这里选图片</div>
+            <input id="filePicker" type="file" accept="image/*" multiple hidden />
+          </div>
+          <div id="upPages"></div>
+          <div class="actions">
+            <button class="btn btn-ghost" type="button" onclick="addUploadPage()">+ 加一页</button>
+            <button class="btn btn-primary" type="button" id="btnUpload" onclick="uploadBook()">上传到设备</button>
+          </div>
+          <div class="help">
+            每一页可以只填文字（纯文字页）或配一张图；图片会自动压到 240×240 再存进设备，省内存。
+            拖进来的图会用文件名顺序成页，用每页右侧的 ↑ ↓ 调顺序、✕ 删掉。
+            上传后能在「我的绘本库」里直接播放，也能被语音「讲绘本」找出来。
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 用法 -->
+  <div class="card">
+    <div class="card-head">
+      <h2 class="card-title"><span class="dot" style="background:var(--text-light,#8fa0ad)"></span>怎么用</h2>
+    </div>
+    <ul class="tips">
+      <li>对设备说「讲个睡前故事」「给我讲个小熊的故事」，它就会先找设备里已有的绘本直接播，找不到才现场生成。</li>
+      <li>想听全新的就说「重新给我生成一个小熊的绘本」「换一个」。</li>
+      <li>生成要几十秒（每页都要画），期间设备会先说一句「好，我这就给你编一本绘本」。</li>
+      <li>播放时念完这一页才翻页（按真实播放完成，不会声画不同步）；想快进按 <span class="kbd">A</span> 键，不想听了按 <span class="kbd">B</span> 键。</li>
+      <li>说「循环播放绘本」或点列表里的「循环」，会按列表顺序一本接一本，最后一本之后回到开头；说「不听了」随时停。</li>
+      <li>最后一页读完会明确说「读完啦」，不会再让用户猜是不是中断了。</li>
+      <li>说「不听了」「关掉故事」可以让它停下、回到桌面。</li>
+      <li>自己做的绘本点「上传自制绘本」：把图片直接拖进窗口，一页一张，再补上每页文字即可。</li>
+      <li>插画没出来时，回来这里点「试画一张」，错误信息会直接显示在上面。</li>
+    </ul>
+  </div>
+</div>
+
+<script>
+// ===== 状态 =====
+let currentDevice = null;
+let limits = null;
+let models = [];
+const MASK = '••••••••';
+
+function deviceId() {
+  return currentDevice?.device_id || currentDevice?.id || currentDevice?.mac || '';
+}
+
+// ===== postMessage SDK（主站 iframe 代理，自动带 JWT）=====
+// 超时与主站代理一致：绘本工坊的 exec 调用（试画/试编）是长任务，放宽到 120 秒
+// 以上（主站 120 秒先返回，这里留 5 秒余量）；其余短请求 10 秒即可。
+function sdkApi(path, method = 'GET', body = null, timeoutMs = null) {
+  if (timeoutMs == null) {
+    timeoutMs = path.includes('/plugins/picture_book/exec') ? 125000 : 10000
+  }
+  return new Promise((resolve, reject) => {
+    const id = Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+    const handler = function (e) {
+      try {
+        const msg = typeof e.data === 'object' ? e.data : JSON.parse(e.data);
+        if (msg.type === 'apiResult' && msg.id === id) {
+          window.removeEventListener('message', handler);
+          if (msg.error) reject(new Error(msg.error));
+          else resolve(msg.data);
+        }
+      } catch {}
+    };
+    window.addEventListener('message', handler);
+    window.parent.postMessage({ type: 'api', id, path, method, body }, '*');
+    setTimeout(() => { window.removeEventListener('message', handler); reject(new Error('请求超时')); }, timeoutMs);
+  }).finally(() => {});
+}
+
+// 试画要几十秒，走插件 exec 桥的长超时分支（主站代理按路径放宽到 120 秒）：
+async function exec(method, args = {}) {
+  const res = await sdkApi('/api/v1/plugins/picture_book/exec', 'POST', { method, args });
+  if (!res) throw new Error('无响应');
+  if (res.code !== 0) throw new Error(res.message || '调用失败');
+  return res.data;
+}
+
+// ===== 工具 =====
+function toast(msg, ms = 2400) {
+  const old = document.querySelector('.toast');
+  if (old) old.remove();
+  const el = document.createElement('div');
+  el.className = 'toast';
+  el.textContent = msg;
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), ms);
+}
+function esc(s) {
+  const d = document.createElement('div');
+  d.textContent = s == null ? '' : String(s);
+  return d.innerHTML;
+}
+function togglePw(id, btn) {
+  const el = document.getElementById(id);
+  const isPw = el.type === 'password';
+  el.type = isPw ? 'text' : 'password';
+  btn.textContent = isPw ? '隐藏' : '显示';
+}
+function setBadge(el, text, kind) {
+  el.textContent = text;
+  el.className = 'badge ' + (kind || 'badge-mute');
+}
+function loading(btn, on, label) {
+  if (on) {
+    btn.dataset.label = btn.innerHTML;
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spin"></span>' + (label || '处理中…');
+  } else {
+    btn.disabled = false;
+    btn.innerHTML = btn.dataset.label || btn.innerHTML;
+  }
+}
+
+// ===== 表单读写 =====
+function readForm() {
+  return {
+    image_api_key: document.getElementById('imgKey').value.trim(),
+    image_base_url: document.getElementById('imgUrl').value.trim(),
+    image_model: document.getElementById('imgModel').value.trim(),
+    image_size: document.getElementById('imgSize').value,
+    llm_api_key: document.getElementById('llmKey').value.trim(),
+    llm_base_url: document.getElementById('llmUrl').value.trim(),
+    llm_model: document.getElementById('llmModel').value.trim(),
+  };
+}
+
+function fillForm(cfg) {
+  document.getElementById('imgKey').value = cfg.image_api_key_set ? MASK : '';
+  document.getElementById('imgUrl').value = cfg.image_base_url || '';
+  document.getElementById('imgModel').value = cfg.image_model || '';
+  document.getElementById('imgSize').value = cfg.image_size || '1024x1024';
+  document.getElementById('llmKey').value = cfg.llm_api_key_set ? MASK : '';
+  document.getElementById('llmUrl').value = cfg.llm_base_url || '';
+  document.getElementById('llmModel').value = cfg.llm_model || '';
+  refreshBadges(cfg);
+}
+
+function refreshBadges(cfg) {
+  const imgOk = cfg.image_api_key_set && cfg.image_model;
+  setBadge(document.getElementById('imgStatus'),
+    imgOk ? '已配置' : (cfg.image_api_key_set || cfg.image_model ? '未填写完整' : '未配置'),
+    imgOk ? 'badge-on' : 'badge-off');
+
+  const eff = cfg._effective || {};
+  const hint = document.getElementById('imgHint');
+  if (imgOk) {
+    hint.textContent = '绘本插画由这里配置的模型绘制';
+  } else if (eff.env_key || eff.env_model) {
+    hint.textContent = '将回退服务端 IMAGE_* 环境变量';
+  } else if (eff.fallback_device_llm) {
+    hint.textContent = '将回退设备对话模型凭据（可能不支持生图）';
+  } else {
+    hint.textContent = '未配置时绘本只有文字';
+  }
+
+  const llmOk = cfg.llm_api_key_set && cfg.llm_base_url && cfg.llm_model;
+  setBadge(document.getElementById('llmStatus'),
+    llmOk ? '独立故事模型' : '复用设备对话模型',
+    llmOk ? 'badge-on' : 'badge-mute');
+}
+
+// ===== 加载 =====
+async function loadAll() {
+  const mac = deviceId();
+  document.getElementById('deviceWarn').style.display = mac ? 'none' : 'inline';
+  document.getElementById('deviceName').textContent =
+    currentDevice?.name || mac || '未选择';
+  if (!mac) return;
+
+  try {
+    const [cfg, lim, ms] = await Promise.all([
+      exec('get_config', { mac }),
+      limits ? Promise.resolve(limits) : exec('get_limits'),
+      models.length ? Promise.resolve(models) : exec('list_image_models'),
+    ]);
+    limits = lim || limits;
+    models = ms || models;
+    fillForm(cfg || {});
+    renderSizeOptions();
+    renderModelChips();
+    renderPagesNote();
+    refreshBooks();
+  } catch (e) {
+    toast('加载配置失败：' + e.message);
+  }
+}
+
+function renderSizeOptions() {
+  if (!limits?.sizes) return;
+  const sel = document.getElementById('imgSize');
+  const cur = sel.value;
+  sel.innerHTML = limits.sizes.map(s =>
+    `<option value="${esc(s.value)}">${esc(s.label)}</option>`).join('');
+  sel.value = cur || '1024x1024';
+}
+
+function renderModelChips() {
+  const box = document.getElementById('modelChips');
+  if (!models.length) { box.innerHTML = ''; return; }
+  box.innerHTML = models.slice(0, 5).map((m, i) =>
+    `<span class="chip" data-i="${i}" title="${esc(m.note || '')}">${esc(m.label)}</span>`).join('');
+  box.querySelectorAll('.chip').forEach(el => {
+    el.onclick = () => {
+      const m = models[Number(el.dataset.i)];
+      document.getElementById('imgModel').value = m.model;
+      document.getElementById('imgUrl').value = m.base_url;
+      toast('已填入 ' + m.label + '，别忘了填 API Key');
+    };
+  });
+}
+
+function renderPagesNote() {
+  if (!limits) return;
+}
+
+// ===== 保存 =====
+async function saveAll() {
+  const mac = deviceId();
+  if (!mac) { toast('请先选择设备'); return; }
+  const btn = document.getElementById('btnSaveImg');
+  loading(btn, true, '保存中…');
+  try {
+    const cfg = await exec('save_config', { mac, config: readForm() });
+    fillForm(cfg || {});
+    toast('配置已保存，下一次绘本立即生效');
+  } catch (e) {
+    toast('保存失败：' + e.message);
+  }
+  loading(btn, false);
+}
+
+// ===== 试画 =====
+async function testImage() {
+  const mac = deviceId();
+  if (!mac) { toast('请先选择设备'); return; }
+  const btn = document.getElementById('btnTestImg');
+  const thumb = document.getElementById('imgThumb');
+  const meta = document.getElementById('imgMeta');
+  loading(btn, true, '画图中…');
+  thumb.innerHTML = '<div class="ph">正在画…<br>通常 3~15 秒</div>';
+  meta.innerHTML = '<div class="k">请求中，等模型出图…</div>';
+  const t0 = Date.now();
+  try {
+    const r = await exec('test_image', { mac, config: readForm() });
+    if (r.ok && r.url) {
+      thumb.innerHTML = `<img src="${esc(r.url)}" alt="试画结果" />`;
+      meta.innerHTML = `
+        <div class="ok">画好了</div>
+        <div><span class="k">模型</span> <span class="v">${esc(r.model || '(未配置)')}</span></div>
+        <div><span class="k">地址</span> <span class="v">${esc(r.base_url || '-')}</span></div>
+        <div><span class="k">尺寸</span> <span class="v">${esc(r.size || '-')}</span>
+             <span class="k">耗时</span> <span class="v">${r.elapsed}s</span></div>`;
+    } else {
+      thumb.innerHTML = '<div class="ph">没有出图</div>';
+      meta.innerHTML = `
+        <div class="err">失败：${esc(r.error || '未知错误')}</div>
+        <div><span class="k">模型</span> <span class="v">${esc(r.model || '(未配置)')}</span></div>
+        <div><span class="k">地址</span> <span class="v">${esc(r.base_url || '-')}</span></div>
+        <div class="k">常见原因：Key 无效 / 地址少了 /v1 / 模型名不支持 / 账户没余额。</div>`;
+    }
+  } catch (e) {
+    const secs = ((Date.now() - t0) / 1000).toFixed(0);
+    thumb.innerHTML = '<div class="ph">没有出图</div>';
+    meta.innerHTML = `<div class="err">调用失败（${secs}s）：${esc(e.message)}</div>
+      <div class="k">可能是模型出图时间偏长或接口超时，稍等片刻再点一次即可；若反复失败，检查 Key / 地址 / 模型是否匹配。</div>`;
+  }
+  loading(btn, false);
+}
+
+// ===== 试编故事 =====
+async function testStory() {
+  const mac = deviceId();
+  if (!mac) { toast('请先选择设备'); return; }
+  const btn = document.getElementById('btnTestStory');
+  const box = document.getElementById('storyBox');
+  loading(btn, true, '编写中…');
+  box.style.display = 'block';
+  box.innerHTML = '<div class="k">正在让模型写一个两页的小样…</div>';
+  try {
+    const r = await exec('test_story', { mac });
+    if (r.ok) {
+      box.innerHTML = `<div class="st-title">《${esc(r.title || '无标题')}》 <span class="k">${r.elapsed}s</span></div>`
+        + (r.pages || []).map((p, i) => `
+          <div class="st-page"><span class="no">第${i + 1}页</span>${esc(p.text || '')}
+            <div class="k" style="font-size:11px;margin-top:4px;">画面：${esc(p.scene || '-')}</div>
+          </div>`).join('');
+    } else {
+      box.innerHTML = `<div class="err" style="color:var(--danger,#ef4444)">模型没按格式返回：${esc(r.raw || '空内容')}</div>
+        <div class="k" style="margin-top:6px;">故事模型和对话模型共用时偶发空返回，可再点一次；连续失败就检查 Key / 模型名。</div>`;
+    }
+  } catch (e) {
+    box.innerHTML = `<div style="color:var(--danger,#ef4444)">调用失败：${esc(e.message)}</div>`;
+  }
+  loading(btn, false);
+}
+
+// ===== 我的绘本库 =====
+// 列表和上传都收在弹窗里：打开才去问设备要书单，关掉就把上传表单重置掉，
+// 下一次打开是一张干净的表单。
+function openLibrary(tab) {
+  document.getElementById('bookModal').classList.add('show');
+  switchTab(tab || 'list');
+  refreshBooks();
+}
+
+function closeLibrary() {
+  document.getElementById('bookModal').classList.remove('show');
+  resetUpload();
+  switchTab('list');
+}
+
+function switchTab(name) {
+  document.querySelectorAll('#bookModal .tab').forEach(t => {
+    t.classList.toggle('active', t.dataset.tab === name);
+  });
+  document.getElementById('paneList').classList.toggle('active', name === 'list');
+  document.getElementById('paneUpload').classList.toggle('active', name === 'upload');
+}
+
+// 关闭弹窗时清干净：书名、拖进来的页、拖拽高亮和"处理中"标记全都复位
+function resetUpload() {
+  document.getElementById('upTitle').value = '';
+  const wrap = document.getElementById('upPages');
+  wrap.innerHTML = '';
+  upPageSeq = 0;
+  dzDepth = 0;
+  dzBusy = false;
+  const zone = document.getElementById('dropZone');
+  if (zone) {
+    zone.classList.remove('dz-over');
+    zone.querySelector('.dz-text').textContent = DZ_TEXT;
+  }
+  document.getElementById('filePicker').value = '';
+  addUploadPage();
+}
+
+async function refreshBooks(manual = false) {
+  const mac = deviceId();
+  const box = document.getElementById('bookList');
+  if (!mac) { box.innerHTML = '<div class="book-empty">请先选择设备</div>'; return; }
+  if (manual) {
+    const btn = document.getElementById('btnRefreshBooks');
+    loading(btn, true, '刷新中…');
+    try { await doRefreshBooks(mac, box); } finally { loading(btn, false); }
+    return;
+  }
+  await doRefreshBooks(mac, box);
+}
+
+async function doRefreshBooks(mac, box) {
+  try {
+    const r = await exec('list_books', { mac });
+    if (!r.online) {
+      document.getElementById('bookCount').textContent = '—';
+      box.innerHTML = `<div class="book-empty">${esc(r.message || '设备不在线')}</div>`;
+      return;
+    }
+    const books = r.books || [];
+    document.getElementById('bookCount').textContent = books.length ? `${books.length} 本` : '空';
+    if (!books.length) {
+      box.innerHTML = '<div class="book-empty">还没有绘本。对设备说「讲个故事」，或切到「上传自制绘本」做一本。</div>';
+      return;
+    }
+    box.innerHTML = books.map(b => `
+      <div class="book-item">
+        <div class="bi-main">
+          <div class="bi-title">《${esc(b.title)}》</div>
+          <div class="bi-meta">
+            ${b.page_count ? b.page_count + ' 页 · ' : ''}
+            ${b.has_images ? '插画在设备上' : '无插画/旧格式'} ·
+            ${esc(b.created || b.slug)}
+          </div>
+        </div>
+        <button class="btn btn-ghost" data-slug="${esc(b.slug)}" data-act="play">播放</button>
+        <button class="btn btn-ghost" data-slug="${esc(b.slug)}" data-act="loop" title="从这本开始，按列表顺序一本接一本，最后一本之后回到开头">循环</button>
+        <button class="btn btn-ghost" data-slug="${esc(b.slug)}" data-act="del">删除</button>
+      </div>`).join('');
+    box.querySelectorAll('button[data-act]').forEach(btn => {
+      btn.onclick = () => {
+        const act = btn.dataset.act;
+        if (act === 'play') playBook(btn.dataset.slug, btn);
+        else if (act === 'loop') playBook(btn.dataset.slug, btn, true);
+        else deleteBook(btn.dataset.slug, btn);
+      };
+    });
+  } catch (e) {
+    box.innerHTML = `<div class="book-empty">读取失败：${esc(e.message)}</div>`;
+  }
+}
+
+async function playBook(slug, btn, loop = false) {
+  const mac = deviceId();
+  if (!mac) { toast('请先选择设备'); return; }
+  loading(btn, true, '下发…');
+  try {
+    const r = await exec('play_book', { mac, slug, loop });
+    toast(r.message || (r.ok ? '开始播放' : '播放失败'));
+  } catch (e) {
+    toast('播放失败：' + e.message);
+  }
+  loading(btn, false);
+}
+
+async function deleteBook(slug, btn) {
+  const mac = deviceId();
+  if (!mac) { toast('请先选择设备'); return; }
+  if (!confirm('删除这本绘本？设备 SD 卡上的脚本和插画都会清掉。')) return;
+  loading(btn, true, '删除…');
+  try {
+    const r = await exec('delete_book', { mac, slug });
+    toast(r.message || (r.ok ? '已删除' : '删除失败'));
+    await refreshBooks();
+  } catch (e) {
+    toast('删除失败：' + e.message);
+    loading(btn, false);
+  }
+}
+
+// 上传：每页「一张图 + 一段文字」。图片先在浏览器缩到 720px 再编码，
+// 免得手机照片原图（好几 MB）把 exec 请求撑爆。
+let upPageSeq = 0;
+function addUploadPage(text = '') {
+  const wrap = document.getElementById('upPages');
+  upPageSeq += 1;
+  const el = document.createElement('div');
+  el.className = 'up-page';
+  el.id = 'upp' + upPageSeq;
+  el.innerHTML = `
+    <div class="up-idx"></div>
+    <div class="up-body">
+      <textarea placeholder="这一页要念的话，例如：小兔子躲在树洞里，听着雨点打叶子。">${esc(text)}</textarea>
+      <div class="up-row">
+        <input type="file" accept="image/*" />
+        <img class="up-thumb" alt="" />
+        <span class="up-file-name"></span>
+      </div>
+    </div>
+    <div class="up-ops">
+      <button type="button" data-mv="up" title="上移一页">↑</button>
+      <button type="button" data-mv="down" title="下移一页">↓</button>
+      <button type="button" data-rm="1" title="移除这一页">✕</button>
+    </div>`;
+  const file = el.querySelector('input[type=file]');
+  file.onchange = () => {
+    const f = file.files && file.files[0];
+    if (!f) { clearPageImage(el); return; }
+    setPageImage(el, f);
+  };
+  el.querySelector('[data-rm]').onclick = () => { el.remove(); renumberUploadPages(); };
+  el.querySelectorAll('[data-mv]').forEach(btn => {
+    btn.onclick = () => {
+      const cur = btn.closest('.up-page');
+      const sib = btn.dataset.mv === 'up' ? cur.previousElementSibling
+                                          : cur.nextElementSibling;
+      if (!sib) return;
+      if (btn.dataset.mv === 'up') wrap.insertBefore(cur, sib);
+      else wrap.insertBefore(sib, cur);
+      renumberUploadPages();
+    };
+  });
+  wrap.appendChild(el);
+  renumberUploadPages();
+  return el;
+}
+
+function clearPageImage(el) {
+  const thumb = el.querySelector('.up-thumb');
+  thumb.style.display = 'none';
+  thumb.removeAttribute('src');
+  thumb.dataset.b64 = '';
+  el.querySelector('.up-file-name').textContent = '';
+}
+
+// 把一张本地图片塞进某一页（拖拽和点选共用）
+async function setPageImage(el, file) {
+  const thumb = el.querySelector('.up-thumb');
+  const nameEl = el.querySelector('.up-file-name');
+  thumb.style.display = 'none';
+  thumb.dataset.b64 = '';
+  nameEl.textContent = '处理中…';
+  try {
+    const b64 = await shrinkImage(file, 720);
+    thumb.dataset.b64 = b64;
+    thumb.src = b64;
+    thumb.style.display = 'block';
+    nameEl.textContent = file.name || '';
+  } catch (e) {
+    nameEl.textContent = '';
+    throw e;
+  }
+}
+
+function renumberUploadPages() {
+  const wrap = document.getElementById('upPages');
+  const items = Array.from(wrap.children);
+  items.forEach((el, i) => {
+    el.querySelector('.up-idx').textContent = '第' + (i + 1) + '页';
+    const ops = el.querySelectorAll('[data-mv]');
+    ops[0].disabled = i === 0;
+    ops[1].disabled = i === items.length - 1;
+  });
+}
+
+// ===== 拖拽上传 =====
+// 拖到上传面板任意位置都能收：dragenter/dragleave 会随着子元素反复触发，
+// 用计数器抵消，否则高亮会闪。
+const DZ_TEXT = '把绘本图片拖进来（可一次拖多张，按顺序变成一页页）';
+let dzDepth = 0;
+let dzBusy = false;
+
+async function addFilesAsPages(files) {
+  const imgs = files.filter(f => String(f.type || '').startsWith('image/'));
+  const skipped = files.length - imgs.length;
+  if (!imgs.length) {
+    if (skipped) toast('只支持图片文件（jpg / png / webp）');
+    return;
+  }
+  if (dzBusy) { toast('上一批还在处理，稍等一下'); return; }
+  dzBusy = true;
+  const zone = document.getElementById('dropZone');
+  const text = zone.querySelector('.dz-text');
+  let added = 0;
+  try {
+    // 按文件名自然顺序成页：IMG_2 排在 IMG_10 前面
+    const sorted = imgs.slice().sort((a, b) =>
+      a.name.localeCompare(b.name, 'zh-CN', { numeric: true }));
+    for (let i = 0; i < sorted.length; i++) {
+      const f = sorted[i];
+      text.textContent = `正在处理第 ${i + 1}/${sorted.length} 张…`;
+      const el = addUploadPage();
+      try {
+        await setPageImage(el, f);
+        added += 1;
+      } catch (e) {
+        el.remove();
+        renumberUploadPages();
+        toast(`「${f.name}」读不了：${e.message}`);
+      }
+    }
+  } finally {
+    text.textContent = DZ_TEXT;
+    dzBusy = false;
+  }
+  if (added) toast(`${added} 张图已加入，接着填每页文字就行`);
+  if (skipped) toast(`${skipped} 个非图片文件已忽略`);
+}
+
+function initDropZone() {
+  const zone = document.getElementById('dropZone');
+  const pane = document.getElementById('paneUpload');
+  const picker = document.getElementById('filePicker');
+  if (!zone || !pane) return;
+
+  zone.onclick = () => picker.click();
+  picker.onchange = () => {
+    const files = Array.from(picker.files || []);
+    picker.value = '';
+    if (files.length) addFilesAsPages(files);
+  };
+
+  const over = () => zone.classList.add('dz-over');
+  const out = () => zone.classList.remove('dz-over');
+
+  pane.addEventListener('dragenter', e => {
+    if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+    e.preventDefault();
+    dzDepth += 1;
+    over();
+  });
+  pane.addEventListener('dragover', e => {
+    if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+    over();
+  });
+  pane.addEventListener('dragleave', () => {
+    dzDepth = Math.max(0, dzDepth - 1);
+    if (!dzDepth) out();
+  });
+  pane.addEventListener('drop', e => {
+    if (!e.dataTransfer) return
+    e.preventDefault();
+    dzDepth = 0;
+    out();
+    const files = Array.from(e.dataTransfer.files || []);
+    if (!files.length) return;
+    addFilesAsPages(files);
+  });
+
+  // 拖到卡片外面：浏览器默认会直接打开图片，把当前页面顶掉，必须拦
+  ['dragover', 'drop'].forEach(t => {
+    document.addEventListener(t, e => {
+      if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) {
+        e.preventDefault();
+      }
+    });
+  });
+}
+
+function shrinkImage(file, maxSide) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    img.onload = () => {
+      const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+      const w = Math.max(1, Math.round(img.width * scale));
+      const h = Math.max(1, Math.round(img.height * scale));
+      const cv = document.createElement('canvas');
+      cv.width = w; cv.height = h;
+      cv.getContext('2d').drawImage(img, 0, 0, w, h);
+      URL.revokeObjectURL(url);
+      resolve(cv.toDataURL('image/jpeg', 0.86));
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('图片格式不支持')); };
+    img.src = url;
+  });
+}
+
+async function uploadBook() {
+  const mac = deviceId();
+  if (!mac) { toast('请先选择设备'); return; }
+  const title = document.getElementById('upTitle').value.trim();
+  const wrap = document.getElementById('upPages');
+  const pages = Array.from(wrap.children).map(el => ({
+    text: el.querySelector('textarea').value.trim(),
+    image: el.querySelector('.up-thumb').dataset.b64 || '',
+  })).filter(p => p.text || p.image);
+  if (!pages.length) { toast('至少写一页内容'); return; }
+  const btn = document.getElementById('btnUpload');
+  loading(btn, true, '上传中…');
+  try {
+    const r = await exec('upload_book', { mac, title, pages });
+    if (r.ok) {
+      toast(r.message || '上传成功');
+      // 上传完直接回书库看一眼，表单顺手清成空白页
+      document.getElementById('upTitle').value = '';
+      wrap.innerHTML = '';
+      upPageSeq = 0;
+      addUploadPage();
+      switchTab('list');
+      await refreshBooks();
+    } else {
+      toast('上传失败：' + (r.message || '未知错误'));
+    }
+  } catch (e) {
+    toast('上传失败：' + e.message);
+  }
+  loading(btn, false);
+}
+
+// ===== 与主站通信 =====
+window.addEventListener('message', function (e) {
+  try {
+    const msg = typeof e.data === 'object' ? e.data : JSON.parse(e.data);
+    if (msg.type === 'deviceChanged') {
+      const prev = deviceId();
+      currentDevice = msg.device || null;
+      const now = deviceId();
+      document.getElementById('deviceName').textContent =
+        currentDevice?.name || now || '未选择';
+      document.getElementById('deviceWarn').style.display = now ? 'none' : 'inline';
+      if (now && now !== prev) loadAll();
+    }
+  } catch {}
+});
+
+try { window.parent.postMessage({ type: 'ready' }, '*'); } catch (e) {}
+
+// 上传表单默认给一页，用户点「+ 加一页」或拖图继续加
+addUploadPage();
+initDropZone();
+
+// 弹窗：点遮罩或按 Esc 关闭（关闭即重置上传表单）
+document.getElementById('bookModal').addEventListener('click', e => {
+  if (e.target.id === 'bookModal') closeLibrary();
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape'
+      && document.getElementById('bookModal').classList.contains('show')) {
+    closeLibrary();
+  }
+});
+
+// 兼容直接打开（URL 带 device_id）
+const did = new URLSearchParams(window.location.search).get('device_id');
+if (did) {
+  currentDevice = { device_id: did };
+  document.getElementById('deviceName').textContent = did;
+  document.getElementById('deviceWarn').style.display = 'none';
+  loadAll();
+}
+</script>
+</body>
+</html>

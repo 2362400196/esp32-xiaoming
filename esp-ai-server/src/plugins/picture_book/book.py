@@ -79,21 +79,19 @@ def _story_prompt(topic: str, pages: int, age: int) -> str:
 
 
 def _art_prompt(scene: str, bg: str, index: int, total: int) -> str:
-    return f"""为儿童绘本的第 {index}/{total} 页画插画，只输出 SVG。
+    """为绘本第 index/total 页构造图像生成提示词。
 
-画面内容：{scene}
-背景色：{bg}
-
-硬性要求：
-1. 画布必须是 viewBox="0 0 100 100"，且没有任何 <style>、<defs>、<filter>、<image>、<text>。
-2. 只用这几种元素：<circle>、<rect>、<ellipse>、<line>、<polygon>、<path>。
-3. 用 hex 颜色（如 #FFD166）。背景用 {bg} 铺一个整屏 <rect>。
-4. 扁平风格：纯色块 + 粗描边（stroke-width 1.5~3），不要渐变、阴影、透明度堆叠。
-5. 元素总数控制在 6~12 个，构图要大：主体占画面一半以上，放在中间偏上。
-6. 底部约 25% 的高度是文字区，不要在那里放重要内容。
-7. 不要画任何文字。
-
-只输出 <svg ...>...</svg>，不要解释、不要 markdown 围栏。"""
+    从旧版"生成 SVG 矢量图"改为"生成图像的描述词"——交给图像生成模型
+    直接产出 JPEG，质量远高于 Lua 矢量手绘。
+    """
+    bg_hex = f"#{bg:06X}" if isinstance(bg, int) else (bg or "#101A2B")
+    return (
+        f"为儿童绘本的第 {index}/{total} 页画一幅插画。\n"
+        f"画面内容：{scene}\n"
+        f"背景色：{bg_hex}\n"
+        f"要求：扁平卡通风格，色彩明亮温暖，构图简洁，主体突出占画面一半以上，"
+        f"适合 3-8 岁儿童阅读，无文字、无暴力、无恐怖元素。"
+    )
 
 
 def _extract_json(text: str) -> dict | None:
@@ -185,48 +183,64 @@ def normalize_story(obj: dict, want_pages: int) -> dict:
     return {"title": title, "pages": pages, "want_pages": want_pages}
 
 
-def build_script(book: dict) -> str:
-    """把书稿拼成能直接在设备上跑的 Lua 脚本。"""
+def build_script(book: dict, server_base: str = "", slug: str = "") -> str:
+    """把书稿拼成能直接在设备上跑的 Lua 脚本。
+
+    server_base: 服务端基址（如 http://esp.zlovey.top），仅用于拼 HTTP 兜底
+    URL。正常情况下每页插画已经由插件以 base64 落到设备 SD
+    （page["image_data_path"]），播放时直接读本地文件——**播放期间不联网**。
+
+    为什么不用 HTTP 下载：设备每 show_image 一次就要新建一条 HTTPS 连接，
+    内部 RAM 只剩十几 KB 时 TLS 握手会越来越慢（串口实测第 3 页起卡、第 4 页
+    极慢），而且下载线程会跟 TTS 的 WS 抢 CPU/内存，声音跟着断。落盘 + 本地
+    解码后，翻页只花几十毫秒，和音频互不影响。
+    """
     pages_chunks = []
     for p in book["pages"]:
-        art = p.get("art") or []
-        art_lua = to_lua_table(art, indent="        ") if art else ""
+        img_url = p.get("image_url", "")
+        if img_url and not img_url.startswith("http"):
+            # 相对路径拼上服务端基址，设备才能下载
+            if server_base:
+                img_url = server_base.rstrip("/") + img_url
+        img_lua = _lua_str(img_url) if img_url else "''"
+        data_path = p.get("image_data_path", "") or ""
+        file_lua = _lua_str(data_path) if data_path else "''"
         pages_chunks.append(
             "    {\n"
             f"      text = {_lua_str(p['text'])},\n"
             f"      bg = 0x{p['bg']:06X},\n"
-            f"      art = {{\n{art_lua}\n      }},\n"
+            f"      image = {img_lua},   -- HTTP 兜底（本地文件读不到时才用）\n"
+            f"      file = {file_lua},   -- 设备 SD 上的 base64 data URL\n"
             "    },"
         )
 
     pages_lua = "\n".join(pages_chunks)
     title_lua = _lua_str(book["title"])
 
-    return _PLAYER_TEMPLATE.replace("__TITLE__", title_lua).replace(
-        "__PAGES__", pages_lua)
+    return (_PLAYER_TEMPLATE
+            .replace("__TITLE__", title_lua)
+            .replace("__SLUG__", slug or "book")
+            .replace("__PAGES__", pages_lua))
 
 
 # 播放器模板。__TITLE__ / __PAGES__ 由 build_script 替换。
-# 里面的每个坐标换算、扫描线填充的细节都在注释里说明了原因 —— 这段代码
-# 只在设备上跑，出问题时唯一的线索就是这些注释。
+# 从旧版"canvas 矢量手绘插画"改为"show_image 显示图片 + TTS 朗读"——
+# LLM 生图质量远高于用直线和圆拼的简笔画。
 _PLAYER_TEMPLATE = r'''-- 绘本《__TITLE__》
 -- 由 picture_book 插件生成；改这本书请重新生成，不要手改这个文件。
-local canvas = require("canvas")
+-- 注意：设备指令桥是 device 模块的 device.command(id, params)，
+-- ai 模块只有 tts/ask/call/listen，没有 command 方法（曾因此在第 71 行崩溃）。
 local keys   = require("keys")
 local delay  = require("delay")
 local ai     = require("ai")
+local device = require("device")
 local sound  = require("sound")
-local lvgl   = require("lvgl")
 
-local W = lvgl.disp_hor_res()
-local H = lvgl.disp_ver_res()
+-- storage 模块不一定存在（老固件）：没有它就退化成 HTTP 下载
+local has_storage, storage = pcall(require, "storage")
 
--- 版面分区：上方 78% 是插画，下方 22% 是文字栏。
--- 早先是"插画铺满全屏 + 半透明黑条压在底部"，问题很明显：插画的下半部
--- 永远被文字盖掉一块（任何把主体画在画面中下部的构图都会中招）。
--- 分成两个画布之后，插画区是完整可用的，文字也不再需要半透明遮罩。
-local ART_H = math.floor(H * 0.72)
-local TXT_H = H - ART_H
+local BOOK_DIR  = "/sdcard/books"
+local BOOK_SLUG = "__SLUG__"
 
 local BOOK = {
   title = __TITLE__,
@@ -235,187 +249,146 @@ __PAGES__
   },
 }
 
--- ─────────────── 坐标换算 ───────────────
--- 生成时坐标已归一化到 0~1000 的正方形网格（保持宽高比、短边居中）。这里按
--- 实际画布还原。y 用 ART_H 而不是 H：插画画布比屏幕矮，用 H 会把图画出界。
--- 240x180 的插画区不是正方形，圆形会有约 25% 的纵向压扁 —— 这在 240x240 的
--- 屏上肉眼看不出，换来的是"文字永远不压画"。
-local function SX(v) return math.floor(v * W / 1000 + 0.5) end
-local function SY(v) return math.floor(v * ART_H / 1000 + 0.5) end
-local function SW(v)
-  local r = math.floor(v * W / 1000 + 0.5)
-  if r < 1 then return 1 end
-  return r
+-- 取这一页的插画：优先读服务端预先落到 SD 的 base64 data URL 文件，
+-- 交给 show_image 本地解码（base64 → JPEG → RGB565），播放期间不联网。
+local function page_image(page)
+  local file = page.file
+  if has_storage and file and file ~= "" then
+    local ok, data = pcall(storage.read_file, file)
+    if ok and type(data) == "string" and #data > 64 then
+      return data
+    end
+    print("page image unreadable, fallback to url:", file)
+  end
+  return page.image or ""
 end
 
--- ─────────────── 多边形填充 ───────────────
--- 设备没有填充多边形的原语，只有圆和矩形能原生填。这里用 even-odd 规则
--- 逐行求交、每行画一条水平线。一页最多几百次 line 调用，只在翻页时发生
--- 一次，翻完就静止显示，不影响观感。
--- p 是扁平数组 {x1,y1,x2,y2,...}；Lua 下标从 1 开始，所以第 i 个点（0 起）
--- 是 p[i*2+1], p[i*2+2]。
-local function fill_poly(cv, p, color)
-  local n = #p / 2
-  if n < 3 then return end
-  local ymin, ymax = 1e9, -1e9
-  for i = 1, #p, 2 do
-    local y = SY(p[i + 1])
-    if y < ymin then ymin = y end
-    if y > ymax then ymax = y end
+-- 清"孤儿"插画：对应的 .lua 已经不在了（被裁掉的旧书 / 半路中断的书）。
+-- 不能像旧版那样把别的书的 .b64 全删了——历史绘本重放要靠它们。
+local function drop_orphan_files()
+  if not has_storage then return end
+  local ok, list = pcall(storage.listdir, BOOK_DIR)
+  if not ok or type(list) ~= "table" then return end
+  local files = {}
+  for _, e in ipairs(list) do
+    local name = (type(e) == "table" and e.name) or ""
+    if #name > 0 then files[name] = true end
   end
-  if ymin < 0 then ymin = 0 end
-  if ymax > ART_H - 1 then ymax = ART_H - 1 end
-  for y = math.floor(ymin), math.floor(ymax) do
-    local xs, k = {}, 0
-    for i = 0, n - 1 do
-      local j = (i + 1) % n
-      local x1, y1 = SX(p[i * 2 + 1]), SY(p[i * 2 + 2])
-      local x2, y2 = SX(p[j * 2 + 1]), SY(p[j * 2 + 2])
-      if (y1 <= y and y2 > y) or (y2 <= y and y1 > y) then
-        k = k + 1
-        -- 交点必须取整：canvas.line 的坐标走 luaL_checkinteger，而 Lua 5.3
-        -- 的 "/" 永远产出浮点数（5.0 也不行），传进去直接抛
-        -- "number has no integer representation"，整页插画当场全丢。
-        xs[k] = math.floor(x1 + (y - y1) * (x2 - x1) / (y2 - y1) + 0.5)
-      end
-    end
-    if k >= 2 then
-      table.sort(xs)
-      local i = 1
-      while i < k do
-        cv:line(xs[i], y, xs[i + 1], y, color)
-        i = i + 2
-      end
+  for name in pairs(files) do
+    local slug = string.match(name, "^(.-)_p%d+%.b64$")
+    if slug and not files[slug .. ".lua"] then
+      pcall(storage.remove, BOOK_DIR .. "/" .. name)
     end
   end
 end
 
--- ─────────────── 画一条指令 ───────────────
-local function draw_op(cv, o)
-  local op = o.op
-  if op == "circle" then
-    cv:circle(SX(o.x), SY(o.y), SW(o.r), o.c, o.a)
-  elseif op == "rect" then
-    cv:rect(SX(o.x), SY(o.y), SX(o.w), SX(o.h), o.c,
-            o.r and SW(o.r) or 0, o.a)
-  elseif op == "line" then
-    cv:line(SX(o.x1), SY(o.y1), SX(o.x2), SY(o.y2), o.c, SW(o.w or 1), o.a)
-  elseif op == "poly" then
-    if o.f == 1 then
-      fill_poly(cv, o.p, o.c)
+-- 问服务端"这一页念完了吗"。服务端等设备回 client_out_audio_over（真播完），
+-- 不是按字数估算——TTS 卡顿时画面就等着，不会声画不同步。
+-- on_text 非空 = 开始念这一页；为空 = 只查状态。
+local function page_audio(on_text, seq)
+  local ok, st = pcall(ai.call, "picture_book_page_audio",
+    { seq = seq, text = on_text or "", wait_ms = 1400 }, { timeout = 30000 })
+  if not ok then return nil end
+  return st
+end
+
+-- 念一页并等它真的播完。返回 (是否被按键跳过, 最后一次状态, 按键名)
+-- 按键约定：A = 快进下一页，B = 不听了（立刻退出，不念结束语）
+-- 注意：请求失败（超时/断线，page_audio 返回 nil）不能当成"念完了"——
+-- 那样这一页会被静默跳过，用户只看到画面没声音。这里继续等，
+-- 只有连续多次都问不到（约 17 秒）才放弃。
+local function speak_page(text, seq)
+  local st = page_audio(text, seq)
+  local misses = 0
+  while st ~= "done" and st ~= "failed" do
+    local k = keys.poll()
+    if k then return true, st, k end
+    st = page_audio(nil, seq)
+    if st == nil then
+      misses = misses + 1
+      if misses >= 12 then break end
+      delay.delay_ms(300)
     else
-      local pts = {}
-      for i = 1, #o.p, 2 do
-        pts[#pts + 1] = { SX(o.p[i]), SY(o.p[i + 1]) }
-      end
-      cv:polyline(pts, o.c, SW(o.w or 1), o.a)
-    end
-  elseif op == "text" then
-    cv:text(SX(o.x), SY(o.y), o.s, o.c,
-            o.sz == 22 and "puhui22" or "puhui")
-  end
-end
-
--- ─────────────── 文字排版 ───────────────
--- 中文按字折行。用 utf8 库按码点切，不能按字节切 —— 一个汉字 3 个字节，
--- 按字节切会把字劈成两半，屏幕上出现乱码方块。
-local function wrap_text(text, per_line)
-  local lines, cur, cnt = {}, {}, 0
-  for _, cp in utf8.codes(text) do
-    cur[#cur + 1] = utf8.char(cp)
-    cnt = cnt + 1
-    if cnt >= per_line then
-      lines[#lines + 1] = table.concat(cur)
-      cur, cnt = {}, 0
+      misses = 0
     end
   end
-  if #cur > 0 then
-    lines[#lines + 1] = table.concat(cur)
-  end
-  return lines
+  return false, st
 end
 
-local FS = 16
-local LH = 20
-local PAD = 10
-
--- 文字画在独立的文字画布上（高度 TXT_H），坐标是相对这个画布的，
--- 所以在 y 方向上用 TXT_H 而不是 H。
-local function draw_text(cv, text)
-  if not text or text == "" then return end
-  local per = math.max(6, math.floor((W - PAD * 2) / FS))
-  local lines = wrap_text(text, per)
-
-  -- 行数超出文字栏高度时，挤不下的行直接不画（而不是画出画布外）
-  local max_lines = math.max(1, math.floor((TXT_H - PAD) / LH))
-  while #lines > max_lines do
-    table.remove(lines)
-  end
-
-  local block_h = #lines * LH
-  local top = math.floor((TXT_H - block_h) / 2)
-  if top < 2 then top = 2 end
-
-  for i = 1, #lines do
-    cv:text(PAD, top + (i - 1) * LH, lines[i], 0xF2F4F8, "puhui")
+-- 显示一页：有图显示插画（本地解码 → LVGL 渲染），
+-- 无图则铺深色背景作为纯文字页；文字统一交给 text 字段由固件画在底部文字栏。
+local function show_page(page)
+  local ok, err = device.command("show_image", {
+    url = page_image(page),
+    text = page.text or "",
+    bg = string.format("%06X", page.bg or 0x101A2B),
+  })
+  if not ok then
+    -- show_image 失败不能静默：把错误打到日志，便于服务端排查
+    print("show_image failed:", err)
   end
 end
 
--- ─────────────── 播放 ───────────────
--- 等一下，期间按键可以跳过。返回 true 表示被跳过。
-local function nap(ms)
-  local t = 0
-  while t < ms do
-    if keys.poll() then return true end
-    delay.delay_ms(50)
-    t = t + 50
+-- 纯文字页（没有插画）：收尾提示用
+local function show_text(text, bg)
+  local ok, err = device.command("show_image", {
+    url = "",
+    text = text,
+    bg = string.format("%06X", bg or 0x101A2B),
+  })
+  if not ok then
+    print("show_text failed:", err)
   end
-  return false
 end
 
-local cv = canvas.new(W, ART_H)
-if not cv then
-  ai.tts("屏幕初始化失败，这本绘本打不开")
-  return
-end
-local cv_obj = cv:obj()
-if cv_obj then lvgl.obj_set_pos(cv_obj, 0, 0) end
-
-local tcv = canvas.new(W, TXT_H)
-if tcv then
-  local t_obj = tcv:obj()
-  if t_obj then lvgl.obj_set_pos(t_obj, 0, ART_H) end
-  tcv:fill(0x0C0E12)
-end
+-- 播放前顺手清掉上次半路退出留下的孤儿插画（本次的刚写入，不能删）
+drop_orphan_files()
 
 sound.play("start")
 
 for i = 1, #BOOK.pages do
   local page = BOOK.pages[i]
-  cv:fill(page.bg or 0x101A2B)
-  for k = 1, #page.art do
-    draw_op(cv, page.art[k])
-  end
-  if tcv then
-    -- 文字画布每页必须先清底再画。canvas 没有"擦除"原语，fill 就是清屏：
-    -- 少了这一句，第 2 页的字直接压在第 1 页的字上，几页之后整块变成
-    -- 一团看不出是什么的色块（现场 2026-12-14 23:01 的照片）。
-    tcv:fill(0x0C0E12)
-    draw_text(tcv, page.text)
-  end
+  show_page(page)
 
-  ai.tts(page.text)
-
-  -- 估朗读时长：中文 TTS 大约每字 220ms，再加 900ms 余量给起播和尾音。
-  -- ai.tts 是 fire-and-forget（不等播完），所以只能按字数估。
-  local chars = utf8.len(page.text) or #page.text
-  if nap(chars * 220 + 900) then
+  -- 念这一页，并等设备回"真播完"才翻页（TTS 卡顿时画面就等着）
+  local skipped, _st, key = speak_page(page.text, i)
+  if key == "b" then
+    -- B = 不听了：直接收尾回桌面，不念结束语、不联动下一本
     sound.play("key")
+    delay.delay_ms(300)
+    return
+  end
+  if skipped then
+    sound.play("key")
+    -- 把连按留下的多余按键事件吃干净，别让后面的页跟着一起被跳掉
+    while keys.poll() do end
   end
 
-  if i < #BOOK.pages then
-    delay.delay_ms(260)
-  end
+  -- 每页读完立刻回收上一页的 base64 字符串/JSON 临时对象，
+  -- 避免十几页的长绘本把 Lua 堆撑满
+  collectgarbage("collect")
+end
+
+-- 收尾必须明确告诉用户"读完了"：以前脚本结束固件直接回桌面，
+-- 用户分不清是放完了还是被中断了。
+-- 循环播放时服务端会接着放下一本，所以先说一句问服务端要不要接。
+local more = "stop"
+local ok_ask, ans = pcall(ai.call, "picture_book_book_end",
+  { phase = "ask" }, { timeout = 20000 })
+if ok_ask and ans == "next" then more = "next" end
+
+local ending
+if more == "next" then
+  ending = "《" .. BOOK.title .. "》读完啦，接着放下一本。不想听就按 B。"
+else
+  ending = "《" .. BOOK.title .. "》读完啦。想再听一本，就跟我说：讲个故事。"
+end
+show_text("读 完 啦\n\n" .. BOOK.title, 0x123024)
+local _skip_end, _st_end, end_key = speak_page(ending, #BOOK.pages + 1)
+
+-- 结束语真的播完了才叫服务端放下一本；期间按了 B 就到此为止
+if more == "next" and end_key ~= "b" then
+  pcall(ai.call, "picture_book_book_end", { phase = "done" }, { timeout = 20000 })
 end
 
 sound.play("level")
@@ -429,11 +402,14 @@ async def generate_book(
     age: int,
     llm: Callable[[str, str], Awaitable[str]],
     progress: Callable[[str], None] | None = None,
+    image_gen: Callable | None = None,
 ) -> dict:
-    """生成一本书稿（不含脚本组装）。
+    """生成一本书稿（含插画图片 URL，不含脚本组装）。
 
     llm(prompt, system) -> 回复文本。注入而不是直接调用，方便离线测试。
     progress(msg) 用于把阶段写进任务状态，用户能在前端看到"正在画第 3 页"。
+    image_gen(prompt, device_llm_config) -> (图片URL, 错误信息)。
+      注入图像生成器，缺省时跳过插画（纯文字绘本降级）。
     """
     pages = max(PAGES_MIN, min(PAGES_MAX, int(pages or 6)))
     age = max(2, min(10, int(age or 4)))
@@ -458,25 +434,29 @@ async def generate_book(
     for idx, page in enumerate(book["pages"], start=1):
         note(f"正在画第 {idx}/{total} 页")
         try:
-            svg = await llm(
-                _art_prompt(page["scene"], f"#{page['bg']:06X}", idx, total),
-                ART_SYSTEM,
-            )
-            items, notes = svg_to_ops(svg)
-            # 降级不能是静默的：现场出现"6 页只有 2 页有插画"，日志里一个字
-            # 都没有，只能靠猜。这里把失败原因和丢弃说明都打出来。
-            if notes:
-                logger.info(f"[picture_book] 第 {idx} 页编译降级: {'; '.join(notes[:4])}")
-            if not items:
+            if image_gen is None:
                 page["art"] = []
-                page["art_error"] = "编译后没有可画元素"
-                logger.warning(f"[picture_book] 第 {idx} 页没有可画元素"
-                               f"（SVG {len(svg)} 字符，开头 {svg[:40]!r}）")
+                page["image_url"] = ""
+                page["art_error"] = "未配置图像生成器"
+                continue
+            img_url, err = await image_gen(
+                _art_prompt(page["scene"], f"#{page['bg']:06X}", idx, total),
+                device_llm_config=None,
+            )
+            if err:
+                page["art"] = []
+                page["image_url"] = ""
+                page["art_error"] = err[:80]
+                logger.warning(f"[picture_book] 第 {idx} 页插画生成失败: {err}")
             else:
-                page["art"] = items
-        except (SvgError, ValueError) as e:
+                page["art"] = []
+                page["image_url"] = img_url
+                page["art_error"] = ""
+                logger.info(f"[picture_book] 第 {idx} 页插画已生成: {img_url}")
+        except Exception as e:
             # 单页画不出来就退化成纯文字页，不拖垮整本书
             page["art"] = []
+            page["image_url"] = ""
             page["art_error"] = str(e)[:80]
             logger.warning(f"[picture_book] 第 {idx} 页插画降级为纯文字: {e}")
 

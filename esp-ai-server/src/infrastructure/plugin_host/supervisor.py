@@ -329,6 +329,11 @@ class SandboxedPlugin:
             pass
         finally:
             proc = self._proc
+            # 关闭流程中（stop() 取消了这个读取任务 / 主进程正在退出）管道 EOF
+            # 是正常收尾，不是崩溃：不要记 ERROR，也不要起自动重启任务。
+            if self._shutting_down:
+                self._fail_pending_calls(f"插件 {self.plugin_id} 已停止")
+                return
             # 等待子进程退出码被收集，避免 returncode 为 None 时误判为崩溃
             proc_alive = False
             if proc is not None and proc.returncode is None:

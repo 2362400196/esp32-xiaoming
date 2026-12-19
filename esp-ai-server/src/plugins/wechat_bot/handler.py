@@ -2,8 +2,10 @@
 
 从 src/infrastructure/web.py lifespan 的闭包迁移而来（一切皆插件）：
 - on_wechat_message：绑定/解绑、配对码绑定、消息转发设备、
-  LLM 回复（插件 LLM 与直连 LLM 双分支）、语音模式、上下文历史
-- on_wechat_image：图片消息 AI 视觉识别
+  LLM 回复（插件 LLM 与直连 LLM 双分支）、语音模式、上下文历史、
+  Agent 派发（指令型消息走 Agent 后台执行）
+- on_wechat_image：图片消息 AI 视觉识别 + 设备端显示（show_image）
+- on_wechat_file：文件消息下载托管 + 设备端处理
 
 闭包捕获的依赖（app / settings / bind_mgr / registry）改为函数内部获取，
 处理逻辑原样保留，行为与迁移前一致。
@@ -11,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 
 from src.infrastructure.logging import get_logger
 from src.infrastructure.task_manager import background_task
@@ -18,8 +21,110 @@ from src.infrastructure.task_manager import background_task
 logger = get_logger(__name__)
 
 
+# 指令型消息的触发词：命中则走 Agent 派发而非纯闲聊
+_AGENT_TRIGGERS = (
+    "帮我做", "帮我执行", "帮我创建", "帮我写", "帮我画", "帮我生成",
+    "做一下", "执行一下", "创建一个", "写一个", "画一个", "生成一个",
+    "做个", "执行个", "创建个", "写个", "画个", "生成个",
+)
+
+
+def _looks_like_agent_task(text: str) -> bool:
+    """判断微信消息是否为指令型（应派发 Agent），而非纯闲聊问答。"""
+    if not text:
+        return False
+    t = text.strip()
+    # 命中触发词前缀 → 指令型
+    if any(t.startswith(prefix) for prefix in _AGENT_TRIGGERS):
+        return True
+    # 包含"做一个/写一个"等 + 具体对象，也视为指令
+    if re.search(r"(做|写|画|生成|创建)(一|个|本|款)", t) and len(t) >= 6:
+        return True
+    return False
+
+
+async def _dispatch_wechat_agent(bot, chat_id, binding, text, device_channel, device_model):
+    """微信侧 Agent 派发：把指令型消息交给 Agent 后台执行。
+
+    复用 dispatch_long_task 的后台管线（生成→校验→安装→播报），
+    通过设备 channel 下发屏显与 TTS，微信侧只回一句"已交给 XX"。
+    """
+    from src.use_cases.agent_registry import get_agent, list_cached_agents
+    from src.use_cases.agent_tasks import dispatch_long_task
+    from src.use_cases.tools_system import PerUserToolManager
+
+    app = get_app()
+    shared_tm = getattr(app.state, 'shared_tool_manager', None)
+    if not shared_tm:
+        await bot.send_text(chat_id, "工具管理器未就绪，暂时无法派发任务 🤖")
+        return
+    shared_tm.ensure_discovered()
+
+    # 微信侧 Agent 用完整工具管理器（放开设备控制工具，让 Agent 能控制设备）
+    agent_tool_mgr = PerUserToolManager(
+        shared=shared_tm,
+        channel=device_channel,
+        device_id=binding.device_mac,
+    )
+
+    # 选 Agent + 构造对应引擎的参数
+    reg = list_cached_agents()
+
+    def _by_tool(tool: str):
+        for k, a in reg.items():
+            if a.get("tool_name") == tool:
+                return k, a
+        # 缓存未就绪时兜底内置 tool_name
+        a = get_agent(tool)
+        return (tool, a) if a else (None, None)
+
+    agent_key = None
+    agent_args: dict = {"topic": text}
+
+    if re.search(r"绘本|故事|图画书|睡前故事|讲个故事", text):
+        agent_key, _ = _by_tool("make_picture_book")
+        agent_args = {"topic": text}
+    elif re.search(r"游戏", text):
+        agent_key, _ = _by_tool("install_games")
+        agent_args = {"description": text}
+    elif re.search(r"电子书|小说|看书", text):
+        agent_key, _ = _by_tool("install_ebooks")
+        agent_args = {"description": text}
+    elif re.search(r"做个|做一个|写个|写一个|创建|生成|应用|工具", text):
+        agent_key, _ = _by_tool("make_app")
+        nm = re.sub(r"^(帮我|请|麻烦|给我|想|要)", "", text.strip())
+        nm = re.sub(r"^(做一个|做个|写一个|写个|创建一个|创建个|生成一个|生成个|画一个|画个)", "", nm)
+        nm = re.sub(r"[，。,.!！?？\s].*$", "", nm).strip()[:4] or "小应用"
+        agent_args = {"name": nm, "description": text}
+
+    if not agent_key:
+        # 兜底：任意启用中的 general 引擎 Agent
+        for k, a in reg.items():
+            if (a.get("engine") or "") == "general":
+                agent_key = k
+                agent_args = {"task": text}
+                break
+    if not agent_key:
+        # 没有可用 Agent，回退到闲聊 LLM 回复
+        return False
+
+    agent = get_agent(agent_key) or {}
+    agent_name = agent.get("name") or "Agent"
+    try:
+        # 带上微信会话 ID，任务完成后回执到微信
+        agent_args["_wechat_chat_id"] = chat_id
+        await dispatch_long_task(agent_tool_mgr, agent_key, agent_args)
+        await bot.send_text(chat_id, f"已交给{agent_name}，做好了会主动通知你 ✅")
+        logger.info(f"[WeChat] Agent 派发: {agent_name}, text={text[:60]}")
+        return True
+    except Exception as e:
+        logger.error(f"[WeChat] Agent 派发失败: {e}", exc_info=True)
+        await bot.send_text(chat_id, "任务派发失败，请稍后再试 🙏")
+        return True
+
+
 async def on_wechat_message(bot, chat_id, sender_id, message_id, text, context_token):
-    """微信消息回调：查找绑定的设备并转发，然后通过 LLM（含工具）回复"""
+    """微信消息回调：绑定/解绑、配对码绑定、Agent 派发、消息转发设备、LLM 回复"""
     from src.infrastructure.config import get_settings
     from src.infrastructure.web import get_app
     from src.use_cases.wechat_binding import get_wechat_binding_manager
@@ -27,7 +132,6 @@ async def on_wechat_message(bot, chat_id, sender_id, message_id, text, context_t
     app = get_app()
     bind_mgr = get_wechat_binding_manager()
 
-    import re
     text_stripped = (text or "").strip()
     binding = bind_mgr.get_by_wechat(chat_id)
 
@@ -97,16 +201,36 @@ async def on_wechat_message(bot, chat_id, sender_id, message_id, text, context_t
     )
     logger.info(f"[WeChat] 微信消息已转发给设备 {binding.device_key[:16]}: {text[:60]}")
 
+    # ── Agent 派发：指令型消息交给 Agent 后台执行 ──
+    # 先取设备 channel 与 model，供派发和后续 LLM 复用
+    from src.use_cases.sdk.infrastructure import get_device_registry
+    registry = get_device_registry()
+    device_channel = None
+    device_model = None
+    if registry:
+        entry = registry.resolve(binding.device_key)
+        if entry and isinstance(entry, dict):
+            device_channel = entry.get('channel')
+            device_llm = entry.get('session', None)
+            if device_llm:
+                device_llm = getattr(device_llm, 'llm_processor', None)
+            # 离线设备也尝试从 DB 取 model（供 Agent 与 LLM 用）
+    if _looks_like_agent_task(text_stripped):
+        dispatched = await _dispatch_wechat_agent(
+            bot, chat_id, binding, text_stripped, device_channel, device_model
+        )
+        if dispatched:
+            # 已派发 Agent，不再走闲聊 LLM 回复
+            return
+    logger.info(f"[WeChat] 微信消息转发完成，继续 LLM 闲聊回复")
+
     # 使用完整 LLM（含工具）回复微信消息
     try:
         # 优先复用设备 session 的 llm_processor（与语音对话使用相同配置）
         from src.interfaces.llm_gateways import OpenAILLMGateway, create_llm_gateway
-        from src.use_cases.sdk.infrastructure import get_device_registry
         from src.use_cases.tools_system import PerUserToolManager
         settings = get_settings()
 
-        registry = get_device_registry()
-        device_channel = None
         device_llm = None
         if registry:
             entry = registry.resolve(binding.device_key)
@@ -116,20 +240,22 @@ async def on_wechat_message(bot, chat_id, sender_id, message_id, text, context_t
                 if device_llm:
                     device_llm = getattr(device_llm, 'llm_processor', None)
 
-        # 安全修复：无论设备是否在线，WeChat 一律构造独立的受限 tool_manager，
-        # 不复用设备 session 的 tool_manager（避免微信侧触发 execute_lua 等设备控制类工具）
+        # 微信侧工具管理器：默认放开设备控制类工具（让微信也能控制设备一切）。
+        # 可通过环境变量 WECHAT_DISABLE_DEVICE_TOOLS=1 恢复旧的受限行为（安全兜底）。
         shared_tm = getattr(app.state, 'shared_tool_manager', None)
         if not shared_tm:
             logger.warning(f"[WeChat] 工具管理器不可用")
             return
         shared_tm.ensure_discovered()
+        from src.use_cases.wechat_media import wechat_device_tools_disabled
+        _wechat_disabled = wechat_device_tools_disabled()
         device_tool_mgr = PerUserToolManager(
             shared=shared_tm,
             channel=device_channel,  # 设备在线时为 WS channel，离线为 None
             device_id=binding.device_mac,
-            disabled_tools=["execute_lua", "send_device_command", "send_device_command_ack", "stop_lua"],
+            disabled_tools=_wechat_disabled,
         )
-        logger.info(f"[WeChat] 使用受限工具管理器（已禁用设备控制类工具），channel={device_channel}")
+        logger.info(f"[WeChat] 使用工具管理器（设备控制工具已放开），channel={device_channel}")
 
         # 微信侧上下文仅用于 LLM 对话，无设备语音播报
         device_model = None
@@ -321,7 +447,6 @@ async def on_wechat_message(bot, chat_id, sender_id, message_id, text, context_t
         logger.info(f"[WeChat] LLM 处理完成，回复长度: {len(full_reply)}")
 
         if full_reply and not full_reply.startswith("LLM not configured"):
-            import re
             clean_reply = re.sub(r'\[e:[^\]]*\]', '', full_reply).strip() or full_reply
             # 语音模式下加标识
             is_voice = bot.state.voice_mode.get(chat_id, False) if hasattr(bot.state, 'voice_mode') else False
@@ -357,8 +482,9 @@ async def on_wechat_message(bot, chat_id, sender_id, message_id, text, context_t
 
 
 async def on_wechat_image(bot, chat_id, sender_id, message_id, payload):
-    """微信图片消息回调：调用视觉 LLM 识别"""
+    """微信图片消息回调：视觉 LLM 识别 + 设备端显示（show_image）"""
     from src.infrastructure.web import get_app
+    from src.use_cases.wechat_binding import get_wechat_binding_manager
 
     app = get_app()
     if not payload or payload.get("type") != "image":
@@ -368,23 +494,23 @@ async def on_wechat_image(bot, chat_id, sender_id, message_id, payload):
     if not img_url:
         return
     logger.info(f"[WeChat] 收到图片，调用视觉 LLM 识别")
+
+    # ── 1. 视觉 LLM 识别（原有逻辑，保留） ──
     try:
         llm_raw = getattr(app.state, 'llm_gateway', None)
-        if not llm_raw or not hasattr(llm_raw, 'generate'):
-            return
-        messages = [
-            {"role": "system", "content": "请用简短的中文描述这张图片的内容，控制在100字以内。"},
-            {"role": "user", "content": [
-                {"type": "text", "text": "请描述这张图片"},
-                {"type": "image_url", "image_url": {"url": img_url}},
-            ]},
-        ]
-        reply = await llm_raw.generate(messages)
-        if reply:
-            import re
-            clean = re.sub(r'\[e:[^\]]*\]', '', reply).strip()
-            await bot.send_text(wechat_chat_id, clean or reply)
-            logger.info(f"[WeChat] 图片识别结果已发送: {clean[:80]}")
+        if llm_raw and hasattr(llm_raw, 'generate'):
+            messages = [
+                {"role": "system", "content": "请用简短的中文描述这张图片的内容，控制在100字以内。"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "请描述这张图片"},
+                    {"type": "image_url", "image_url": {"url": img_url}},
+                ]},
+            ]
+            reply = await llm_raw.generate(messages)
+            if reply:
+                clean = re.sub(r'\[e:[^\]]*\]', '', reply).strip()
+                await bot.send_text(wechat_chat_id, clean or reply)
+                logger.info(f"[WeChat] 图片识别结果已发送: {clean[:80]}")
     except Exception as e:
         err_str = str(e)
         if "image_url" in err_str or "vision" in err_str.lower() or "400" in err_str:
@@ -392,3 +518,56 @@ async def on_wechat_image(bot, chat_id, sender_id, message_id, payload):
             logger.info(f"[WeChat] 当前模型不支持图片识别")
         else:
             logger.error(f"[WeChat] 图片识别失败: {e}")
+
+    # ── 2. 图片下发设备显示（新增：show_image 指令） ──
+    # 绑定设备在线时，把图片下发到设备屏幕显示
+    try:
+        bind_mgr = get_wechat_binding_manager()
+        binding = bind_mgr.get_by_wechat(wechat_chat_id)
+        if binding:
+            # 图片较大时先存服务端临时文件，下发 URL；小图直接 base64
+            from src.use_cases.wechat_binding import _send_instruct_raw
+            import base64 as _b64
+            # 判断是否为小图（< 200KB 用 base64，否则存文件下发 URL）
+            # data_url 形如 data:image/jpeg;base64,xxx
+            if img_url.startswith("data:"):
+                b64_part = img_url.split(",", 1)[1] if "," in img_url else ""
+                try:
+                    img_bytes = _b64.b64decode(b64_part)
+                except Exception:
+                    img_bytes = b""
+                if len(img_bytes) > 200 * 1024:
+                    # 大图存文件，走静态路由下发 URL（落盘在 use_cases 辅助模块里，
+                    # 插件目录内不能出现 open()，否则静态安全审计拒绝加载）
+                    from src.use_cases.wechat_media import save_wechat_image
+                    img_url_for_device = save_wechat_image(img_bytes)
+                else:
+                    # 小图直接 base64 下发
+                    img_url_for_device = img_url
+                _send_instruct_raw(binding.device_key, "show_image", img_url_for_device)
+                logger.info(f"[WeChat] 图片已下发设备显示: device={binding.device_key[:16]}")
+    except Exception as e:
+        logger.warning(f"[WeChat] 图片下发设备失败: {e}")
+
+
+async def on_wechat_file(bot, chat_id, sender_id, message_id, payload):
+    """微信文件消息回调：通知用户文件已收到，可让 Agent 处理"""
+    if not payload or payload.get("type") != "file":
+        return
+    file_path = payload.get("file_path", "")
+    file_name = payload.get("file_name", "")
+    wechat_chat_id = payload.get("chat_id", "") or chat_id
+    if not file_path:
+        return
+    logger.info(f"[WeChat] 收到文件: {file_name} ({file_path})")
+    # 通知用户文件已收到，并提示可让 Agent 处理
+    size_kb = 0
+    try:
+        import os
+        size_kb = os.path.getsize(file_path) // 1024
+    except Exception:
+        pass
+    await bot.send_text(
+        wechat_chat_id,
+        f"已收到文件「{file_name}」（{size_kb}KB）。可以说'帮我处理这个文件'来让设备处理它。"
+    )
