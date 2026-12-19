@@ -1,0 +1,492 @@
+﻿<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+<meta http-equiv="Pragma" content="no-cache">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>视频播放器 v14</title>
+<style>
+:root{--mint:#10b981;--mint-deep:#059669;--mint-soft:rgba(16,185,129,.1);--mint-border:rgba(16,185,129,.25);--text-main:#12212e;--text-sub:#5b6b78;--text-light:#8fa0ad;--bg:#e9f0f4;--radius:18px;--radius-sm:12px;--radius-xs:8px;--shadow:0 2px 10px rgba(23,52,74,.06);--glass:linear-gradient(155deg,rgba(255,255,255,.72),rgba(255,255,255,.38));--glass-border:rgba(255,255,255,.72);--danger:#ef4444;--danger-soft:rgba(239,68,68,.1)}
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+body{font-family:'PingFang SC','HarmonyOS Sans SC','Microsoft YaHei',system-ui,sans-serif;background:var(--bg);color:var(--text-main);min-height:100vh}
+.container{max-width:640px;margin:0 auto;padding:20px 16px 40px}
+.hero-bar{position:relative;overflow:hidden;padding:26px 30px;border-radius:var(--radius);background:var(--glass);border:1px solid var(--glass-border);backdrop-filter:blur(14px) saturate(160%);margin-bottom:16px}
+.watermark{position:absolute;right:-8px;bottom:-18px;font-size:90px;font-weight:900;color:rgba(16,185,129,.08);line-height:1;pointer-events:none;user-select:none}
+.hero-title{font-size:22px;font-weight:700}.highlight{color:var(--mint-deep)}
+.hero-sub{font-size:13px;color:var(--text-sub);margin-top:4px}
+.card{background:var(--glass);border:1px solid var(--glass-border);border-radius:var(--radius-sm);padding:16px;margin-bottom:14px;backdrop-filter:blur(8px);box-shadow:var(--shadow)}
+.label{font-size:12px;font-weight:700;color:var(--text-sub);margin-bottom:6px;display:block}
+.input{width:100%;padding:10px 12px;font-size:14px;border:1px solid rgba(16,185,129,.18);border-radius:var(--radius-xs);background:rgba(255,255,255,.7);color:var(--text-main);outline:none;transition:border-color .2s}
+.input:focus{border-color:var(--mint)}
+.row{display:flex;gap:10px}.row>*{flex:1}
+.btns{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}
+.btn{flex:1;min-width:110px;padding:11px 16px;font-size:14px;font-weight:700;border:none;border-radius:var(--radius-xs);cursor:pointer;transition:all .2s}
+.btn-primary{background:var(--mint);color:#fff}.btn-primary:hover{background:var(--mint-deep);transform:translateY(-1px)}
+.btn-ghost{background:var(--mint-soft);color:var(--mint-deep)}.btn-ghost:hover{background:var(--mint-border)}
+.btn-danger{background:var(--danger-soft);color:var(--danger)}.btn-danger:hover{background:var(--danger);color:#fff}
+.btn:disabled{opacity:.5;cursor:not-allowed;transform:none}
+.meta{font-size:12px;color:var(--text-light);line-height:1.7}
+.log{margin-top:12px;background:#0f1b26;color:#9fe8cd;border-radius:var(--radius-xs);padding:12px;font-size:12px;font-family:ui-monospace,Consolas,monospace;min-height:76px;white-space:pre-wrap;word-break:break-all}
+.badge{display:inline-block;font-size:11px;padding:2px 8px;border-radius:10px;background:var(--mint-soft);color:var(--mint-deep);margin-left:6px}
+.badge.off{background:var(--danger-soft);color:var(--danger)}
+/* 当前播放来源条：常驻，任何时候都知道在播哪一路 */
+.srcbar{display:flex;align-items:center;gap:8px;padding:10px 14px;border-radius:var(--radius-xs);background:#0f1b26;color:#9fe8cd;font-size:13px;font-weight:600;margin-bottom:14px}
+.srcbar .dot{width:8px;height:8px;border-radius:50%;background:#334155;flex:none}
+.srcbar.on .dot{background:var(--mint);box-shadow:0 0 8px var(--mint)}
+/* Tab */
+.tabs{display:flex;gap:6px;background:rgba(255,255,255,.55);border:1px solid var(--glass-border);border-radius:var(--radius-xs);padding:5px;margin-bottom:14px}
+.tab{flex:1;padding:9px 4px;font-size:13px;font-weight:700;color:var(--text-sub);text-align:center;border-radius:6px;cursor:pointer;transition:all .18s;white-space:nowrap}
+.tab.active{background:var(--mint);color:#fff;box-shadow:0 2px 8px rgba(16,185,129,.28)}
+.panel{display:none}.panel.active{display:block}
+.files{display:flex;flex-direction:column;gap:8px;max-height:320px;overflow-y:auto}
+.file{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:var(--radius-xs);background:rgba(255,255,255,.62);border:1px solid rgba(16,185,129,.16);cursor:pointer;transition:all .18s}
+.file:hover{border-color:var(--mint);transform:translateY(-1px)}
+.file.playing{border-color:var(--mint);background:var(--mint-soft)}
+.file-name{flex:1;min-width:0;font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.file-size{font-size:12px;color:var(--text-light)}
+.file-go{font-size:12px;font-weight:700;color:var(--mint-deep)}
+.file-empty{font-size:13px;color:var(--text-light);padding:6px 2px;line-height:1.6}
+</style>
+</head>
+<body>
+<div class="container">
+  <div class="hero-bar">
+    <span class="watermark">▶</span>
+    <h2 class="hero-title">视频<span class="highlight">播放器</span></h2>
+    <p class="hero-sub">直播拉流 / 服务器片源 / 设备 SD 卡，四路来源分开播 · 页面 v14</p>
+  </div>
+
+  <div class="card">
+    <div class="meta">设备 <span id="deviceLabel">--</span><span id="onlineBadge" class="badge off">检测中</span></div>
+    <div class="meta" style="margin-top:6px">设备屏幕 <span id="screenInfo">--</span></div>
+  </div>
+
+  <div class="srcbar" id="srcBar"><span class="dot"></span><span id="srcNow">当前播放来源：无</span></div>
+
+  <div class="tabs">
+    <div class="tab active" data-tab="live">直播源</div>
+    <div class="tab" data-tab="server">服务器视频</div>
+    <div class="tab" data-tab="sdavi">本地 AVI</div>
+    <div class="tab" data-tab="sd">SD 卡文件</div>
+  </div>
+
+  <!-- 1) 直播源 -->
+  <div class="panel active" id="panel-live">
+    <div class="card">
+      <label class="label">常用源（服务器在境外：国内电视台多数被地区限制，选之前先看标注）</label>
+      <select class="input" id="livePreset">
+        <option value="http://74.91.26.218:82/live/cctv13hd.m3u8">CCTV-13 新闻（默认，已验证 90 秒）</option>
+        <option value="http://74.91.26.218:82/live/cctv1hd.m3u8">CCTV-1 综合（可用，已验证 90 秒）</option>
+        <option value="http://74.91.26.218:82/live/cctv10hd.m3u8">CCTV-10 科教（备用，已验证 30 秒）</option>
+        <option value="https://hlspackager.akamaized.net/live/DB/CGTN_DOCUMENTARY/HLS/CGTN_DOCUMENTARY.m3u8">CGTN 纪录（可用，备用）</option>
+        <option value="https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8">测试流 x36xhzz（可用，点播式 HLS）</option>
+      </select>
+      <label class="label" style="margin-top:12px">视频链接（直播 m3u8 / MP4 / FLV / RTSP，ffmpeg 能拉就行）</label>
+      <input class="input" id="liveUrlInput" value="http://74.91.26.218:82/live/cctv13hd.m3u8" placeholder="https://example.com/live.m3u8">
+      <label class="label" style="margin-top:12px">画质档（清晰 = 240×240 · q9 · 5fps；流畅 = 160px · 15fps）</label>
+      <select class="input" id="liveMode">
+        <option value="sharp" selected>清晰（240×240 · q9 · 5fps，已确认画面正常）</option>
+        <option value="smooth">流畅（160×160 · q10 · 15fps ≈ 28KB/s）</option>
+      </select>
+      <div class="row" style="margin-top:12px">
+        <div>
+          <label class="label">帧率</label>
+          <input class="input" id="liveFpsInput" type="number" min="3" max="20" value="5">
+        </div>
+        <div>
+          <label class="label">质量（-q:v，数值越大越省带宽）</label>
+          <input class="input" id="liveQInput" type="number" min="2" max="30" value="9">
+        </div>
+        <div>
+          <label class="label">分辨率</label>
+          <select class="input" id="liveSizeInput">
+            <option value="240" selected>240（推荐，已确认正常）</option>
+            <option value="208">208（16 对齐，可硬解）</option>
+            <option value="160">160（流畅档默认）</option>
+            <option value="144">144（最省带宽）</option>
+          </select>
+        </div>
+      </div>
+      <div class="btns">
+        <button class="btn btn-primary" id="liveBtn">播放直播</button>
+        <button class="btn btn-danger" id="liveStopBtn">停止直播</button>
+      </div>
+      <div class="meta" style="margin-top:10px">默认清晰档：240×240 + q9 + 5fps ≈ 24KB/s（设备软解实测 4.9fps、零丢帧、零坏帧，用户已确认画面正常）。200 档已下线：宽度不是 16 倍数，设备端会花屏。直播按 1.3 倍速追到直播边缘再跟着走，延迟不累积；断流后自动等设备重连并从最新分片恢复。</div>
+    </div>
+  </div>
+
+  <!-- 2) 服务器视频文件 -->
+  <div class="panel" id="panel-server">
+    <div class="card">
+      <label class="label">服务器片源（ebook/ 里的 .avi / .mp4 / .vvp，点一下按点播推流）</label>
+      <label class="label" style="margin-top:8px">画质档（清晰 = 240×240 · q9 · 5fps；流畅 = 160px · 15fps）</label>
+      <select class="input" id="serverMode">
+        <option value="sharp" selected>清晰（240×240 · q9 · 5fps，已确认画面正常）</option>
+        <option value="smooth">流畅（160×160 · q10 · 15fps ≈ 28KB/s）</option>
+      </select>
+      <div class="row" style="margin-top:10px">
+        <div>
+          <label class="label">帧率</label>
+          <input class="input" id="serverFpsInput" type="number" min="3" max="20" value="15">
+        </div>
+        <div>
+          <label class="label">质量（-q:v）</label>
+          <input class="input" id="serverQInput" type="number" min="2" max="30" value="10">
+        </div>
+        <div>
+          <label class="label">分辨率</label>
+          <select class="input" id="serverSizeInput">
+            <option value="240" selected>240（推荐，已确认正常）</option>
+            <option value="208">208（16 对齐，可硬解）</option>
+            <option value="160">160（流畅档默认）</option>
+            <option value="144">144（最省带宽）</option>
+          </select>
+        </div>
+      </div>
+      <div class="files" id="serverList" style="margin-top:12px"><div class="file-empty">读取中…</div></div>
+      <div class="btns">
+        <button class="btn btn-ghost" id="serverRefresh">刷新列表</button>
+        <button class="btn btn-danger" id="serverStopBtn">停止播放</button>
+      </div>
+      <div class="meta" style="margin-top:10px">视频文件（.avi/.mp4）走 ffmpeg 拉流推帧；.vvp 走 ebook 边下边播。播完自动收尾。</div>
+    </div>
+  </div>
+
+  <!-- 3) 本地 AVI（设备 SD 卡） -->
+  <div class="panel" id="panel-sdavi">
+    <div class="card">
+      <label class="label">本地 AVI（设备 SD 卡 /sdcard/video 下的 .avi；固件直读解码，不联网）</label>
+      <div class="files" id="aviList"><div class="file-empty">读取中…</div></div>
+      <div class="btns">
+        <button class="btn btn-ghost" id="aviRefresh">刷新列表</button>
+        <button class="btn btn-danger" id="aviStopBtn">停止本地 AVI</button>
+      </div>
+      <div class="meta" style="margin-top:10px">播放期间服务端不参与；点「停止」或按设备 B 键退出。</div>
+    </div>
+  </div>
+
+  <!-- 4) 本地 SD 卡文件 -->
+  <div class="panel" id="panel-sd">
+    <div class="card">
+      <label class="label">SD 卡片源（设备 /sdcard/video 下的 .vvp 等，走 SD 本地播放模式）</label>
+      <div class="files" id="sdList"><div class="file-empty">读取中…</div></div>
+      <div class="btns">
+        <button class="btn btn-ghost" id="sdRefresh">刷新列表</button>
+        <button class="btn btn-danger" id="sdStopBtn">停止播放</button>
+      </div>
+      <div class="meta" style="margin-top:10px">只读设备卡上已有的片源，不上传、不推流。</div>
+    </div>
+  </div>
+
+  <div class="card"><div class="log" id="log">就绪</div></div>
+</div>
+
+<script>
+const deviceMac = new URLSearchParams(location.search).get('device_id') || '';
+const $ = (id) => document.getElementById(id);
+const logEl = $('log');
+const STATE = { busy: false, tab: 'live' };
+
+function log(msg){ logEl.textContent = msg; }
+function token(){ return localStorage.getItem('espai_token') || ''; }
+function fmtTime(ts){ return new Date(ts || Date.now()).toTimeString().slice(0, 8); }
+function fmtSize(n){
+  n = Number(n) || 0;
+  if (n >= 1048576) return (n / 1048576).toFixed(1) + 'MB';
+  return Math.max(1, Math.round(n / 1024)) + 'KB';
+}
+
+const ALL_BTNS = ['liveBtn','liveStopBtn','serverRefresh','serverStopBtn','aviRefresh',
+                  'aviStopBtn','sdRefresh','sdStopBtn'];
+
+function setBusy(v, except){
+  STATE.busy = v;
+  for (const id of ALL_BTNS){
+    if (id === except) continue;
+    const el = $(id);
+    if (el) el.disabled = v;
+  }
+}
+
+/* 常驻来源条：任何时候都能看出在播哪一路 */
+function setSource(text, on){
+  $('srcNow').textContent = '当前播放来源：' + (text || '无');
+  $('srcBar').className = 'srcbar' + (on ? ' on' : '');
+}
+
+async function exec(method, args, timeoutMs = 20000){
+  const url = '/api/v1/plugins/video_player/exec';
+  const headers = {'Content-Type':'application/json'};
+  const t = token();
+  if (t) headers['Authorization'] = 'Bearer ' + t;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method:'POST', headers, body: JSON.stringify({method, args: args || {}}), signal: ctrl.signal
+    });
+    let data = null;
+    try { data = await res.json(); } catch (_) {}
+    if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText} ${data?.message || ''}`);
+    if (!data || data.code !== 0) throw new Error(`接口错误 ${data?.code}：${data?.message || '无返回'}`);
+    return data.data;
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error(`请求超时（${Math.round(timeoutMs/1000)} 秒）`);
+    if (e instanceof TypeError) throw new Error('网络请求失败（Failed to fetch），请确认已登录、/api 可达');
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/* ── Tab 切换 ── */
+document.querySelectorAll('.tab').forEach(el => {
+  el.onclick = () => {
+    STATE.tab = el.dataset.tab;
+    document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t === el));
+    document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'panel-' + STATE.tab));
+  };
+});
+
+function renderJob(job){
+  const steps = (job.steps || []).slice(-6);
+  const lines = steps.map(s => `[${fmtTime(s.t)}] ${s.msg}`);
+  if (job.state === 'done' && job.result) {
+    const d = job.result;
+    if (d.cancelled) lines.push(`\n已停止（已推 ${d.sent || 0} 帧）`);
+    else if (d.sent !== undefined) lines.push(`\n结束：实推 ${d.sent} 帧 / 跳帧 ${d.dropped || 0} / 断流 ${d.reconnects || 0} 次 / ${d.seconds || 0}s / 均 ${d.kb_s || 0}KB/s`);
+    else if (d.note) lines.push('\n' + d.note);
+  }
+  if (job.state === 'error') lines.push(`\n失败：${job.error || job.step}`);
+  logEl.textContent = lines.join('\n') || job.step || '处理中…';
+}
+
+async function watchJob(jobId, maxSec = 3600){
+  const rounds = Math.ceil(maxSec / 1.5);
+  for (let i = 0; i < rounds; i++){
+    await new Promise(r => setTimeout(r, 1500));
+    const st = await exec('progress', {job_id: jobId}, 10000);
+    const job = st.data;
+    renderJob(job);
+    if (job.state === 'done') { if (job.result && job.result.note) log(job.result.note); return job.result || {}; }
+    if (job.state === 'cancelled') throw new Error(job.step || '任务已取消');
+    if (job.state === 'error') throw new Error(job.error || job.step || '未知错误');
+  }
+  throw new Error('任务超时');
+}
+
+/* ── 通用：起一个任务并盯到结束 ── */
+async function runJob(method, args, hint, sourceText, stopBtnId){
+  if (STATE.busy) { log('正在处理上一个请求，请稍候…'); return; }
+  if (!deviceMac) { log('缺少 device_id，无法定位设备'); return; }
+  setBusy(true, stopBtnId);
+  setSource(sourceText, true);
+  log(hint);
+  try {
+    const r = await exec(method, args, 30000);
+    if (!r.ok) throw new Error(r.message || '启动失败');
+    const jid = r.data && r.data.job_id;
+    if (!jid) throw new Error('服务端没有返回 job_id');
+    await watchJob(jid);
+  } catch (e) {
+    log('播放失败：' + e.message);
+  } finally {
+    setBusy(false);
+    loadServerList();
+  }
+}
+
+/* ── 1) 直播 ── */
+$('livePreset').onchange = () => { $('liveUrlInput').value = $('livePreset').value; };
+/* 画质档：清晰 200/12fps、流畅 160/15fps（q10 相同）。服务端也认 preset，
+   这里同步三个框只是让用户看得见实际组合。 */
+const MODES = { sharp: { size: '240', fps: 5, q: 9 }, smooth: { size: '160', fps: 15, q: 10 } };
+function applyMode(selId, sizeId, fpsId, qId){
+  const m = MODES[$(selId).value] || MODES.sharp;
+  $(sizeId).value = m.size;
+  $(fpsId).value = m.fps;
+  $(qId).value = m.q;
+}
+$('liveMode').onchange = () => applyMode('liveMode', 'liveSizeInput', 'liveFpsInput', 'liveQInput');
+$('serverMode').onchange = () => applyMode('serverMode', 'serverSizeInput', 'serverFpsInput', 'serverQInput');
+$('liveBtn').onclick = () => {
+  const url = $('liveUrlInput').value.trim();
+  if (!url) { log('请先填写视频链接'); return; }
+  runJob('live', {
+    mac: deviceMac, url: url, file: '', seconds: 0,
+    preset: $('liveMode').value,
+    fps: parseInt($('liveFpsInput').value || '15', 10),
+    quality: parseInt($('liveQInput').value || '10', 10),
+    size: parseInt($('liveSizeInput').value || '200', 10)
+  }, '正在探测视频链接并启动 ffmpeg…', '直播源 ' + url.slice(0, 48), 'liveStopBtn');
+};
+$('liveStopBtn').onclick = async () => {
+  log('正在停止直播…');
+  try { const r = await exec('stop', {mac: deviceMac}, 15000); log(r.message || '已停止'); setSource('无', false); }
+  catch(e){ log('停止失败：' + e.message); }
+  setBusy(false);
+};
+
+/* ── 2) 服务器视频文件 ── */
+let serverPlaying = '';
+async function loadServerList(){
+  const box = $('serverList');
+  if (!deviceMac) { box.innerHTML = '<div class="file-empty">缺少 device_id</div>'; return; }
+  box.innerHTML = '<div class="file-empty">读取服务端 ebook/ …</div>';
+  try {
+    const st = await exec('status', {mac: deviceMac}, 10000);
+    const items = [];
+    for (const a of (st.avi || [])) items.push({name: a.name, size: (a.size_mb || 0) * 1048576, kind: 'video'});
+    for (const b of (st.bundles || [])) items.push({name: b.name, size: (b.size_kb || 0) * 1024, kind: 'vvp'});
+    if (!items.length) { box.innerHTML = '<div class="file-empty">ebook/ 里没有片源（放 .avi/.mp4/.vvp 进去再刷新）</div>'; return; }
+    box.innerHTML = items.map(it => `
+      <div class="file${serverPlaying === it.name ? ' playing' : ''}" data-name="${it.name}" data-kind="${it.kind}">
+        <span class="file-name">${it.name}</span>
+        <span class="file-size">${fmtSize(it.size)}</span>
+        <span class="file-go">${it.kind === 'vvp' ? '▶ 推流' : '▶ 点播'}</span>
+      </div>`).join('');
+    box.querySelectorAll('.file').forEach(el => {
+      el.onclick = () => playServer(el.dataset.name, el.dataset.kind);
+    });
+  } catch (e) {
+    box.innerHTML = `<div class="file-empty">读取失败：${e.message}</div>`;
+  }
+}
+
+function playServer(name, kind){
+  serverPlaying = name;
+  if (kind === 'vvp') {
+    runJob('net', {mac: deviceMac, asset: name.replace(/\.vvp$/i, ''), fps: 6, seconds: 0},
+           `正在按帧推流服务器片源 ${name}…`, '服务器文件 ' + name, 'serverStopBtn');
+  } else {
+    runJob('live', {
+      mac: deviceMac, url: '', file: name, seconds: 0,
+      preset: $('serverMode').value,
+      fps: parseInt($('serverFpsInput').value || '15', 10),
+      quality: parseInt($('serverQInput').value || '10', 10),
+      size: parseInt($('serverSizeInput').value || '200', 10)
+    }, `正在准备服务器片源 ${name}…`, '服务器文件 ' + name, 'serverStopBtn');
+  }
+}
+$('serverRefresh').onclick = () => loadServerList();
+$('serverStopBtn').onclick = async () => {
+  log('正在停止…');
+  try { const r = await exec('stop', {mac: deviceMac}, 15000); log(r.message || '已停止'); serverPlaying = ''; setSource('无', false); }
+  catch(e){ log('停止失败：' + e.message); }
+  setBusy(false); loadServerList();
+};
+
+/* ── 3) 本地 AVI（设备 SD 卡） ── */
+let aviPlaying = '';
+async function loadAviList(){
+  const box = $('aviList');
+  if (!deviceMac) { box.innerHTML = '<div class="file-empty">缺少 device_id</div>'; return; }
+  box.innerHTML = '<div class="file-empty">读取设备 SD 卡…</div>';
+  try {
+    const r = await exec('avi_list', {mac: deviceMac}, 15000);
+    if (!r.ok) throw new Error(r.message || '读取失败');
+    const items = (r.data && r.data.items) || [];
+    if (!items.length) { box.innerHTML = `<div class="file-empty">${(r.data && r.data.dir) || '/sdcard/video'} 下没有 .avi 文件</div>`; return; }
+    box.innerHTML = items.map(it => `
+      <div class="file${aviPlaying === it.path ? ' playing' : ''}" data-path="${it.path}" data-name="${it.name}">
+        <span class="file-name">${it.name}</span>
+        <span class="file-size">${fmtSize(it.size)}</span>
+        <span class="file-go">▶ 播放</span>
+      </div>`).join('');
+    box.querySelectorAll('.file').forEach(el => {
+      el.onclick = () => playAvi(el.dataset.path, el.dataset.name);
+    });
+  } catch (e) {
+    box.innerHTML = `<div class="file-empty">读取失败：${e.message}</div>`;
+  }
+}
+
+async function playAvi(path, name){
+  if (STATE.busy) { log('正在处理上一个请求，请稍候…'); return; }
+  setBusy(true, 'aviStopBtn');
+  setSource('本地 AVI ' + name, true);
+  aviPlaying = path;
+  log(`正在让设备播放本地 AVI：${name}…`);
+  try {
+    const r = await exec('avi_play', {mac: deviceMac, path: path}, 30000);
+    if (!r.ok) throw new Error(r.message || '播放失败');
+    log(`已开始播放：${name}\n设备直接从 SD 卡解码，播放期间不联网`);
+  } catch (e) {
+    aviPlaying = ''; setSource('无', false);
+    log('播放失败：' + e.message);
+  } finally {
+    setBusy(false); loadAviList();
+  }
+}
+$('aviRefresh').onclick = () => loadAviList();
+$('aviStopBtn').onclick = async () => {
+  log('正在停止本地 AVI…');
+  try {
+    const r = await exec('avi_stop', {mac: deviceMac}, 20000);
+    log(r.message ? (r.ok ? '已停止：' + r.message : '停止失败：' + r.message) : (r.ok ? '已停止' : '停止失败'));
+    if (r.ok) { aviPlaying = ''; setSource('无', false); }
+  } catch(e){ log('停止失败：' + e.message); }
+  loadAviList();
+};
+
+/* ── 4) 本地 SD 卡文件（.vvp 等，SD 模式） ── */
+let sdPlaying = '';
+async function loadSdList(){
+  const box = $('sdList');
+  if (!deviceMac) { box.innerHTML = '<div class="file-empty">缺少 device_id</div>'; return; }
+  box.innerHTML = '<div class="file-empty">读取设备 SD 卡…</div>';
+  try {
+    const r = await exec('sd_files', {mac: deviceMac}, 20000);
+    if (!r.ok) throw new Error(r.message || '读取失败');
+    const items = (r.data && r.data.items) || [];
+    if (!items.length) { box.innerHTML = `<div class="file-empty">${(r.data && r.data.dir) || '/sdcard/video'} 下没有片源</div>`; return; }
+    box.innerHTML = items.map(it => `
+      <div class="file${sdPlaying === it.name ? ' playing' : ''}" data-name="${it.name}">
+        <span class="file-name">${it.name}</span>
+        <span class="file-size">${fmtSize(it.size)}</span>
+        <span class="file-go">▶ 播放</span>
+      </div>`).join('');
+    box.querySelectorAll('.file').forEach(el => {
+      el.onclick = () => playSd(el.dataset.name);
+    });
+  } catch (e) {
+    box.innerHTML = `<div class="file-empty">读取失败：${e.message}</div>`;
+  }
+}
+
+function playSd(name){
+  sdPlaying = name;
+  const asset = name.replace(/\.(vvp|mp3\.b64)$/i, '');
+  runJob('play', {mac: deviceMac, asset: asset}, `正在准备 SD 卡片源 ${name}…`,
+         'SD 卡文件 ' + name, 'sdStopBtn');
+}
+$('sdRefresh').onclick = () => loadSdList();
+$('sdStopBtn').onclick = async () => {
+  log('正在停止…');
+  try { const r = await exec('stop', {mac: deviceMac}, 15000); log(r.message || '已停止'); sdPlaying = ''; setSource('无', false); }
+  catch(e){ log('停止失败：' + e.message); }
+  setBusy(false); loadSdList();
+};
+
+/* ── 启动 ── */
+async function refresh(){
+  $('deviceLabel').textContent = deviceMac || '未指定';
+  try {
+    const st = await exec('status', {mac: deviceMac}, 10000);
+    $('onlineBadge').textContent = st.online ? '在线' : '离线';
+    $('onlineBadge').className = 'badge' + (st.online ? '' : ' off');
+    const sc = st.screen || {};
+    $('screenInfo').textContent = sc.w ? `${sc.w}×${sc.h}` + (sc.reported ? '（设备上报）' : '（默认）') : '--';
+  } catch (e) {
+    $('onlineBadge').textContent = '未知';
+  }
+}
+
+refresh();
+loadServerList();
+loadAviList();
+loadSdList();
+</script>
+</body>
+</html>

@@ -1,0 +1,25 @@
+{
+    "id": "video_player",
+    "name": "视频播放器",
+    "version": "0.1.0",
+    "author": "system",
+    "description": "把视频/动图转成 240x240 的 JPEG 帧，推到设备 SD 卡上逐帧播放",
+    "api_version": "1.0",
+    "optional": true,
+    "frontend": true,
+    "frontend_config": {
+        "nav_label": "视频",
+        "nav_icon": "grid",
+        "width": "full"
+    },
+    "requires": [],
+    "permissions": [
+        "network",
+        "device",
+        "file_read",
+        "file_write",
+        "subprocess",
+        "env_read"
+    ],
+    "config_fields": []
+}
