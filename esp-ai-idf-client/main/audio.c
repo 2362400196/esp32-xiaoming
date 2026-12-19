@@ -361,6 +361,35 @@ static void spk_restore_es8311_clock(void)
 }
 #endif
 
+// 扬声器链路"真正播完"的判定：数据写进 I2S TX DMA 不等于出声结束，
+// 队列里剩下的样本还要播完（这就是 client_out_audio_over 早报的根因：
+// 旧代码只看"流缓冲空了"，服务端收到回执时喇叭里还有声音）。
+// 队列深度按硬件配置折算成时长：
+//   ES8311 全双工：wakeup.c 12(desc) × 240(frame) 样本 @16kHz = 180ms
+//   I2S 直连：     SPK_DMA_DESC_NUM × SPK_DMA_FRAME_NUM @24kHz = 480ms
+// 多留 60ms 余量：分片写入时队列不一定满（实际剩余 ≤ 队列深度），
+// 再加上任务调度/解码抖动，宁可晚报几十毫秒，也不要早报。
+#if defined(AUDIO_SCHEME_ES8311)
+#define SPK_DMA_DEPTH_MS          180
+#else
+#define SPK_DMA_DEPTH_MS          480
+#endif
+#define SPK_DMA_DRAIN_MARGIN_MS   60
+// 蓝牙 A2DP 链路自带更深且不受本地 DMA 时钟约束，按 500ms 估
+#define SPK_BT_DRAIN_MS           500
+
+static bool spk_i2s_hw_drained(void)
+{
+    int64_t last_us = s_last_i2s_write_us;
+    if (last_us <= 0) {
+        return true;   // 本次播放从未写过 I2S（无声音可播），视为已排空
+    }
+    int64_t need_ms = (bt_speaker_route_active() ? SPK_BT_DRAIN_MS
+                                                 : SPK_DMA_DEPTH_MS) + SPK_DMA_DRAIN_MARGIN_MS;
+    int64_t elapsed_ms = (esp_timer_get_time() - last_us) / 1000;
+    return elapsed_ms >= need_ms;
+}
+
 // 确保 MP3 解码器已分配（延迟分配，C3 内存优化）
 // helix 解码器结构约 45KB（8 块独立 malloc），启动阶段不分配，
 // 首次播放时才申请，避免与 WebSocket/音频初始化抢堆。
@@ -629,8 +658,15 @@ static void spk_task(void *arg)
         pending_now = s_spk_pending_len;
         if (s_audio_mutex) xSemaphoreGive(s_audio_mutex);
         if (s_spk_wait_drain && xStreamBufferBytesAvailable(s_spk_stream) == 0 && got == 0 && pending_now == 0) {
-            // StreamBuffer 空了且无新数据，等 I2S DMA 播完最后的数据
-            vTaskDelay(pdMS_TO_TICKS(400));
+            // 流缓冲空了，但最后一块 PCM 还在 I2S TX DMA 队列里排队。
+            // 必须等硬件把这部分播完才置 drain_done（= 上报 client_out_audio_over），
+            // 否则服务端以为这页已经念完，提前推进/翻页，用户听到的就是"页面被掐断"。
+            // 等待期间若有新数据到达（audio_spk_write 会清 wait_drain / 流里来数据），
+            // 本循环下一轮重新判断，回到正常播放流程。
+            if (!spk_i2s_hw_drained()) {
+                vTaskDelay(pdMS_TO_TICKS(20));
+                continue;
+            }
             s_spk_wait_drain = false;
             s_spk_ing = false;
             s_spk_drain_done = true;
@@ -1433,19 +1469,31 @@ esp_err_t audio_spk_write(const uint8_t *data, size_t len)
     // 仅在缓冲区溢出时上报流控通知服务端减速。
     // 这与 Arduino 客户端的行为一致（Arduino 不发送 client_available_audio）。
 
-    // 阻塞写入：等待缓冲区有空间，不丢数据
-    // 超时 1000ms，spk_task 消费速率 ~8KB/s，1秒可腾出 ~8KB 空间
-    // 过短超时会导致 MP3 数据丢失 → 解码出杂音
-    size_t written = xStreamBufferSend(s_spk_stream, data, len, pdMS_TO_TICKS(1000));
+    // 短阻塞写入：既给 TCP 反压，又不能把 WebSocket 收包任务拖住。
+    // 本函数在 esp_websocket_client 的事件回调里执行（事件是在客户端任务里同步
+    // 派发的），旧版阻塞 1000ms 期间收包/心跳全停，实测拖出
+    // "transport_ws: Error read data(-1) / errno=11" 直接断链、正在播的页面被掐断。
+    // 300ms 下 spk_task（~8KB/s）仍能腾出 ~2.4KB 空间，配合 50KB 流缓冲足够；
+    // 真到写不完说明已经落后数秒，丢帧 + 上报流控让服务端减速，比断链好。
+    size_t written = xStreamBufferSend(s_spk_stream, data, len, pdMS_TO_TICKS(300));
     if (written < len) {
         s_spk_overflow = true;
-        ESP_LOGW(TAG, "缓冲区写入不足: %d/%d bytes", (int)written, (int)len);
+        static uint32_t s_tts_dropped_total = 0;
+        s_tts_dropped_total += (uint32_t)(len - written);
+        ESP_LOGW(TAG, "缓冲区写入不足: %d/%d bytes (累计丢弃 %u KB)",
+                 (int)written, (int)len, s_tts_dropped_total / 1024);
         // 仅在溢出时上报流控，通知服务端减速
         send_flow_control();
     }
 
     return ESP_OK;
 }
+
+// #region debug-point drop
+// 只读计数器：视频/对讲走 PCM 通道时被丢掉多少字节。丢掉的字节如果仍被
+// 调用方计入"已喂"，音频主时钟就会虚高（画面越播越快）。
+static volatile uint32_t s_video_pcm_drop_total = 0;
+// #endregion
 
 // ==================== 对讲：PCM 直通播放 ====================
 esp_err_t audio_spk_intercom_start(void)
@@ -1496,12 +1544,53 @@ esp_err_t audio_spk_write_pcm(const uint8_t *data, size_t len)
     if (written < len) {
         static uint32_t s_pcm_drop = 0;
         s_pcm_drop += (uint32_t)(len - written);
+        s_video_pcm_drop_total += (uint32_t)(len - written);   // #region debug-point drop
         if (s_pcm_drop >= 32 * 1024) {
             ESP_LOGW(TAG, "对讲播放缓冲不足，累计丢弃 %u KB", s_pcm_drop / 1024);
             s_pcm_drop = 0;
         }
     }
     return ESP_OK;
+}
+
+// ==================== 本地视频：PCM 音轨直通 ====================
+// 视频播放器自己从 SD 读出/解码好的 16kHz/16bit/mono PCM，走与对讲相同的
+// spk_task PCM 分支。单独命名是为了让调用方语义清晰，也方便以后给视频加
+// 独立的音量/静音策略。
+esp_err_t audio_video_start(void)
+{
+    return audio_spk_intercom_start();
+}
+
+esp_err_t audio_video_stop(void)
+{
+    return audio_spk_intercom_stop();
+}
+
+esp_err_t audio_video_write_pcm(const uint8_t *data, size_t len)
+{
+    return audio_spk_write_pcm(data, len);
+}
+
+// #region debug-point drop
+uint32_t audio_video_pcm_drop_bytes(void)
+{
+    return s_video_pcm_drop_total;
+}
+// #endregion
+
+int audio_video_buffered_ms(void)
+{
+    if (s_spk_stream == NULL) return 0;
+    const int bytes_per_ms = (SPK_SAMPLE_RATE / 1000) * (int)sizeof(int16_t);
+    size_t bytes = xStreamBufferBytesAvailable(s_spk_stream);
+    return (int)(bytes / (size_t)bytes_per_ms) + SPK_DMA_DEPTH_MS;
+}
+
+size_t audio_video_stream_bytes(void)
+{
+    if (s_spk_stream == NULL) return 0;
+    return xStreamBufferBytesAvailable(s_spk_stream);
 }
 
 // ==================== 对讲：AFE 后 PCM 上行 ====================
@@ -1781,6 +1870,11 @@ esp_err_t audio_spk_wait_drain(void)
 // 由 WebSocket handler 定期调用，检查播放完成并发送确认
 bool audio_spk_check_drain_done(void)
 {
+    // 兜底：即使 drain_done 已被其它路径置位（看门狗/无进展保护等），
+    // 只要 I2S TX DMA 里还有没播完的样本就不算播完，不能上报 client_out_audio_over。
+    if (!spk_i2s_hw_drained()) {
+        return false;
+    }
     bool done = false;
     // s_spk_drain_done 被 spk_task 写入，读改操作需加锁保护
     if (s_audio_mutex) xSemaphoreTake(s_audio_mutex, portMAX_DELAY);

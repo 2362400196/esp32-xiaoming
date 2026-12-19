@@ -271,6 +271,7 @@ void app_main(void)
     esp_log_level_set("gif_downloader", ESP_LOG_INFO); // 表情包下载耗时诊断
     esp_log_level_set("game_mode", ESP_LOG_INFO);  // 游戏同步/菜单（无 SD 卡内置存储同步）
     esp_log_level_set("sdcard", ESP_LOG_INFO);     // SD 卡挂载/目录
+    esp_log_level_set("video", ESP_LOG_INFO);      // 本地视频播放（帧率/解码/DMA 等待统计）
     esp_log_level_set("bt_spk", ESP_LOG_INFO);     // 蓝牙音箱 A2DP（扫描/连接/重采样诊断）
     esp_log_level_set("cmd_btspk", ESP_LOG_INFO);  // 蓝牙音箱指令收发
     esp_log_level_set("BTDM_INIT", ESP_LOG_INFO);  // 经典蓝牙控制器初始化（版本/init OK/各阶段失败）

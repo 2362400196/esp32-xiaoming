@@ -681,6 +681,8 @@ extern void register_battery_commands(void);
 extern void register_network_commands(void);
 extern void register_sd_commands(void);
 extern void register_bt_speaker_commands(void);
+extern void register_video_commands(void);
+extern void register_avi_commands(void);
 
 void register_callback_commands(void)
 {
@@ -714,6 +716,13 @@ void register_callback_commands(void)
     register_sd_commands();
     // 注册蓝牙音箱指令（AI 工具 bt_speaker_connect / disconnect 使用）
     register_bt_speaker_commands();
+    // 注册本地带音轨视频播放指令（服务端 video_player 插件使用）
+    register_video_commands();
+    // 注册 SD 卡 AVI（MJPEG+PCM）播放指令：独立格式分支，走 video_play_avi
+    register_avi_commands();
+    // 注册纯下行测速指令（判断"不走 SD 的边下边播"是否可行）
+    extern void register_net_bench_commands(void);
+    register_net_bench_commands();
 
     // 创建逐段渲染定时器（Arduino 500ms）
     if (s_llm_timer == NULL) {

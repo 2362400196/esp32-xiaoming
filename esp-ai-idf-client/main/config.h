@@ -160,6 +160,7 @@ bool wifi_is_provisioning(void);         // 当前是否处于配网模式（开
 esp_err_t wifi_switch_to(const char *ssid, const char *password);  // 切换到指定 WiFi（设置页）
 bool wifi_get_ip_str(char *buf, size_t buf_len);  // 当前 IPv4 地址（未连接返回 false）
 int wifi_get_rssi(void);                 // 信号强度 dBm（-127 = 未连接）
+uint32_t wifi_get_reconnect_count(void); // 开机以来 WiFi 断开重连次数（区分设备 RF vs 对端）
 bool wifi_get_ssid(char *buf, size_t buf_len);    // 当前路由器名称（未连接返回 false）
 
 // 会话看门狗（main.c 实现，websocket.c 在收到服务端数据 / iat_start 时调用）
@@ -171,6 +172,8 @@ esp_err_t websocket_send_text(const char *text);
 esp_err_t websocket_send_text_nb(const char *text);
 esp_err_t websocket_send_binary(const uint8_t *data, size_t len);
 bool websocket_is_connected(void);
+/* 应用层心跳超时门限（ms）：默认 45s；媒体推流期间调到 6s，静默即判死链重连 */
+void websocket_set_keepalive_timeout_ms(int ms);
 // WS"真活着"：在线且最近 20 秒收到过服务端数据（区分蓝牙挤瘫 WiFi 的黑洞死链）
 bool websocket_link_fresh(void);
 // 当前是否处于"ASR 已结束、会话还没结束"的思考窗（iat_end → session_end）。
@@ -219,6 +222,21 @@ esp_err_t audio_spk_write(const uint8_t *data, size_t len);
 esp_err_t audio_spk_intercom_start(void);
 esp_err_t audio_spk_intercom_stop(void);
 esp_err_t audio_spk_write_pcm(const uint8_t *data, size_t len);
+// 本地视频播放：音轨 PCM 直通（与对讲共用底层 PCM 通道，但独立命名，
+// 避免调用方误以为在打电话）。采样率固定 SPK_SAMPLE_RATE、单声道 16bit。
+esp_err_t audio_video_start(void);
+esp_err_t audio_video_stop(void);
+esp_err_t audio_video_write_pcm(const uint8_t *data, size_t len);
+// 已送入但尚未播出的音频时长（含 I2S DMA 管道），用于以音频为主时钟做帧同步
+int audio_video_buffered_ms(void);
+// 仅流缓冲区中尚未被 spk_task 取走的字节数（用于判断音频是否送完）
+size_t audio_video_stream_bytes(void);
+uint32_t audio_video_pcm_drop_bytes(void);   // #region debug-point sd-clock
+// 网络边下边播：websocket.c 收到 session_id="2000"/"2001" 的二进制消息时投递到此。
+// 返回 false 表示当前没有网络播放会话（帧被直接丢弃）。
+bool video_net_is_active(void);
+bool video_net_push_frame(const uint8_t *data, size_t len);
+bool video_net_push_audio(const uint8_t *data, size_t len, bool eof);
 // 对讲麦克风：AFE 做 AEC 后把上行 PCM 交给内部发送任务
 esp_err_t audio_intercom_start(void);
 /* 开机预创建对讲发送任务（常驻，通话间复用） */

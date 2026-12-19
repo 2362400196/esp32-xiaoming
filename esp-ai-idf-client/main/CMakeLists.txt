@@ -2,7 +2,24 @@
 # 注意：ESP-IDF 组件 CMakeLists 会被 component_get_requirements 以 script 模式解析，
 # 该模式不支持 CONFIGURE_DEPENDS，故不能添加；新增 .c 文件后需触发重新配置
 # （idf.py reconfigure 或修改本文件）才会被 GLOB 收集到。
+#
+# 2026-12-17: 新增 commands/video_commands.c（固件视频播放）。如果你用的是
+# 之前就存在的 build 目录，GLOB 不会自动发现新文件，会出现
+# `undefined reference to register_video_commands`；本行改动会触发 CMake
+# 重新配置，正常的 `idf.py build` 即可。仍报错时执行 `idf.py reconfigure`
+# 或删掉 build 目录后重编。
 file(GLOB COMMAND_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/commands/*.c")
+# 显式再挂一次视频指令源文件（REMOVE 去重）：即使某个构建脚本用旧的源列表，
+# 只要重新配置过就一定能编进来。
+set(VIDEO_COMMAND_SRC "${CMAKE_CURRENT_SOURCE_DIR}/commands/video_commands.c")
+list(REMOVE_ITEM COMMAND_SOURCES "${VIDEO_COMMAND_SRC}")
+list(APPEND COMMAND_SOURCES "${VIDEO_COMMAND_SRC}")
+# 2026-12-18: 新增 commands/avi_player.c（SD 卡 AVI：MJPEG + PCM）。
+# 与上面同理，显式挂一次并触发重新配置，避免旧 build 目录 GLOB 漏文件导致
+# `undefined reference to register_avi_commands`。
+set(AVI_COMMAND_SRC "${CMAKE_CURRENT_SOURCE_DIR}/commands/avi_player.c")
+list(REMOVE_ITEM COMMAND_SOURCES "${AVI_COMMAND_SRC}")
+list(APPEND COMMAND_SOURCES "${AVI_COMMAND_SRC}")
 
 # 部分外设 Lua 驱动模块仅在特定芯片可用，按目标条件加入（S3 保持不变，C3 等自动剔除）：
 # - touch:    ESP32 / S2 / S3 / C2 / C6 支持（C3/C5/P4 无 touch 外设）
@@ -203,6 +220,7 @@ idf_component_register(
              esp_websocket_client esp_lcd esp_timer cjson esp-sr esp_http_server
              bt
              espressif__esp_new_jpeg
+             esp_driver_jpeg
              ${PROV_REQUIRES}
              esp_adc app_update spiffs
              fatfs sdmmc esp_driver_sdmmc

@@ -41,6 +41,14 @@ static int s_retry_num = 0;
 static esp_netif_t *s_sta_netif = NULL;
 // volatile: 跨任务访问（事件任务写、其他任务读），int8_t 写入在 ESP32 上原子
 volatile int8_t s_wifi_rssi = -127;  // 当前 WiFi RSSI 值，供 eeui_port 信号图标使用（-127 表示未连接）
+/* 断线重连计数：把"设备 RF 掉了"和"AP/上行侧掉了"分开看时，断流前后
+   这个计数有没有涨是决定性证据（不涨 = 链路没掉事件，问题在对端）。 */
+static volatile uint32_t s_wifi_reconn = 0;
+
+uint32_t wifi_get_reconnect_count(void)
+{
+    return s_wifi_reconn;
+}
 
 static bool s_provisioning_mode = false;
 
@@ -83,6 +91,7 @@ static void event_handler(void *arg, esp_event_base_t event_base,
         }
         wifi_event_sta_disconnected_t *discon = (wifi_event_sta_disconnected_t *)event_data;
         s_wifi_rssi = -127;
+        s_wifi_reconn++;
         int retry;
         taskENTER_CRITICAL(&s_wifi_lock);
         retry = s_retry_num;
@@ -602,10 +611,14 @@ bool wifi_get_ip_str(char *buf, size_t buf_len)
 int wifi_get_rssi(void)
 {
     // 图标/界面定时轮询：直接从驱动取当前值刷新缓存，信号会随环境变化，
-    // 也覆盖重连后未走 wifi_after_connected 的场景
+    // 也覆盖重连后未走 wifi_after_connected 的场景。
+    // 取不到 AP 记录（链路已断/驱动失联）必须返回 -127 而不是上一次的缓存值：
+    // 缓存值会让断流诊断误判成"信号一直很好"，实测排障时就踩过。
     wifi_ap_record_t ap_info;
     if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
         s_wifi_rssi = ap_info.rssi;
+    } else {
+        s_wifi_rssi = -127;
     }
     return s_wifi_rssi;
 }

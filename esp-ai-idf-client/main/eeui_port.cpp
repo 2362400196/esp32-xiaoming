@@ -25,6 +25,7 @@
 #include "esp_lcd_panel_ops.h"
 #include "esp_wifi.h"
 #include "esp_http_client.h"
+#include "esp_crt_bundle.h"
 #include "esp_jpeg_dec.h"
 
 #include "lvgl.h"
@@ -221,6 +222,13 @@ static volatile int s_emo_dl_progress = 0;   // 真实下载进度 0-100（下�
 static int s_screen_width = 240;
 static int s_screen_height = 240;
 
+// ==================== 视频直推帧状态（供 DMA 完成回调判断语义） ====================
+// s_video_direct 为真时，DMA 完成回调不再调用 lv_disp_flush_ready（此时 LVGL
+// 重绘已暂停，喷 flush_ready 会把它的 flush 状态机搅乱），而是给直推路径的
+// 计数信号量放行——视频任务靠它知道"第 N 帧的 SPI 传输真的发出去了"。
+static volatile bool s_video_direct = false;
+static SemaphoreHandle_t s_vd_done_sem = NULL;
+
 // 音量、信号 UI 结构体（前移以便 ui_reorder_layers 引用）
 struct VolumeUI {
     lv_obj_t *icon;        // 音量图标（canvas）
@@ -274,6 +282,14 @@ static bool IRAM_ATTR on_color_trans_done_cb(esp_lcd_panel_io_handle_t panel_io,
                                               esp_lcd_panel_io_event_data_t *edata,
                                               void *user_ctx)
 {
+    if (s_video_direct) {
+        if (s_vd_done_sem) {
+            BaseType_t hp = pdFALSE;
+            xSemaphoreGiveFromISR(s_vd_done_sem, &hp);
+            if (hp == pdTRUE) portYIELD_FROM_ISR();
+        }
+        return false;
+    }
     lv_display_t *disp = (lv_display_t *)user_ctx;
     if (disp) lv_disp_flush_ready(disp);
     return false;
@@ -497,6 +513,12 @@ esp_err_t eeui_port_init(void)
     io_config.lcd_param_bits = 8;
     io_config.spi_mode = 0;
     io_config.trans_queue_depth = 3;
+    /* 视频直推帧把 PSRAM 里的整帧 RGB565（115200B）直接交给 SPI DMA。
+       不开这个标志时 esp_lcd 会为每笔传输 malloc 一块同等大小的内部堆缓冲
+       再 memcpy 一次（spicommon_dma_setup_priv_buffer），115KB 内部堆根本分
+       不出来，帧率会掉到个位数。开了以后 DMA 直接读 PSRAM，零拷贝。
+       LVGL 自己的刷新缓冲在内部 RAM，走不到这条分支，行为不变。 */
+    io_config.flags.psram_dma_direct = 1;
     ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)SPI2_HOST,
                                               &io_config, &panel_io));
 
@@ -2518,6 +2540,11 @@ static uint8_t *http_download_to_psram(const char *url, size_t *out_len)
     cfg.timeout_ms = 15000;
     cfg.buffer_size = 4096;
     cfg.max_redirection_count = 3;
+    /* HTTPS 必须配置证书校验方式：缺省 crt_bundle_attach 时 esp-tls 的 mbedtls
+       会在 ssl_setup 阶段报 ESP_ERR_MBEDTLS_SSL_SETUP_FAILED（0x8017），HTTPS
+       下载直接失败（绘本图片全部下载不成 → 设备只剩朗读声、看不到插画）。
+       gif_downloader/ota_update/sd_commands 都用内置证书包，这里保持一致。 */
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) return NULL;
 
@@ -2820,6 +2847,682 @@ void eeui_port_show_image(const char *json_str)
 
     cJSON_Delete(root);
     lvgl_unlock();
+}
+
+// ==================== 本地视频播放（firmware video_play） ====================
+// 不下载、不每帧重建对象：JPEG 直接解码到轮换的 PSRAM 像素缓冲，
+// 再刷新同一个 lv_image。三缓冲是为了让 LVGL 异步刷新上一帧时，
+// 解码器不会覆盖它正在读的像素。
+#define VIDEO_FRAME_W 240
+#define VIDEO_FRAME_H 240
+#define VIDEO_BUF_BYTES (VIDEO_FRAME_W * VIDEO_FRAME_H * 2)
+#define VIDEO_BUF_COUNT 3
+
+static lv_obj_t *s_video_img = NULL;
+static lv_image_dsc_t s_video_dsc;
+static uint8_t *s_video_bufs[VIDEO_BUF_COUNT] = {NULL, NULL, NULL};
+static int s_video_buf_idx = 0;
+static bool s_video_active = false;
+static int s_video_last_w = 0;
+static int s_video_last_h = 0;
+
+// 把 JPEG 解码到调用方给的 RGB565 缓冲；比 jpeg_decode_to_rgb565 少一次
+// 分配/拷贝，视频逐帧路径用这个。
+// be=true 输出 RGB565_BE（屏幕字节序，直推用），false 输出 RGB565_LE（LVGL 用）。
+static bool hw_jpeg_decode_rgb565(const uint8_t *in, size_t in_len, uint8_t *out,
+                                  size_t out_cap, int *out_w, int *out_h, bool be);
+
+static bool jpeg_decode_into_rgb565_ex(const uint8_t *jpeg_data, size_t jpeg_len,
+                                       uint8_t *out, size_t out_cap,
+                                       int *out_w, int *out_h, bool be)
+{
+    if (hw_jpeg_decode_rgb565(jpeg_data, jpeg_len, out, out_cap, out_w, out_h, be)) {
+        return true;
+    }
+    jpeg_dec_config_t cfg = DEFAULT_JPEG_DEC_CONFIG();
+    cfg.output_type = be ? JPEG_PIXEL_FORMAT_RGB565_BE : JPEG_PIXEL_FORMAT_RGB565_LE;
+
+    jpeg_dec_handle_t dec = NULL;
+    if (jpeg_dec_open(&cfg, &dec) != JPEG_ERR_OK) {
+        return false;
+    }
+    jpeg_dec_io_t io = {};
+    io.inbuf = (uint8_t *)jpeg_data;
+    io.inbuf_len = (int)jpeg_len;
+
+    jpeg_dec_header_info_t info = {};
+    if (jpeg_dec_parse_header(dec, &io, &info) != JPEG_ERR_OK) {
+        jpeg_dec_close(dec);
+        return false;
+    }
+    int outbuf_len = 0;
+    if (jpeg_dec_get_outbuf_len(dec, &outbuf_len) != JPEG_ERR_OK ||
+        outbuf_len <= 0 || (size_t)outbuf_len > out_cap) {
+        jpeg_dec_close(dec);
+        return false;
+    }
+    io.outbuf = out;
+    io.out_size = outbuf_len;
+    bool ok = (jpeg_dec_process(dec, &io) == JPEG_ERR_OK);
+    jpeg_dec_close(dec);
+    if (ok) {
+        *out_w = info.width;
+        *out_h = info.height;
+    }
+    return ok;
+}
+
+static bool jpeg_decode_into_rgb565(const uint8_t *jpeg_data, size_t jpeg_len,
+                                    uint8_t *out, size_t out_cap,
+                                    int *out_w, int *out_h)
+{
+    return jpeg_decode_into_rgb565_ex(jpeg_data, jpeg_len, out, out_cap, out_w, out_h, false);
+}
+
+#if defined(SOC_JPEG_DECODE_SUPPORTED) && SOC_JPEG_DECODE_SUPPORTED
+#include "driver/jpeg_decode.h"
+
+/* 硬件 JPEG 解码（ESP32-S31 自带 JPEG 解码单元，SOC_JPEG_DECODE_SUPPORTED=1）。
+   esp_new_jpeg 是纯软件实现（无 SIMD/汇编加速），实测 240x240 一帧 20~23ms；
+   硬件解析一帧只要几毫秒，是网络/SD 两条播放路径共同的提速点。
+   硬件引擎拿不到或单帧失败时返回 false，调用方自动退回软解，不影响任何现有功能。 */
+static jpeg_decoder_handle_t s_hw_jdec = NULL;
+/* 网络路径硬解会花屏，勿开（软解是用户确认能看的基线）。
+   代码保留，留给以后单独评估（例如只给 SD 路径开、或换尺寸/换 stride 处理再试）。 */
+static bool s_hw_jdec_dead = true;
+static int8_t s_hw_verified = 0;   /* 0=未校验 1=通过 -1=判定不可用 */
+
+/* 首帧自检：硬解出来的 RGB565 和软解逐像素比一遍。字节序/通道顺序搞错时
+   两者差异会非常大，这里能自动发现并永久退回软解，不会把偏色/花屏带上屏。
+   必须按各自的行距取像素：硬件输出按 16 像素对齐补边（200 宽 → 行距 208），
+   软解输出是紧凑行距（=width）。原来当成两段等宽连续内存逐字节比，
+   200x200 这种非 16 倍数宽度的帧第一行之后就全部错位，被误判成"硬解不一致"
+   而永久退回软解（实测日志：硬件 JPEG 首帧自检: 不一致，退回软解）。 */
+static bool hw_output_sane(const uint8_t *hw, size_t hw_stride_px,
+                           const uint8_t *sw, size_t sw_stride_px,
+                           int w, int h)
+{
+    if (w <= 0 || h <= 0) return false;
+    size_t total = (size_t)w * h;
+    size_t step = total / 512;
+    if (step == 0) step = 1;
+    size_t bad = 0, checked = 0;
+    for (size_t i = 0; i < total; i += step) {
+        const uint8_t *a = hw + ((i / (size_t)w) * hw_stride_px + (i % (size_t)w)) * 2;
+        const uint8_t *b = sw + ((i / (size_t)w) * sw_stride_px + (i % (size_t)w)) * 2;
+        int dr = abs(((a[0] >> 3) & 0x1F) - ((b[0] >> 3) & 0x1F));
+        int dg = abs((((a[0] & 0x07) << 3) | (a[1] >> 5)) -
+                     (((b[0] & 0x07) << 3) | (b[1] >> 5)));
+        int db = abs((a[1] & 0x1F) - (b[1] & 0x1F));
+        checked++;
+        if (dr > 8 || dg > 12 || db > 8) bad++;
+    }
+    return checked > 0 && (bad * 100 / checked) < 5;   /* 允许 5% 误差像素 */
+}
+
+static int s_hw_stride_px = 0;   // 最近一次解码输出的行距（像素），0=按紧凑处理
+/* 每次直推开始时重置：硬解失败原因最多打 3 条，避免每帧刷屏；
+   解码路径计数（硬解/软解各多少帧）在直推结束时汇总打印，用来确认
+   "16 对齐尺寸是否真的被硬件接手"。 */
+static int s_hw_diag_left = 0;
+static int s_vd_hw_cnt = 0;
+static int s_vd_sw_cnt = 0;
+
+#define HW_DIAG(...) do { if (s_hw_diag_left > 0) { s_hw_diag_left--; ESP_LOGW("eeui", __VA_ARGS__); } } while (0)
+
+static bool hw_jpeg_decode_rgb565(const uint8_t *in, size_t in_len,
+                                  uint8_t *out, size_t out_cap,
+                                  int *out_w, int *out_h, bool be)
+{
+    s_hw_stride_px = 0;   // 默认按紧凑行距；成功时改成实际对齐行距
+    if (s_hw_jdec_dead) return false;
+    if (s_hw_jdec == NULL) {
+        jpeg_decode_engine_cfg_t eng = {};
+        eng.intr_priority = 0;
+        eng.timeout_ms = 200;          /* 单帧上限，远大于实际耗时 */
+        if (jpeg_new_decoder_engine(&eng, &s_hw_jdec) != ESP_OK || s_hw_jdec == NULL) {
+            s_hw_jdec = NULL;
+            s_hw_jdec_dead = true;
+            ESP_LOGW("eeui", "硬件 JPEG 解码引擎不可用，退回软解");
+            return false;
+        }
+        ESP_LOGI("eeui", "硬件 JPEG 解码引擎已启用");
+    }
+    jpeg_decode_picture_info_t pic = {};
+    esp_err_t ierr = jpeg_decoder_get_info(in, (uint32_t)in_len, &pic);
+    if (ierr != ESP_OK) {
+        HW_DIAG("硬解失败@get_info: err=%d jpeg=%uB", (int)ierr, (unsigned)in_len);
+        return false;
+    }
+    /* YUV420/422 的输出按 16 像素对齐补边，缓冲要按对齐后的尺寸算 */
+    uint32_t bw = (pic.width + 15u) & ~15u;
+    uint32_t bh = (pic.height + 15u) & ~15u;
+    uint32_t need = bw * bh * 2u;
+    if ((size_t)need > out_cap) {
+        HW_DIAG("硬解失败@容量: 帧 %ux%u 对齐 %ux%u 需 %uB > 缓冲 %dB",
+                (unsigned)pic.width, (unsigned)pic.height,
+                (unsigned)bw, (unsigned)bh, (unsigned)need, (int)out_cap);
+        return false;
+    }
+    /* 输出缓冲真实行距 = 对齐后的 bw（不是 width）。取帧的代码必须按这个
+       行距取行首，否则 160x90 这类宽不是 16 倍数的帧会逐行错位（斜纹/剪切）。 */
+    s_hw_stride_px = (int)bw;
+
+    jpeg_decode_cfg_t dcfg = {};
+    dcfg.output_format = JPEG_DECODE_OUT_FORMAT_RGB565;
+    dcfg.rgb_order = JPEG_DEC_RGB_ELEMENT_ORDER_BGR;
+    dcfg.conv_std = JPEG_YUV_RGB_CONV_STD_BT601;
+    uint32_t out_size = 0;
+    esp_err_t perr = jpeg_decoder_process(s_hw_jdec, &dcfg, in, (uint32_t)in_len, out, need,
+                                          &out_size);
+    if (perr != ESP_OK || out_size == 0) {
+        HW_DIAG("硬解失败@process: err=%d out=%uB 帧 %ux%u 对齐 %ux%u 需 %uB",
+                (int)perr, (unsigned)out_size, (unsigned)pic.width, (unsigned)pic.height,
+                (unsigned)bw, (unsigned)bh, (unsigned)need);
+        return false;
+    }
+    /* 面板要 RGB565_BE：硬件出来是 16 位小端，这里按 32 位整体交换高低字节 */
+    if (be) {
+        uint32_t *p = (uint32_t *)out;
+        size_t n = out_size / 4;
+        for (size_t i = 0; i < n; i++) {
+            uint32_t v = p[i];
+            p[i] = ((v & 0x00FF00FFu) << 8) | ((v & 0xFF00FF00u) >> 8);
+        }
+        size_t tail = out_size / 2 - n * 2;   /* 剩余 1 个像素（奇数像素） */
+        if (tail) {
+            uint8_t *b = out + out_size - 2;
+            uint8_t t = b[0]; b[0] = b[1]; b[1] = t;
+        }
+    }
+    if (out_w) *out_w = (int)pic.width;
+    if (out_h) *out_h = (int)pic.height;
+
+    /* 第一次成功解码后做一次软解比对，确认颜色/字节序没搞反 */
+    if (s_hw_verified == 0) {
+        size_t bytes = (size_t)out_size;
+        uint8_t *ref = (uint8_t *)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (ref) {
+            jpeg_dec_config_t scfg = DEFAULT_JPEG_DEC_CONFIG();
+            scfg.output_type = be ? JPEG_PIXEL_FORMAT_RGB565_BE : JPEG_PIXEL_FORMAT_RGB565_LE;
+            jpeg_dec_handle_t sdec = NULL;
+            bool ok = false;
+            if (jpeg_dec_open(&scfg, &sdec) == JPEG_ERR_OK) {
+                jpeg_dec_io_t io = {};
+                io.inbuf = (uint8_t *)in;
+                io.inbuf_len = (int)in_len;
+                jpeg_dec_header_info_t si = {};
+                if (jpeg_dec_parse_header(sdec, &io, &si) == JPEG_ERR_OK) {
+                    int olen = 0;
+                    if (jpeg_dec_get_outbuf_len(sdec, &olen) == JPEG_ERR_OK &&
+                        olen > 0 && (size_t)olen <= bytes) {
+                        io.outbuf = ref;
+                        io.out_size = olen;
+                        ok = (jpeg_dec_process(sdec, &io) == JPEG_ERR_OK);
+                    }
+                }
+                jpeg_dec_close(sdec);
+            }
+            if (ok) {
+                s_hw_verified = hw_output_sane(out, (size_t)bw, ref, (size_t)pic.width,
+                                               (int)pic.width, (int)pic.height) ? 1 : -1;
+                ESP_LOGW("eeui", "硬件 JPEG 首帧自检: %s（帧 %ux%u，硬解行距 %u）",
+                         s_hw_verified > 0 ? "通过" : "不一致，退回软解",
+                         (unsigned)pic.width, (unsigned)pic.height, (unsigned)bw);
+            }
+            free(ref);
+        } else {
+            s_hw_verified = 1;   /* 分配不到比对缓冲：信硬解，别每帧都试 */
+        }
+        if (s_hw_verified < 0) {
+            s_hw_jdec_dead = true;
+            return false;
+        }
+    }
+    s_vd_hw_cnt++;
+    return true;
+}
+#else
+static bool hw_jpeg_decode_rgb565(const uint8_t *, size_t, uint8_t *, size_t,
+                                  int *, int *, bool) { return false; }
+#endif
+
+/* 复用解码器句柄：jpeg_dec_open 每帧都要分配/初始化一份解码器状态（内部堆），
+   视频逐帧路径上这笔开销不小。这里把句柄留着，失败时才重建一次。 */
+static bool jpeg_decode_reuse(jpeg_dec_handle_t *handle, const uint8_t *jpeg_data, size_t jpeg_len,
+                              uint8_t *out, size_t out_cap, int *out_w, int *out_h, bool be)
+{
+    if (hw_jpeg_decode_rgb565(jpeg_data, jpeg_len, out, out_cap, out_w, out_h, be)) {
+        return true;
+    }
+    s_hw_stride_px = 0;   // 软解输出是紧凑行距（行距=width）
+    s_vd_sw_cnt++;
+    static int s_hw_fail_logged = 0;
+    if (s_hw_fail_logged < 3) {
+        s_hw_fail_logged++;
+        ESP_LOGW(TAG, "硬解未接手，走软解（jpeg=%uB，输出缓冲 %dB）",
+                 (unsigned)jpeg_len, (int)out_cap);
+    }
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (*handle == NULL) {
+            jpeg_dec_config_t cfg = DEFAULT_JPEG_DEC_CONFIG();
+            cfg.output_type = be ? JPEG_PIXEL_FORMAT_RGB565_BE : JPEG_PIXEL_FORMAT_RGB565_LE;
+            if (jpeg_dec_open(&cfg, handle) != JPEG_ERR_OK) {
+                *handle = NULL;
+                return false;
+            }
+        }
+        jpeg_dec_io_t io = {};
+        io.inbuf = (uint8_t *)jpeg_data;
+        io.inbuf_len = (int)jpeg_len;
+        jpeg_dec_header_info_t info = {};
+        int perr = jpeg_dec_parse_header(*handle, &io, &info);
+        int gerr = -1, xerr = -1, outbuf_len = 0;
+        if (perr == JPEG_ERR_OK) {
+            gerr = jpeg_dec_get_outbuf_len(*handle, &outbuf_len);
+            if (gerr == JPEG_ERR_OK && outbuf_len > 0 && (size_t)outbuf_len <= out_cap) {
+                io.outbuf = out;
+                io.out_size = outbuf_len;
+                xerr = jpeg_dec_process(*handle, &io);
+                if (xerr == JPEG_ERR_OK) {
+                    *out_w = info.width;
+                    *out_h = info.height;
+                    return true;
+                }
+            }
+        }
+        static int s_fail_logged = 0;
+        if (s_fail_logged < 6) {
+            s_fail_logged++;
+            ESP_LOGW(TAG, "软解失败: parse=%d getbuf=%d process=%d | %dx%d need=%d cap=%d jpeg=%uB",
+                     perr, gerr, xerr, (int)info.width, (int)info.height,
+                     outbuf_len, (int)out_cap, (unsigned)jpeg_len);
+        }
+        /* 句柄卡在坏状态（或帧本身坏了）：丢掉重建，第二次还失败就认输 */
+        jpeg_dec_close(*handle);
+        *handle = NULL;
+    }
+    return false;
+}
+
+extern "C" esp_err_t eeui_port_video_begin(void)
+{
+    if (!s_lvgl_mutex || s_display == NULL) return ESP_ERR_INVALID_STATE;  // 无屏板型
+    if (s_video_img) eeui_port_video_end();
+
+    for (int i = 0; i < VIDEO_BUF_COUNT; i++) {
+        s_video_bufs[i] = (uint8_t *)heap_caps_aligned_calloc(
+            16, 1, VIDEO_BUF_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_video_bufs[i]) {
+            ESP_LOGE(TAG, "video: 像素缓冲分配失败 (%d bytes)", VIDEO_BUF_BYTES);
+            for (int j = 0; j < i; j++) {
+                free(s_video_bufs[j]);
+                s_video_bufs[j] = NULL;
+            }
+            return ESP_ERR_NO_MEM;
+        }
+    }
+
+    // 先把后台 UI 整体隐藏，再创建视频图层，避免表情/字幕/菜单透出来
+    eeui_port_set_ui_suspended(true);
+    if (!lvgl_lock(500)) {
+        for (int i = 0; i < VIDEO_BUF_COUNT; i++) {
+            free(s_video_bufs[i]);
+            s_video_bufs[i] = NULL;
+        }
+        eeui_port_set_ui_suspended(false);
+        return ESP_ERR_TIMEOUT;
+    }
+
+    card_clear_objects();
+    memset(&s_video_dsc, 0, sizeof(s_video_dsc));
+    s_video_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+    s_video_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+    s_video_dsc.header.w = VIDEO_FRAME_W;
+    s_video_dsc.header.h = VIDEO_FRAME_H;
+    s_video_dsc.header.stride = VIDEO_FRAME_W * 2;
+    s_video_dsc.data_size = VIDEO_BUF_BYTES;
+    s_video_dsc.data = s_video_bufs[0];
+
+    s_video_img = lv_image_create(lv_scr_act());
+    lv_obj_remove_flag(s_video_img, LV_OBJ_FLAG_SCROLLABLE);
+    lv_image_set_src(s_video_img, &s_video_dsc);
+    lv_obj_center(s_video_img);
+    lv_obj_invalidate(s_video_img);
+    lvgl_unlock();
+
+    s_video_buf_idx = 0;
+    s_video_last_w = VIDEO_FRAME_W;
+    s_video_last_h = VIDEO_FRAME_H;
+    s_video_active = true;
+    ESP_LOGI(TAG, "video: 渲染层就绪，%d 个 %d 字节 PSRAM 缓冲", VIDEO_BUF_COUNT, VIDEO_BUF_BYTES);
+    return ESP_OK;
+}
+
+extern "C" esp_err_t eeui_port_video_frame(const uint8_t *jpeg_data, size_t jpeg_len)
+{
+    if (!s_video_active || !s_video_img || !jpeg_data || jpeg_len == 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    int idx = (s_video_buf_idx + 1) % VIDEO_BUF_COUNT;
+    int w = 0, h = 0;
+    if (!jpeg_decode_into_rgb565(jpeg_data, jpeg_len, s_video_bufs[idx],
+                                 VIDEO_BUF_BYTES, &w, &h)) {
+        ESP_LOGW(TAG, "video: 帧解码失败 (%u bytes)", (unsigned)jpeg_len);
+        return ESP_FAIL;
+    }
+
+    if (!lvgl_lock(200)) {
+        return ESP_ERR_TIMEOUT;
+    }
+    s_video_dsc.header.w = (uint32_t)w;
+    s_video_dsc.header.h = (uint32_t)h;
+    s_video_dsc.header.stride = (uint32_t)(w * 2);
+    s_video_dsc.data_size = (uint32_t)(w * h * 2);
+    s_video_dsc.data = s_video_bufs[idx];
+    lv_image_set_src(s_video_img, &s_video_dsc);
+    if (w != s_video_last_w || h != s_video_last_h) {
+        lv_obj_center(s_video_img);
+        s_video_last_w = w;
+        s_video_last_h = h;
+    }
+    lv_obj_invalidate(s_video_img);
+    lvgl_unlock();
+
+    s_video_buf_idx = idx;
+    return ESP_OK;
+}
+
+extern "C" void eeui_port_video_end(void)
+{
+    if (s_video_direct) {          // 直推模式复用同一套生命周期
+        eeui_port_video_direct_end();
+        return;
+    }
+    if (s_video_img && s_lvgl_mutex) {
+        for (int retry = 0; retry < 3; retry++) {
+            if (lvgl_lock(300)) {
+                lv_obj_delete(s_video_img);
+                s_video_img = NULL;
+                lvgl_unlock();
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+    }
+    for (int i = 0; i < VIDEO_BUF_COUNT; i++) {
+        if (s_video_bufs[i]) {
+            free(s_video_bufs[i]);
+            s_video_bufs[i] = NULL;
+        }
+    }
+    s_video_buf_idx = 0;
+    s_video_last_w = 0;
+    s_video_last_h = 0;
+    s_video_active = false;
+    // 视频图层删掉后再恢复后台 UI；顺序反了会把恢复出来的对象盖在视频上
+    eeui_port_set_ui_suspended(false);
+}
+
+extern "C" bool eeui_port_video_active(void)
+{
+    return s_video_active;
+}
+
+// ==================== 视频直推帧（绕开 LVGL，直接 draw_bitmap） ====================
+/* 为什么能更快：
+ *   老路径每帧要经过 lv_image → 脏区合并 → 12 个条带（20 行）逐带重绘 →
+ *   每带 lv_draw_sw_rgb565_swap + draw_bitmap，LVGL 任务实测单帧 41~51ms，
+ *   而 SPI 理论只要 115200B*8/80MHz = 11.5ms。也就是说时间全花在合成/分块上。
+ *   直推路径把整帧当成一笔 DMA 传输，合成开销为 0，只剩下
+ *   max(JPEG 解码, SPI 传输)，SPI 带宽（11.5ms/帧 ≈ 86fps）就是硬件天花板。
+ *
+ * 三缓冲的必要性：DMA 读 PSRAM 是异步的，解码下一帧时上一帧可能仍在发送。
+ * 轮换三块并限制最多 2 帧在途，保证"要写的那块"上一次传输一定已经结束。 */
+#define VIDEO_DIRECT_BUF_COUNT 3
+static uint8_t *s_vd_bufs[VIDEO_DIRECT_BUF_COUNT] = {NULL, NULL, NULL};
+static int s_vd_idx = 0;       // 最近一次提交的缓冲下标
+static uint16_t *s_vd_scale[VIDEO_DIRECT_BUF_COUNT] = {NULL, NULL, NULL};   // 每槽一块放大缓冲，跟帧轮转一起受 DMA 保护
+static int s_vd_pending = 0;   // 在途 DMA 帧数（仅视频任务读写）
+static jpeg_dec_handle_t s_vd_dec = NULL;   // 复用的 JPEG 解码器（RGB565_BE）
+
+extern "C" esp_err_t eeui_port_video_direct_begin(void)
+{
+    if (!s_lcd_panel || s_display == NULL) return ESP_ERR_INVALID_STATE;
+    if (s_video_active) eeui_port_video_end();
+
+    if (!s_vd_done_sem) {
+        s_vd_done_sem = xSemaphoreCreateCounting(VIDEO_DIRECT_BUF_COUNT + 4, 0);
+        if (!s_vd_done_sem) return ESP_ERR_NO_MEM;
+    }
+    while (xSemaphoreTake(s_vd_done_sem, 0) == pdTRUE) { }   // 清残留计数
+
+    for (int i = 0; i < VIDEO_DIRECT_BUF_COUNT; i++) {
+        /* 64 字节对齐：PSRAM 直连 DMA 要求地址与长度对齐到 dma_align_tx_ext，
+           否则 spi_master 会退回"临时缓冲+memcpy"（正是我们要避免的那条路）。 */
+        s_vd_bufs[i] = (uint8_t *)heap_caps_aligned_calloc(
+            64, 1, VIDEO_BUF_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_vd_bufs[i]) {
+            ESP_LOGE(TAG, "video(直推): 帧缓冲分配失败（%d/%d）",
+                     i, VIDEO_DIRECT_BUF_COUNT);
+            for (int j = 0; j < i; j++) {
+                free(s_vd_bufs[j]);
+                s_vd_bufs[j] = NULL;
+            }
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    s_vd_idx = VIDEO_DIRECT_BUF_COUNT - 1;   // 第一帧落到 0 号
+    s_vd_pending = 0;
+    s_hw_diag_left = 3;                      // 本次直推允许打 3 条硬解失败原因
+    s_vd_hw_cnt = 0;
+    s_vd_sw_cnt = 0;
+
+    // 先隐藏后台 UI（避免恢复时残留对象压在视频上），再暂停 LVGL 重绘
+    eeui_port_set_ui_suspended(true);
+    if (!lvgl_lock(500)) {
+        for (int i = 0; i < VIDEO_DIRECT_BUF_COUNT; i++) {
+            free(s_vd_bufs[i]);
+            s_vd_bufs[i] = NULL;
+        }
+        eeui_port_set_ui_suspended(false);
+        return ESP_ERR_TIMEOUT;
+    }
+    card_clear_objects();
+    paint_hold_apply_locked(true);
+    s_paint_hold_until = 0;   // 由直推路径显式恢复，不走超时兜底
+    lvgl_unlock();
+
+    /* 等可能还在途中的 LVGL flush 走完（整屏条带刷新实测 41~51ms），
+       它的完成回调此刻还必须走 flush_ready 分支，否则 LVGL 的 flush
+       状态机永远等不到通知，恢复后整屏不再刷新。 */
+    vTaskDelay(pdMS_TO_TICKS(80));
+    s_video_direct = true;
+    s_video_active = true;
+
+    ESP_LOGI(TAG, "video(直推): 就绪 %d x %d 字节 PSRAM 帧缓冲，LVGL 重绘已暂停",
+             VIDEO_DIRECT_BUF_COUNT, VIDEO_BUF_BYTES);
+    return ESP_OK;
+}
+
+extern "C" esp_err_t eeui_port_video_direct_frame(const uint8_t *jpeg_data, size_t jpeg_len,
+                                                 int *decode_us, int *wait_us)
+{
+    if (!s_video_direct || !jpeg_data || jpeg_len == 0) return ESP_ERR_INVALID_STATE;
+    if (decode_us) *decode_us = 0;
+    if (wait_us) *wait_us = 0;
+
+    int idx = (s_vd_idx + 1) % VIDEO_DIRECT_BUF_COUNT;
+
+    /* 写这块缓冲之前，必须确认它上一次的 DMA 已经发完。最多 2 帧在途时，
+       与本次相隔 3 帧的复用点是安全的。这里的等待就是 SPI 带宽反压。 */
+    int64_t t_w0 = esp_timer_get_time();
+    while (s_vd_pending >= VIDEO_DIRECT_BUF_COUNT - 1) {
+        if (xSemaphoreTake(s_vd_done_sem, pdMS_TO_TICKS(2000)) != pdTRUE) {
+            ESP_LOGW(TAG, "video(直推): 等 DMA 完成超时（pending=%d）", s_vd_pending);
+            break;
+        }
+        if (s_vd_pending > 0) s_vd_pending--;
+    }
+    if (wait_us) *wait_us = (int)(esp_timer_get_time() - t_w0);
+
+    int w = 0, h = 0;
+    int64_t t_d0 = esp_timer_get_time();
+    if (!jpeg_decode_reuse(&s_vd_dec, jpeg_data, jpeg_len, s_vd_bufs[idx],
+                           VIDEO_BUF_BYTES, &w, &h, true)) {
+        ESP_LOGW(TAG, "video(直推): 帧解码失败 (%u bytes)", (unsigned)jpeg_len);
+        return ESP_FAIL;
+    }
+    if (decode_us) *decode_us = (int)(esp_timer_get_time() - t_d0);
+
+    if (w <= 0 || h <= 0 || w > s_screen_width || h > s_screen_height) {
+        ESP_LOGW(TAG, "video(直推): 帧尺寸不支持 %dx%d（屏幕 %dx%d），改用 LVGL 路径",
+                 w, h, s_screen_width, s_screen_height);
+        return ESP_ERR_INVALID_SIZE;
+    }
+    int x0 = (s_screen_width - w) / 2;
+    int y0 = (s_screen_height - h) / 2;
+
+    const uint16_t *pix = (const uint16_t *)s_vd_bufs[idx];
+    int dw = s_screen_width, dh = s_screen_height;
+    if (w != dw || h != dh) {
+        /* 帧比面板小（如 160x160 / 200x200 片源塞 240x240 屏）：设备端放大到整屏，
+           不能只画中间一小块。等比适配（不裁画面），多余留黑边。
+           放大缓冲按槽分配（s_vd_scale[idx]），和帧缓冲同一套 3 槽轮转 + DMA
+           完成信号保护；绝不能用单块共享缓冲，否则 DMA 读的同时被覆写就是花屏。 */
+        if (s_vd_scale[idx] == NULL) {
+            s_vd_scale[idx] = (uint16_t *)heap_caps_malloc((size_t)dw * dh * sizeof(uint16_t),
+                                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        }
+        if (s_vd_scale[idx] != NULL) {
+            uint16_t *const dst_scale = s_vd_scale[idx];
+            /* 等比：缩放系数取 min(dw/w, dh/h)。
+               dw/w ≤ dh/h  ⟺  w*dh ≥ h*dw  → 宽度先撞边，tw=dw、th=h*dw/w。 */
+            int tw, th;
+            if ((int64_t)w * dh >= (int64_t)h * dw) {
+                tw = dw;
+                th = (int)((int64_t)h * dw / w);
+            } else {
+                th = dh;
+                tw = (int)((int64_t)w * dh / h);
+            }
+            if (tw > dw) tw = dw;
+            if (th > dh) th = dh;
+            if (tw < 1) tw = 1;
+            if (th < 1) th = 1;
+            int ox = (dw - tw) / 2;
+            int oy = (dh - th) / 2;
+            int64_t t_s0 = esp_timer_get_time();
+            if (ox > 0 || oy > 0) {
+                memset(dst_scale, 0, (size_t)dw * dh * sizeof(uint16_t));
+            }
+            /* 源缓冲行距是解码器对齐后的行宽（硬件解码按 16 像素对齐），
+               不能拿图像宽度 w 当行距，否则非 16 倍数宽的帧会逐行错位。 */
+            const int sstride = (s_hw_stride_px > 0) ? s_hw_stride_px : w;
+            /* 双线性（16.16 定点，RGB565 三通道分别插值）。比最近邻贵 2~3 倍，
+               但 160/200 → 240 放大时块状边缘明显更平滑；帧预算 66ms（15fps）
+               下实测仍在余量内。 */
+            const int32_t sx_step = (tw > 1 && w > 1) ? (((int32_t)(w - 1) << 16) / (tw - 1)) : 0;
+            const int32_t sy_step = (th > 1 && h > 1) ? (((int32_t)(h - 1) << 16) / (th - 1)) : 0;
+            int32_t syf = 0;
+            for (int y = 0; y < th; y++) {
+                int y0 = syf >> 16;
+                int fy = syf & 0xFFFF;
+                if (y0 > h - 1) y0 = h - 1;
+                int y1 = (y0 + 1 < h) ? y0 + 1 : y0;
+                const uint16_t *r0 = pix + (size_t)y0 * sstride;
+                const uint16_t *r1 = pix + (size_t)y1 * sstride;
+                uint16_t *drow = dst_scale + (size_t)(y + oy) * dw + ox;
+                int32_t sxf = 0;
+                for (int x = 0; x < tw; x++) {
+                    int x0 = sxf >> 16;
+                    int fx = sxf & 0xFFFF;
+                    if (x0 > w - 1) x0 = w - 1;
+                    int x1 = (x0 + 1 < w) ? x0 + 1 : x0;
+                    uint16_t p00 = r0[x0], p10 = r0[x1], p01 = r1[x0], p11 = r1[x1];
+                    int a00r = (p00 >> 11) & 0x1F, a00g = (p00 >> 5) & 0x3F, a00b = p00 & 0x1F;
+                    int a10r = (p10 >> 11) & 0x1F, a10g = (p10 >> 5) & 0x3F, a10b = p10 & 0x1F;
+                    int a01r = (p01 >> 11) & 0x1F, a01g = (p01 >> 5) & 0x3F, a01b = p01 & 0x1F;
+                    int a11r = (p11 >> 11) & 0x1F, a11g = (p11 >> 5) & 0x3F, a11b = p11 & 0x1F;
+                    int wt0 = 65536 - fx, wt1 = fx, wu0 = 65536 - fy, wu1 = fy;
+                    int tr = ((a00r * wt0 + a10r * wt1) >> 16) * wu0 + ((a01r * wt0 + a11r * wt1) >> 16) * wu1;
+                    int tg = ((a00g * wt0 + a10g * wt1) >> 16) * wu0 + ((a01g * wt0 + a11g * wt1) >> 16) * wu1;
+                    int tb = ((a00b * wt0 + a10b * wt1) >> 16) * wu0 + ((a01b * wt0 + a11b * wt1) >> 16) * wu1;
+                    tr >>= 16; tg >>= 16; tb >>= 16;
+                    drow[x] = (uint16_t)((tr << 11) | (tg << 5) | tb);
+                    sxf += sx_step;
+                }
+                syf += sy_step;
+            }
+            if (decode_us) *decode_us += (int)(esp_timer_get_time() - t_s0);
+            static bool s_scale_logged = false;
+            if (!s_scale_logged) {
+                s_scale_logged = true;
+                ESP_LOGI(TAG, "video(直推): 帧 %dx%d(stride %d) 放大到 %dx%d 画布内 %dx%d 居中，耗时 %dms",
+                         w, h, sstride, dw, dh, tw, th,
+                         (int)((esp_timer_get_time() - t_s0) / 1000));
+            }
+            pix = dst_scale;
+            x0 = 0;
+            y0 = 0;
+            w = dw;
+            h = dh;
+        }
+    }
+
+    esp_err_t ret = esp_lcd_panel_draw_bitmap(s_lcd_panel, x0, y0, x0 + w, y0 + h,
+                                              pix);
+    if (ret == ESP_OK) {
+        s_vd_pending++;
+        s_vd_idx = idx;
+    } else {
+        ESP_LOGW(TAG, "video(直推): draw_bitmap 失败 %d", (int)ret);
+    }
+    return ret;
+}
+
+extern "C" void eeui_port_video_direct_end(void)
+{
+    if (!s_video_direct) return;
+
+    /* 先把在途帧全部发完再释放缓冲/DMA 指针，否则最后一次传输会读到已释放内存 */
+    while (s_vd_pending > 0) {
+        if (xSemaphoreTake(s_vd_done_sem, pdMS_TO_TICKS(1000)) != pdTRUE) break;
+        s_vd_pending--;
+    }
+    s_video_direct = false;
+
+    if (s_vd_dec) {
+        jpeg_dec_close(s_vd_dec);
+        s_vd_dec = NULL;
+    }
+    for (int i = 0; i < VIDEO_DIRECT_BUF_COUNT; i++) {
+        if (s_vd_bufs[i]) {
+            free(s_vd_bufs[i]);
+            s_vd_bufs[i] = NULL;
+        }
+    }
+    s_vd_idx = 0;
+    s_vd_pending = 0;
+    s_video_active = false;
+    for (int i = 0; i < VIDEO_DIRECT_BUF_COUNT; i++) {
+        if (s_vd_scale[i]) {
+            free(s_vd_scale[i]);
+            s_vd_scale[i] = NULL;
+        }
+    }
+
+    // 恢复 LVGL 重绘并整屏重画（视频帧留在 GRAM 里，必须盖掉）
+    eeui_port_set_ui_suspended(false);
+    if (s_display && lvgl_lock(300)) {
+        paint_hold_apply_locked(false);
+        s_paint_hold_until = 0;
+        lv_obj_invalidate(lv_scr_act());
+        lvgl_unlock();
+    }
+    ESP_LOGI(TAG, "video(直推): 结束，恢复 LVGL 重绘（解码路径统计: 硬解 %d 帧 / 软解 %d 帧）",
+             s_vd_hw_cnt, s_vd_sw_cnt);
 }
 
 // 清除 show_card 卡片（会话边界调用：唤醒/会话结束/断线时让卡片让位恢复表情）

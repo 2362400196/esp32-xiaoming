@@ -92,6 +92,10 @@ static model_iface_data_t *s_wakenet_data = NULL;   // WakeNet 实例（激活�
 static srmodel_list_t *s_models = NULL;
 static const char *s_model_name = NULL;             // 模型名（指向 s_models 内部）
 static volatile bool s_wakenet_paused = false;
+// detect() 与阈值/实例调整互斥。实测 update_config 下发相同的唤醒灵敏度时，
+// 配置任务在 set_det_threshold 的同时 wakenet_task 正在 detect，会把设备打崩
+// （Core1 Load access fault，PC 落在 detect 调用点）。串行化这两条路径。
+static SemaphoreHandle_t s_wn_lock = NULL;
 // 对讲模式：AFE 常开（AEC 后 PCM 交给对讲发送任务），期间跳过唤醒/打断判定
 static volatile bool s_intercom_active = false;
 // 对讲采集：开机早期一次性预留的静态环形缓冲（PSRAM 优先，失败转内部 RAM），
@@ -1364,7 +1368,17 @@ static void wakenet_task(void *arg)
         }
 
         // 唤醒词检测（纯 WakeNet，直接对原始 PCM 检测）
-        wakenet_state_t state = s_wakenet->detect(s_wakenet_data, feed_buf);
+        // 与 wakeup_apply_det_threshold 互斥：阈值调整会动模型内部状态，
+        // 并发 detect 会崩（见 s_wn_lock 注释）
+        wakenet_state_t state = WAKENET_NO_DETECT;
+        bool wn_locked = false;
+        if (s_wn_lock && xSemaphoreTake(s_wn_lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+            wn_locked = true;
+        }
+        if (!s_wn_lock || wn_locked) {
+            state = s_wakenet->detect(s_wakenet_data, feed_buf);
+        }
+        if (wn_locked) xSemaphoreGive(s_wn_lock);
         s_wakenet_reading = false;
 
         // 诊断：每 200 次检测（约 6 秒）打印一次 detect 结果，确认 WakeNet 在运行
@@ -2201,6 +2215,10 @@ esp_err_t wakeup_init(void)
         ESP_LOGE(TAG, "创建事件组失败（内存不足）");
         return ESP_ERR_NO_MEM;
     }
+    // detect 与阈值调整的互斥锁（必须先于任何任务/配置下发创建）
+    if (s_wn_lock == NULL) {
+        s_wn_lock = xSemaphoreCreateMutex();
+    }
 
     // 初始化 WakeNet（纯 wakenet 接口，对齐 xiaozhi-esp32 C3 方案）
     ESP_LOGI(TAG, "初始化 WakeNet (纯 wakenet 接口)...");
@@ -2813,11 +2831,23 @@ static void wakeup_apply_det_threshold(void)
     // 统一走外挂纯 WakeNet 实例（AFE 内 wakenet 已关闭，AFE 接口的
     // set_wakenet_threshold 对 wakenet_init=false 的实例无效）
     if (!s_wakenet || !s_wakenet_data) return;
+    // 与 wakenet_task 的 detect 互斥（并发改阈值会把设备打崩）
+    bool locked = false;
+    if (s_wn_lock && xSemaphoreTake(s_wn_lock, pdMS_TO_TICKS(200)) == pdTRUE) {
+        locked = true;
+    }
+    if (s_wn_lock && !locked) {
+        ESP_LOGW(TAG, "唤醒阈值调整：等待 detect 超时，跳过本次");
+        return;
+    }
     // 播放中加成：见文件头 WAKENET_PLAYBACK_THRESHOLD_BONUS 的说明
     float eff = s_wakenet_det_threshold + s_wakenet_playback_bonus;
     if (eff > WAKENET_DET_THRESHOLD_MAX) eff = WAKENET_DET_THRESHOLD_MAX;
     int wn = s_wakenet->get_word_num(s_wakenet_data);
-    if (wn <= 0) return;
+    if (wn <= 0) {
+        if (locked) xSemaphoreGive(s_wn_lock);
+        return;
+    }
     for (int i = 0; i < wn; i++) {
         int idx = i + 1;  // 唤醒词索引从 1 开始
         float old_t = s_wakenet->get_det_threshold(s_wakenet_data, idx);
@@ -2827,6 +2857,7 @@ static void wakeup_apply_det_threshold(void)
         ESP_LOGI(TAG, "唤醒阈值[%s]: %.3f → %.3f%s", wname ? wname : "?", old_t, new_t,
                  s_wakenet_playback_bonus > 0.0f ? "（播放中加成）" : "");
     }
+    if (locked) xSemaphoreGive(s_wn_lock);
 }
 
 static void wakenet_rebuild_task(void *arg)

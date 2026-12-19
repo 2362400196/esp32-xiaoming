@@ -11,6 +11,7 @@
 #include "esp_err.h"
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -241,6 +242,38 @@ void eeui_port_show_card(const char *json_str);
  * 图片对象随 show_card 卡片一同在会话边界清除。无屏板型自动忽略。
  */
 void eeui_port_show_image(const char *json_str);
+
+/**
+ * 本地视频播放（firmware video_play 指令使用）
+ *
+ * 与 show_image 的区别：不下载、不每帧重建 LVGL 对象，播放器把 JPEG 帧
+ * 直接交给这里解码到轮换的 PSRAM 像素缓冲，再刷新同一个 lv_image。
+ * 调用顺序：video_begin → video_frame × N → video_end。
+ * 无屏板型返回 ESP_ERR_INVALID_STATE，调用方应降级/放弃播放。
+ */
+esp_err_t eeui_port_video_begin(void);
+esp_err_t eeui_port_video_frame(const uint8_t *jpeg_data, size_t jpeg_len);
+void eeui_port_video_end(void);
+bool eeui_port_video_active(void);
+
+/**
+ * 直推帧模式（绕开 LVGL 合成，等价于"硬解后直接 esp_lcd_panel_draw_bitmap 推屏"）
+ *
+ * 与上面的 lv_image 路径的差别：
+ *   - 播放期间暂停 LVGL 重绘定时器（ST7789 自带 GRAM，画面不会清空），
+ *     整条 SPI 总线只服务视频帧，不和 UI 合成抢带宽；
+ *   - JPEG 解码成 RGB565_BE（屏幕字节序），直接交给 esp_lcd_panel_draw_bitmap
+ *     整帧推屏，不经 LVGL 的脏区/条带/字节交换；
+ *   - 帧缓冲放在 PSRAM 并开 psram_dma_direct，DMA 直接读 PSRAM，
+ *     不再逐帧 malloc 内部堆临时缓冲（115KB/帧，内部堆分不出来）；
+ *   - 三缓冲轮换，解码下一帧与上一帧 DMA 并行。
+ * 调用顺序：video_direct_begin → video_direct_frame × N → video_direct_end。
+ * decode_us / wait_us 回传每帧的解码与 DMA 反压耗时（诊断 fps 上限用）。
+ */
+esp_err_t eeui_port_video_direct_begin(void);
+esp_err_t eeui_port_video_direct_frame(const uint8_t *jpeg_data, size_t jpeg_len,
+                                       int *decode_us, int *wait_us);
+void eeui_port_video_direct_end(void);
 
 /**
  * 清除 show_card 卡片（会话边界调用：唤醒/会话结束/断线时恢复表情显示）

@@ -23,6 +23,7 @@
 #include "launcher.h"
 #include <time.h>
 #include <sys/time.h>  /* settimeofday（stc_time 同步系统时间） */
+#include <errno.h>     /* EAGAIN：区分 transport 读超时与链路断开 */
 
 /* 字幕 TTS 同步状态（定义在 callback_commands.c） */
 #include "tts_state.h"
@@ -33,6 +34,12 @@ static int64_t s_llm_start_ms = 0;
 static int64_t s_session_start_ms = 0;
 
 static const char *TAG = "websocket";
+
+#include "esp_rom_crc.h"   /* 诊断：收帧 crc32 对账 */
+
+/* 诊断：WS 事件回调累计次数（含 CONNECTED/DATA/DISCONNECTED 等所有事件）。
+   推流静默时对比它的增速就能判断是"服务端没发东西"还是"WS 任务卡死"。 */
+volatile uint32_t g_ws_event_cnt = 0;
 
 /* 断线自愈：连续断开仅用于日志统计。
  * 升级动作（重建 WiFi / 整机重启）一律基于"距上次成功连接的时长"判断：
@@ -67,6 +74,33 @@ static esp_websocket_client_handle_t s_client = NULL;
 static bool s_is_connected = false;
 static bool s_reconnect_pending = false;  // 防止重复创建重连任务
 static SemaphoreHandle_t s_ws_mutex = NULL;  // websocket 互斥锁（保护重连/发送状态）
+/* 发送 ↔ stop 互斥。
+   Kconfig 里 CONFIG_ESP_WS_CLIENT_SEPARATE_TX_LOCK=y，用户发送（mic 上行 /
+   回执文本）只拿库的 tx_lock，而 esp_websocket_client_stop() 拿的是
+   client->lock 并在这里销毁 transport（TLS 上下文一起释放）。两条锁互不相斥，
+   于是"一边上行、一边 stop"就会把 mbedtls 的 ssl 指针 free 掉后再去写——
+   实测 panic：Core1 Load access fault，MEPC 落在 ssl_write→
+   ssl_check_ctr_renegotiate（MTVAL=0，读的是已释放的 ssl）。
+   这里加一把应用层发送锁：发送方拿锁再进库，stop 方拿锁再 stop，彻底串起来。
+   发送侧用有限等待（2s > 最长 1.5s 发送超时），避免和 stop 侧互相等死锁。 */
+static SemaphoreHandle_t s_tx_mutex = NULL;
+#define WS_TX_LOCK_TIMEOUT_MS 2000
+
+// 发送侧：超时拿不到就放弃本次发送（返回 false），绝不死等
+// #region debug-point bypass-probe
+char g_ws_host[64] = {0};
+int g_ws_port = 0;
+// #endregion
+
+static bool ws_tx_lock(void){
+    if (s_tx_mutex == NULL) return true;
+    return xSemaphoreTake(s_tx_mutex, pdMS_TO_TICKS(WS_TX_LOCK_TIMEOUT_MS)) == pdPASS;
+}
+
+static void ws_tx_unlock(void)
+{
+    if (s_tx_mutex) xSemaphoreGive(s_tx_mutex);
+}
 
 // 延迟重连任务：服务端主动关闭后手动触发重连
 // 注意：managed 版 esp_websocket_client 的 start() 要求 state < INIT，
@@ -82,7 +116,13 @@ static void reconnect_task(void *arg)
     // 成功后无需恢复——power_manager 下次 set_active 会按会话状态重新设置。
     esp_wifi_set_ps(WIFI_PS_NONE);
     if (s_client) {
+        /* 只把 stop 关进发送锁：stop 会释放 TLS 上下文，必须等上行发完。
+           start 绝不能包在里面——start 返回后新的 WS 任务马上就会在事件回调里
+           发指令清单/连接确认，这时锁还被本任务攥着，只能等满 2 秒后失败，
+           握手应答就丢了（实测设备连上后 9 秒又被断，之后 9 分钟不重连）。 */
+        if (s_tx_mutex) xSemaphoreTake(s_tx_mutex, portMAX_DELAY);   // 等上行发完
         esp_websocket_client_stop(s_client);
+        if (s_tx_mutex) xSemaphoreGive(s_tx_mutex);
         vTaskDelay(pdMS_TO_TICKS(100));  // 等状态稳定
         esp_err_t err = esp_websocket_client_start(s_client);
         if (err != ESP_OK) {
@@ -163,7 +203,9 @@ void websocket_shutdown_for_provisioning(void)
     if (s_ws_mutex) xSemaphoreGive(s_ws_mutex);
     if (c) {
         ESP_LOGW(TAG, "销毁 WebSocket 客户端，释放内存");
+        if (s_tx_mutex) xSemaphoreTake(s_tx_mutex, portMAX_DELAY);   // 等上行发完
         esp_websocket_client_destroy(c);
+        if (s_tx_mutex) xSemaphoreGive(s_tx_mutex);
     }
 }
 
@@ -188,7 +230,9 @@ static void ws_stop_task(void *arg)
 {
     (void)arg;
     if (s_client) {
+        if (s_tx_mutex) xSemaphoreTake(s_tx_mutex, portMAX_DELAY);   // 等上行发完
         esp_websocket_client_stop(s_client);
+        if (s_tx_mutex) xSemaphoreGive(s_tx_mutex);
     }
     if (s_ws_mutex) xSemaphoreTake(s_ws_mutex, portMAX_DELAY);
     s_reconnect_pending = false;
@@ -235,9 +279,28 @@ char s_current_session_id[5] = "0001";
 char s_current_tts_task_id[16] = "";
 static esp_timer_handle_t s_drain_check_timer = NULL;
 static int64_t s_last_keepalive_ms = 0;  // 上次收到 keepalive 的时间
+/* 应用层心跳超时门限：默认 45s（服务端 30s 一次 keepalive，留余量）。
+   媒体推流期间由 video_commands 调到 6s：推流时数据是连续的，一旦 6s
+   一点数据都没有就是"假在线"，立刻重连（不等 15s 读超时）。 */
+static volatile int s_keepalive_timeout_ms = 45000;
 // 唤醒响应超时检测：发送 start 后若超过阈值未收到服务端任何数据，判定连接半开并主动重连
 static volatile bool s_wakeup_pending = false;
 static int64_t s_wakeup_sent_ms = 0;
+/* transport 读超时（socket errno=EAGAIN）不是"链路真的断了"：服务端一段时间
+   没发任何数据（绘本一页音频整段推完后静默等回执、插画生成等），客户端库把它
+   当读错误 abort。这类断开不该掐掉已经收到、正在播的音频——本地缓冲还能播完。 */
+static volatile int64_t s_read_timeout_us = 0;
+
+static bool ws_keep_playing_after_drop(void)
+{
+    if (!audio_spk_is_playing()) {
+        return false;
+    }
+    int64_t t = s_read_timeout_us;
+    // 只认 3 秒内的读超时：更早的记录说明是另一回事，照旧停播
+    return (t > 0 && esp_timer_get_time() - t < 3 * 1000 * 1000);
+}
+
 static void send_audio_over(void);  // 前向声明
 static void send_audio_over_internal(const char *session_status);  // 前向声明
 
@@ -586,6 +649,20 @@ static void handle_audio_binary_message(const uint8_t *payload, size_t len)
     const uint8_t *audio_data = payload + 6;
     size_t audio_len = len - 6;
 
+    /* 网络边下边播（video_net_play）：复用同一套 6 字节头，
+         "2000" = JPEG 帧（子头 6 字节：seq/total/fps/flags）
+         "2001" = MP3 原始字节块（status="03" 表示音轨结束）
+       播放期间不会有会话音频，直接投递给视频模块的环形缓冲即可；
+       没在播时投递函数返回 false，帧被丢弃（等价于跳帧）。 */
+    if (memcmp(session_id, "2000", 4) == 0) {
+        video_net_push_frame(audio_data, audio_len);
+        return;
+    }
+    if (memcmp(session_id, "2001", 4) == 0) {
+        video_net_push_audio(audio_data, audio_len, memcmp(status, "03", 2) == 0);
+        return;
+    }
+
     // 对讲 PCM 帧（session_id="3000"）：对端麦克风的 16kHz/16bit/mono 原始 PCM，
     // 直接写入扬声器（不经过 MP3 解码），与 status 无关
     if (memcmp(session_id, "3000", 4) == 0) {
@@ -707,8 +784,48 @@ static void handle_audio_binary_message(const uint8_t *payload, size_t len)
     }
 }
 
+/* ── net_bench：纯下行吞吐测速状态（指令实现在 commands/net_bench_commands.c）──
+   开启后二进制帧只累加字节数，不重排、不进音频缓冲、不落 SD、不解码，
+   用来把"网络下行能力"和"SD 写入/解码/播放"彻底拆开测。
+   断言：本状态只在 WebSocket 事件任务里读写，volatile 足够（无跨核并发需求）。 */
+static volatile bool s_nb_active = false;
+static volatile uint32_t s_nb_bytes = 0;
+static volatile uint32_t s_nb_frames = 0;
+static int64_t s_nb_t0 = 0;
+
+bool net_bench_is_active(void)
+{
+    return s_nb_active;
+}
+
+void net_bench_start(uint32_t secs)
+{
+    (void)secs;  // 计时由指令层的一次性定时器负责，这里只清计数
+    s_nb_bytes = 0;
+    s_nb_frames = 0;
+    s_nb_t0 = esp_timer_get_time();
+    s_nb_active = true;
+}
+
+void net_bench_stop(uint32_t *bytes, uint32_t *frames, uint32_t *ms)
+{
+    s_nb_active = false;
+    if (bytes)  *bytes  = s_nb_bytes;
+    if (frames) *frames = s_nb_frames;
+    if (ms)     *ms     = (uint32_t)((esp_timer_get_time() - s_nb_t0) / 1000);
+}
+
 static void handle_audio_binary_event(const esp_websocket_event_data_t *data)
 {
+    // 测速期间只数字节：分片直接丢弃，不拼包（拼包会 malloc + memcpy，掩盖真实吞吐）
+    if (s_nb_active) {
+        s_nb_bytes += (uint32_t)data->data_len;
+        if (data->payload_offset == 0) {
+            s_nb_frames++;
+        }
+        return;
+    }
+
     ESP_LOGD(TAG, "Binary event: payload_len=%d, offset=%d, data_len=%d",
              (int)data->payload_len, (int)data->payload_offset, (int)data->data_len);
     if (data->payload_len <= 0) {
@@ -720,6 +837,16 @@ static void handle_audio_binary_event(const esp_websocket_event_data_t *data)
     size_t data_len = (size_t)data->data_len;
 
     if (offset == 0 && data_len == payload_len) {
+        /* 对账：单包到达的视频消息（未分片），与服务端发送前的 len+crc 一一对应 */
+        static int s_vlog_single = 0;
+        if (s_vlog_single < 20 && payload_len > 12 &&
+            memcmp(data->data_ptr, "2000", 4) == 0) {
+            s_vlog_single++;
+            ESP_LOGW(TAG, "WS视频消息: 单包 %uB jpeg %uB crc=%08x",
+                     (unsigned)payload_len, (unsigned)(payload_len - 12),
+                     (unsigned)esp_rom_crc32_le(0, (const uint8_t *)data->data_ptr + 12,
+                                                (uint32_t)(payload_len - 12)));
+        }
         handle_audio_binary_message((const uint8_t *)data->data_ptr, data_len);
         return;
     }
@@ -760,6 +887,17 @@ static void handle_audio_binary_event(const esp_websocket_event_data_t *data)
     }
 
     if (s_bin_msg_received_len >= s_bin_msg_expected_len) {
+        /* 对账：分片拼装出来的视频消息，打印声明长度/实际拼装长度/crc */
+        static int s_vlog_frag = 0;
+        if (s_vlog_frag < 20 && s_bin_msg_expected_len > 12 &&
+            memcmp(s_bin_msg_buf, "2000", 4) == 0) {
+            s_vlog_frag++;
+            size_t jl = s_bin_msg_expected_len - 12;
+            ESP_LOGW(TAG, "WS视频消息: 分片拼装 声明 %uB 实拼 %uB jpeg %uB crc=%08x",
+                     (unsigned)s_bin_msg_expected_len,
+                     (unsigned)s_bin_msg_received_len, (unsigned)jl,
+                     (unsigned)esp_rom_crc32_le(0, s_bin_msg_buf + 12, (uint32_t)jl));
+        }
         handle_audio_binary_message(s_bin_msg_buf, s_bin_msg_expected_len);
         s_bin_msg_expected_len = 0;
         s_bin_msg_received_len = 0;
@@ -826,7 +964,9 @@ static void ws_stop_keep_client(void)
     s_is_connected = false;
     if (s_ws_mutex) xSemaphoreGive(s_ws_mutex);
     if (c) {
+        if (s_tx_mutex) xSemaphoreTake(s_tx_mutex, portMAX_DELAY);   // 等上行发完
         esp_err_t e = esp_websocket_client_stop(c);
+        if (s_tx_mutex) xSemaphoreGive(s_tx_mutex);
         if (e != ESP_OK) {
             ESP_LOGW(TAG, "绑定等待：暂停 WS 失败 %s", esp_err_to_name(e));
         }
@@ -1084,6 +1224,7 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
                                     int32_t event_id, void *event_data)
 {
     esp_websocket_event_data_t *data = (esp_websocket_event_data_t *)event_data;
+    g_ws_event_cnt++;   // 诊断：WS 事件回调是否还活着（推流静默时用它区分"没数据"和"任务卡死"）
 
     switch (event_id) {
     case WEBSOCKET_EVENT_CONNECTED:
@@ -1196,7 +1337,16 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
             if (++s_dead_link_retries >= 2) {
                 s_dead_link_retries = 0;
                 int64_t tnow = esp_timer_get_time() / 1000;
-                if (s_last_wifi_force_ms == 0 || tnow - s_last_wifi_force_ms > 60000) {
+                /* 内存前置判断：TLS 握手要十几 KB 内部 RAM，内部堆见底时握手
+                   100% 失败，这时候"强制 WiFi 重连"是误判（实测断流瞬间
+                   内部堆历史最低只剩 432 字节，判成射频假死、强拉 WiFi、
+                   重连照样失败，最后一直连不回来）。内存不够就只报原因、
+                   交给库的 3s 间隔重试，等任务收尾释放内存后自然恢复。 */
+                size_t ifree = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+                if (ifree < 8 * 1024) {
+                    ESP_LOGE(TAG, "WS 连续失败但内部堆仅 %uB（<8KB），判为内存不足而非射频假死，"
+                                  "暂不强连 WiFi，等内存释放后由库自动重试", (unsigned)ifree);
+                } else if (s_last_wifi_force_ms == 0 || tnow - s_last_wifi_force_ms > 60000) {
                     s_last_wifi_force_ms = tnow;
                     ESP_LOGE(TAG, "WiFi 名义在线但 WS 连续失败，判定射频假死，强制 WiFi 重连");
                     wifi_force_reconnect();
@@ -1213,7 +1363,13 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
             esp_timer_stop(s_drain_check_timer);
         }
         audio_mic_stop();
-        audio_spk_stop();
+        if (ws_keep_playing_after_drop()) {
+            // transport 读超时（服务端静默）触发的断开：不要 audio_spk_stop() 掐断，
+            // 让 spk_task 把已收到的缓冲播完（断线时看门狗 10s 兜底停止并上报失败）
+            ESP_LOGW(TAG, "连接因读超时断开，保留本地缓冲继续播放，不停止扬声器");
+        } else {
+            audio_spk_stop();
+        }
         // 恢复语音唤醒，断线期间仍可检测唤醒词
         wakeup_resume();
         power_manager_set_active(false);  // 回待机省电（WiFi modem sleep）
@@ -1240,7 +1396,12 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
             esp_timer_stop(s_drain_check_timer);
         }
         audio_mic_stop();
-        audio_spk_stop();
+        if (ws_keep_playing_after_drop()) {
+            // 同 DISCONNECTED：读超时导致的关闭不掐断正在播的音频
+            ESP_LOGW(TAG, "连接因读超时关闭，保留本地缓冲继续播放，不停止扬声器");
+        } else {
+            audio_spk_stop();
+        }
         // 恢复语音唤醒，断线期间仍可检测唤醒词
         wakeup_resume();
         power_manager_set_active(false);  // 回待机省电（WiFi modem sleep）
@@ -1264,7 +1425,18 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
         break;
 
     case WEBSOCKET_EVENT_ERROR:
-        ESP_LOGW(TAG, "EVENT_ERROR");
+        // 记下底层 socket errno：EAGAIN(11) = transport 读超时（服务端静默），
+        // 与"链路被重置/断开"区分开，供 DISCONNECTED/CLOSED 决定是否保播
+        if (data) {
+            int sock_errno = data->error_handle.esp_transport_sock_errno;
+            if (sock_errno == EAGAIN) {
+                s_read_timeout_us = esp_timer_get_time();
+            }
+            ESP_LOGW(TAG, "EVENT_ERROR (errno=%d, type=%d)", sock_errno,
+                     (int)data->error_handle.error_type);
+        } else {
+            ESP_LOGW(TAG, "EVENT_ERROR");
+        }
         break;
 
     case WEBSOCKET_EVENT_BEGIN:
@@ -1302,6 +1474,10 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
             // 收到服务端任何数据 = 连接活跃，清除唤醒响应超时检测
             s_wakeup_pending = false;
         }
+        /* 任何入站数据都算链路活着（含推流期的二进制帧、keepalive）：
+           应用层心跳超时检测用这个时间戳，媒体流期间即使服务端不发
+           keepalive，连续收帧也不会被误判为死链。 */
+        s_last_keepalive_ms = esp_timer_get_time() / 1000;
 
         if (msg_op == 0x01) {  // 文本消息
             // 先按 payload_offset 重组分片：单帧小报文直接用自己的指针，
@@ -1872,6 +2048,31 @@ esp_err_t websocket_init(void)
     }
     ESP_LOGD(TAG, "OTA HTTP 基础地址: %s", s_server_http_base);
 
+    // #region debug-point bypass-probe
+    /* 记录主机/端口，供推流期的旁路连通性探测用（区分"设备到服务器这条路断了"
+       和"链路通但 WS 任务没在读"）。 */
+    {
+        const char *hp = server_url;
+        if (strncmp(hp, "wss://", 6) == 0) hp += 6;
+        else if (strncmp(hp, "ws://", 5) == 0) hp += 5;
+        else if (strncmp(hp, "https://", 8) == 0) hp += 8;
+        else if (strncmp(hp, "http://", 7) == 0) hp += 7;
+        strlcpy(g_ws_host, hp, sizeof(g_ws_host));
+        char *slash = strchr(g_ws_host, '/');
+        if (slash) *slash = '\0';
+        char *colon = strrchr(g_ws_host, ':');
+        g_ws_port = 0;
+        if (colon) {
+            g_ws_port = atoi(colon + 1);
+            *colon = '\0';
+        }
+        if (g_ws_port <= 0) {
+            g_ws_port = (strncmp(server_url, "wss://", 6) == 0) ? 443 : 80;
+        }
+        ESP_LOGI(TAG, "旁路探针目标: %s:%d", g_ws_host, g_ws_port);
+    }
+    // #endregion
+
     // 自定义服务器：只传 mac 作为设备标识
     // 设备绑定时服务端会返回 bind_code，用户在 App 输入后完成绑定
     // has_display=0/1：上报屏幕能力，服务端据此对设备级插件做能力适配
@@ -1898,7 +2099,9 @@ esp_err_t websocket_init(void)
         // memfix17：8KB → 4KB。非动态缓冲模式下 rx/tx 各占一份（共 8KB），
         // 常驻 AFE 后内部最大连续块只有 4KB，表情下载/OTA 全被内存门槛挡住；
         // 大帧分片由 s_bin_msg 重组逻辑按 payload_offset 拼接，收小不会丢数据。
-        .buffer_size = 4096,
+        // 2026-12-18：改为跟 CONFIG_WS_BUFFER_SIZE 联动（默认仍是 4096），
+        // 这样"大缓冲测速固件"只需改 sdkconfig，不用再动代码。
+        .buffer_size = CONFIG_WS_BUFFER_SIZE,
         // memfix24：5120 → 7168。唤醒后发送 start + 会话 JSON 处理会把栈打满，
         // 实测 5120 触发 "stack overflow in task websocket_task" 立即重启。
         // 8192 曾因内部最大连续块不足导致 WS 初始化失败，7168 是当前内存下的折中。
@@ -1907,7 +2110,12 @@ esp_err_t websocket_init(void)
         .disable_auto_reconnect = false,   // 使用库自带的自动重连
         .enable_close_reconnect = true,    // 服务端关闭连接后由库自动重连（否则库任务退出后需手动重启，易卡死）
         .reconnect_timeout_ms = 3000,      // 断线后 3 秒重连
-        .network_timeout_ms = 15000,       // 15秒网络超时（WiFi 网络延迟可能较大）
+        // 5 秒网络超时。原来是 15s：链路"假在线"（TCP 黑洞、无 FIN）时库要等
+        // 满 15s 才报 read(-1)，而 websocket_force_reconnect() 的 stop() 会被
+        // 这次阻塞读拖住——实测 234193ms 发起重连，到 246189ms 才退出来，
+        // 12 秒里不读 socket，设备接收窗口被服务端推流灌死后彻底堵住。
+        // 5s 和上面的 3s 静默看门狗同量级，弱网重连不会再拖过 5 秒。
+        .network_timeout_ms = 5000,
         // 启用完整证书校验（SNI + CN/SAN）。
         // 之前 skip_cert_common_name_check=true 会连带禁用 SNI，导致 Caddy 等
         // 按 SNI 分发证书的反向代理无法识别域名，TLS 握手直接失败
@@ -1922,13 +2130,33 @@ esp_err_t websocket_init(void)
         // 提到优先级 7（与 wakenet 同级）并固定 core0（与 wakenet 分离），
         // 保证音频帧及时写入流缓冲。websocket 任务大部分时间阻塞在网络 I/O，
         // 不会饿死低优先级任务。
+#if CONFIG_WS_BUFFER_SIZE >= 16384
+        // 大缓冲测速固件：收包缓冲放大后，把 WS 任务再提一档（9）并留在 core0，
+        // 避免下载高峰被同核的 LVGL/wakenet 抢占导致 recv 超时断连。
+        .task_prio = 9,
+#else
         .task_prio = 7,
+#endif
         .task_core_id_set = true,
         .task_core_id = 0,
+        /* 链路保活（主动 PING/PONG）：默认 10s 一探、10s 等 PONG 太慢——实测
+           推流 13~70 秒后链路会"假在线"（双向静默、s_is_connected 仍为真），
+           要等 network_timeout_ms(15s) 读超时才报错，期间画面音频全停。
+           改成 2s 一探、3 秒没 PONG 直接判死链：
+             - 服务端（uvicorn + websockets）在协议层自动回 PONG，Caddy 透传；
+             - 库内部 `import esp_websocket_client` 状态机每 1s 轮询一次，
+               所以最坏 ~4s 内就能 abort → 自动重连 → 视频续推接管；
+             - 若某天服务端/代理不回 PONG，把 disable_pingpong_discon 置 true
+               即可退回旧行为（只靠读超时 + 应用层心跳）。 */
+        .ping_interval_sec = 2,
+        .pingpong_timeout_sec = 3,
     };
 
     if (s_ws_mutex == NULL) {
         s_ws_mutex = xSemaphoreCreateMutex();
+    }
+    if (s_tx_mutex == NULL) {
+        s_tx_mutex = xSemaphoreCreateMutex();
     }
 
     s_client = esp_websocket_client_init(&websocket_cfg);
@@ -1944,6 +2172,12 @@ esp_err_t websocket_init(void)
         ESP_LOGE(TAG, "WebSocket启动失败: %s", esp_err_to_name(err));
         return err;
     }
+
+    // 收包与解码分核：esp_websocket_client 的任务没有亲和性，且当前内核是
+    // 非 SMP 版本（vTaskCoreAffinitySet 只在 FreeRTOS-Kernel-SMP 里有），
+    // 运行时改不了。实测收包本身并不贵（core0 空闲 100%），真正和视频解码
+    // 抢 core1 的是"MP3 喂 PCM"——见 video_commands.c 的 net_audio_task，
+    // 已单独建到 core0，解码+推屏留在 core1。
 
     // 预创建 OTA 检查任务（6KB 内部栈）：此刻处于开机早期，音频/SD/表情下载
     // 尚未吃掉内部 RAM，最大连续块足够分配。之前等到首次 WS 连接事件（约 5 秒，
@@ -1961,8 +2195,13 @@ esp_err_t websocket_send_text(const char *text)
         ESP_LOGW(TAG, "WebSocket未连接");
         return ESP_ERR_INVALID_STATE;
     }
+    if (!ws_tx_lock()) {
+        ESP_LOGW(TAG, "发送文本跳过：WS 正在重建");
+        return ESP_ERR_INVALID_STATE;
+    }
 
     int len = esp_websocket_client_send_text(s_client, text, strlen(text), pdMS_TO_TICKS(200));
+    ws_tx_unlock();
     if (len < 0) {
         ESP_LOGE(TAG, "发送文本失败");
         return ESP_FAIL;
@@ -1976,8 +2215,12 @@ esp_err_t websocket_send_text_nb(const char *text)
     if (s_client == NULL || !s_is_connected) {
         return ESP_ERR_INVALID_STATE;
     }
+    if (!ws_tx_lock()) {
+        return ESP_ERR_INVALID_STATE;
+    }
 
     int len = esp_websocket_client_send_text(s_client, text, strlen(text), pdMS_TO_TICKS(50));
+    ws_tx_unlock();
     if (len < 0) {
         return ESP_FAIL;
     }
@@ -1998,11 +2241,16 @@ esp_err_t websocket_send_binary(const uint8_t *data, size_t len)
     // 实测：服务器 8 秒不读数据时，5 秒超时的 send_bin 饿死了 PING，导致 ASR 中段线。
     // 改为 1500ms：TCP 堵塞时主动放弃本次发送（mic_task 连续失败 3 次会停止采集），
     // PING 最多等 1500ms 即可拿到锁，连接保持存活，服务器恢复后 ASR 可重试。
+    if (!ws_tx_lock()) {
+        return ESP_ERR_INVALID_STATE;   // WS 正在重建：本次上行丢弃，别写已释放的 TLS
+    }
     int sent = esp_websocket_client_send_bin(s_client, (const char *)data, len, pdMS_TO_TICKS(1500));
     if (sent >= 0) {
+        ws_tx_unlock();
         return ESP_OK;
     }
 
+    ws_tx_unlock();
     ESP_LOGW(TAG, "发送二进制数据失败 (sent=%d)", sent);
     return ESP_FAIL;
 }
@@ -2156,9 +2404,15 @@ void websocket_check_keepalive(void)
             if (wifi_is_connected() && net_has_ip() &&
                 now_ms - s_last_success_ms > 90000 &&
                 (s_last_wifi_force_ms == 0 || now_ms - s_last_wifi_force_ms > 60000)) {
-                s_last_wifi_force_ms = now_ms;
-                ESP_LOGE(TAG, "断联超 90s 且 WiFi 名义在线，判定射频假死，强制 WiFi 重连");
-                wifi_force_reconnect();
+                size_t ifree2 = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+                if (ifree2 < 8 * 1024) {
+                    ESP_LOGE(TAG, "断联超 90s，但内部堆仅 %uB（<8KB），判为内存不足，不强连 WiFi",
+                             (unsigned)ifree2);
+                } else {
+                    s_last_wifi_force_ms = now_ms;
+                    ESP_LOGE(TAG, "断联超 90s 且 WiFi 名义在线，判定射频假死，强制 WiFi 重连");
+                    wifi_force_reconnect();
+                }
             }
         }
         // 整机重启兜底：库自动重连 + 复活保障都失效时，断联超 5 分钟整机重启
@@ -2179,7 +2433,9 @@ void websocket_check_keepalive(void)
     if (last_keepalive == 0) return;
 
     int64_t elapsed = now_ms - last_keepalive;
-    if (elapsed > 45000) {  // 45 秒超时（服务器 keepalive 间隔 30 秒，留 15 秒余量）
+    int timeout_ms = s_keepalive_timeout_ms;
+    if (timeout_ms < 2000) timeout_ms = 2000;
+    if (elapsed > timeout_ms) {
         ESP_LOGW(TAG, "Keepalive 超时: %lld 秒未收到心跳，主动断开", elapsed / 1000);
         if (s_ws_mutex) xSemaphoreTake(s_ws_mutex, portMAX_DELAY);
         s_is_connected = false;
@@ -2192,9 +2448,16 @@ void websocket_check_keepalive(void)
     }
 }
 
-// 标记唤醒消息已发送，启动唤醒响应超时检测
-void websocket_mark_wakeup_sent(void)
+/* 应用层心跳超时门限（ms）。媒体推流时调到 6s：推流期间数据连续，静默 6s
+   即"假在线"；普通会话保持 45s。传 0 恢复默认。 */
+void websocket_set_keepalive_timeout_ms(int ms)
 {
+    if (ms <= 0) ms = 45000;
+    s_keepalive_timeout_ms = ms;
+}
+
+// 标记唤醒消息已发送，启动唤醒响应超时检测
+void websocket_mark_wakeup_sent(void){
     s_wakeup_pending = true;
     s_wakeup_sent_ms = esp_timer_get_time() / 1000;
 }

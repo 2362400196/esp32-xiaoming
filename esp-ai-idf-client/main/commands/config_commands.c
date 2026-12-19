@@ -142,11 +142,7 @@ static esp_err_t cmd_update_config(cJSON *json)
         }
         if (!value_str) continue;
 
-        // 1. 先应用即时生效（在 NVS 键长检查之前）
-        //    确保 wake_sensitivity 等超长键名（>15 字符）也能立即生效
-        apply_config_immediate(key, value_str);
-
-        // 2. NVS 持久化：ESP-IDF 键名最大 15 字符
+        // 1. NVS 持久化：ESP-IDF 键名最大 15 字符
         //    服务端配置键名可能超长（如 power_save_enabled 17 字符），
         //    映射为短键名后再写入 NVS。
         const char *nvs_key = key;
@@ -155,7 +151,27 @@ static esp_err_t cmd_update_config(cJSON *json)
         else if (strcmp(key, "power_save_enabled") == 0) nvs_key = "ps_enabled";
         else if (strcmp(key, "power_save_dim_sec") == 0) nvs_key = "ps_dim_sec";
         else if (strcmp(key, "power_save_off_sec") == 0) nvs_key = "ps_off_sec";
-        else if (strlen(key) > 15) {
+        bool too_long = (nvs_key == key && strlen(key) > 15);
+
+        // 2. 值没变就整项跳过：不重复应用、不写 NVS。
+        //    这条不是优化而是稳定性修复——NVS 写入会短暂关掉 flash cache，
+        //    而播放/唤醒检测期间另一个核正在执行 flash 里的代码；实测服务端把
+        //    "相同的" 唤醒灵敏度（0.60 → 0.60）下发一次，就在 detect 调用点上
+        //    把整机打崩（Core1 Load access fault，直接重启）。顺带省掉每次
+        //    无谓的 WakeNet 阈值调整与 flash 寿命开销。
+        if (!too_long) {
+            char cur[64] = {0};
+            size_t cur_len = sizeof(cur);
+            if (nvs_get_str(h, nvs_key, cur, &cur_len) == ESP_OK &&
+                strcmp(cur, value_str) == 0) {
+                continue;
+            }
+        }
+
+        // 3. 应用即时生效（在 NVS 键长检查之前：超长键名也能立即生效）
+        apply_config_immediate(key, value_str);
+
+        if (too_long) {
             ESP_LOGD(TAG, "NVS 键名超长(>15)且无映射，跳过持久化: %s", key);
             continue;
         }
