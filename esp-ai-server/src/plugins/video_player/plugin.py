@@ -90,7 +90,7 @@ UPLOAD_WARN_BYTES = 12 * 1024 * 1024
 NET_SID_VIDEO = b"2000"
 NET_SID_AUDIO = b"2001"
 NET_FRAME_HDR = struct.Struct("<HHBB")   # seq / total / fps / flags
-NET_FPS_DEFAULT = 8
+NET_FPS_DEFAULT = 15
 # 上限 20（片源 15fps 时会被 src_fps 卡在 15）：240x240 q6 每帧约 5~6KB，
 # 20fps ≈ 100~118KB/s，仍在天线修复后实测的 123KB/s 天花板之下。
 # 200KB/s 会掉到 17KB/s（TCP 反压），所以不要超过 128。
@@ -114,16 +114,26 @@ NET_TAIL_WAIT_S = 2.0       # 推完后再等设备把音频尾巴播完
 # 服务端窗口要比设备略长，免得先放弃。
 NET_RESUME_WINDOW_S = 20.0
 NET_RESUME_TICK_S = 0.4
-# 闭环流控：每秒问设备一次播放位置，按它发（而不是按服务端墙钟抢跑）。
+# 闭环流控：时间轴基准是**服务端墙钟**（= 片源实时），设备上报的位置只用来封顶
+# ——发送点最多领先设备播放位置 NET_DEV_WINDOW_FRAMES 帧。
 NET_FEEDBACK_S = 1.0          # 位置反馈周期
-NET_FEEDBACK_EXTRAP_S = 0.6   # 反馈之间的位置外推上限（超过就当设备停住）
+# 发送点最多领先设备播放位置多少帧（信用窗口）。设备侧帧环 24 槽、TCP 窗口
+# 100~290KB（320x240 一帧 6~12KB），12 帧既不会打满环，也不会灌死 TCP。
+# 以前这里是"设备位置 + 0.6s 外推"直接当时间轴基准，等于把"音频喂入速率"和
+# "设备媒体时钟"接成闭环：喂得慢 → 设备音频主时钟慢 → 上报位置慢 → 喂得更慢，
+# 整条链稳定在任意小于 1.0 的倍速上（2026-12-19 现场实测 0.52x 和 0.9x：
+# 320x240 6fps 片源只上屏 3.1~5.4fps，而设备解码 30ms/推屏 45ms、环常空）。
+# 2026-12-20 实测：12 帧（2s@6fps）时设备一旦被断链/续推推歪 1.5~3.5s，就再也追不
+# 回来——发送点被"设备位置+12"钉住，设备永远只拿到刚够播的帧（环 0 帧、跳帧 0），
+# A/V 偏差从 -1.3s 一路固定到 -3.5s。放到 18 帧（3s）给设备留出追赶余量。
+NET_DEV_WINDOW_FRAMES = 18
 NET_VIDEO_LEAD_S = 0.30       # 视频最多领先设备播放位置这么多
 NET_RESYNC_BACK_S = 2.0       # 设备落后超过这么多秒就把发送位置拉回来
 # 弱网自适应：一条有序 WS 通道上，视频字节会挡在音频前面（头阻塞）。链路吃不
 # 下推流帧率时音频被拖慢，设备的音频主时钟就整体变慢（实测 20fps / ~34KB/s
 # 时只跑到 0.44 倍速）。所以按"设备前进倍率"回调视频帧率：掉帧、但音频和
-# 时间轴保持实时。
-NET_ABR_LOW = 0.90            # 倍率低于它 → 降帧
+# 时间轴保持实时。倍率的分母是**实际发帧率**（见 feedback_loop），不是片源帧率。
+NET_ABR_LOW = 0.50            # 倍率低于它 → 降帧（只当"真顶住"用；见 feedback_loop）
 NET_ABR_HIGH = 0.97           # 倍率高于它 → 慢慢升回
 NET_ABR_FPS_MIN = 4.0
 # 反馈丢了就别抢跑：没有设备位置时服务端只能按墙钟发，一旦发满片源帧率
@@ -139,8 +149,15 @@ NET_BYTE_BUDGET_LOST_BPS = 48 * 1024
 # 直播（HLS/RTSP 等无尽头）总帧数填 0，帧序号 seq 只按已推帧数递增，靠设备的
 # 音频主时钟对齐——所以不需要知道总帧数。
 LIVE_DEFAULT_FPS = 15        # 15fps 是硬指标：低于它的画面肉眼就是卡顿
-LIVE_SIZES = (240, 200, 160, 144)  # 分辨率档：实测只有 160 及以下能在 40KB/s 内跑满 15fps
-LIVE_DEFAULT_SIZE = 160      # 160 q9 单帧 2.8KB → 15fps 约 33KB/s（留 7KB/s 给突发和音频）
+# 分辨率档：0 = 设备屏幕原生（按设备上报的宽高 1:1 出帧，设备端铺满、不留黑边），
+# 页面默认就是这一档；正数是"最长边框"——编码尺寸按屏幕比例缩进这个框
+# （见 _fit_encode_size）。这里**不再是白名单**：页面选 208 就按 208 出帧，
+# 不允许被悄悄换成别的档（历史上就是把非白名单值兜底成 160，设备 320x240
+# 上报了却一直按 160x120 出帧，画面糊得看不清）。
+LIVE_SIZE_NATIVE = 0
+LIVE_SIZE_MIN = 64           # 小于这个值没意义，按原生处理前的下限保护
+LIVE_SIZE_MAX = 640          # 再大设备也铺不下，纯属浪费带宽
+LIVE_DEFAULT_SIZE = LIVE_SIZE_NATIVE
 LIVE_FPS_MIN = 3
 LIVE_FPS_MAX = 20
 LIVE_JPEG_Q = 10             # 起始画质（-q:v，数值越大越省字节）；内容变复杂时按下面自动抬高
@@ -163,10 +180,14 @@ LIVE_PREBUF_BYTES = 6400
 # 主拉流再从这段之后接上音频，画面从第 0 秒开始。
 LIVE_PREROLL_S = 2.4
 # 本地 VOD 断链续播：通道被设备重连换掉后，等新通道出现，再按设备回报的帧号
-# 重新拉流。设备自己的续推窗口是 15 秒，服务端等得比它略长。
-LIVE_RESUME_WINDOW_S = 20.0
+# 重新拉流。设备自己的续推窗口是 25 秒（固件 NET_RESUME_WINDOW_MS），服务端必须
+# 等得比它长——否则设备还在窗口里等服务端，服务端已经判失败收尾了。
+LIVE_RESUME_WINDOW_S = 30.0
 LIVE_RESUME_TICK_S = 0.4
 LIVE_RESUME_MAX = 30        # 单次任务内最多续播次数，防止死循环重连风暴
+# 等设备恢复期间，每 5 秒往任务日志打一条"还剩多少秒"：把"还在等"和"已经判
+# 失败"在日志里分开，页面/日志不会看着像卡死。
+LIVE_RECOVER_LOG_S = 5.0
 LIVE_TICK_S = 0.008
 # 本地帧环深度：ffmpeg 出帧不是匀速的（实测 CCTV-13 一簇 7~9 帧挤在 200ms 里，
 # 然后静默 200~400ms）。深度 3 时每簇只能留住 3 帧，其余全被当"丢帧"扔掉：
@@ -182,24 +203,40 @@ LIVE_ABR_COOLDOWN_S = 12.0  # 重拉 ffmpeg 后的冷却：这段时间的"实�
 LIVE_ABR_RATIO = 0.6        # 设备实收 / 目标帧率 低于它 → 降一档 fps
 LIVE_ABR_FPS_MIN = 4        # 自适应最低帧率；再低就只记日志建议手动降画质
 # 视频字节预算（B/s）：一帧多大是画面内容决定的，能发几帧受设备 WS 下行约束。
-# 两个画质预设各自带预算：流畅档 160/q10/15fps≈28KB/s；清晰档 200/q10/15fps≈57~68KB/s，
-# 预算要给到 72KB/s 才不会被码率闸反压（否则它会以为"发不起"而去抬 q，越抬越糊）。
-LIVE_BYTE_BUDGET_BPS = 42 * 1024
-# 画质预设：用户口径「又流畅又清晰」，160 在 240 屏上糊得看不清，所以默认清晰档。
+# 两个画质预设各自带预算：流畅档 160/q10/15fps≈28KB/s；清晰档设备原生/q11/15fps
+# 约 97KB/s（见下），预算 112KB/s 留余量，免得码率闸以为"发不起"而去抬 q（越抬越糊）。
+LIVE_BYTE_BUDGET_BPS = 96 * 1024
+# 预算上限 = 实测链路拐点。2026-12-19 在对端（ESP32-S31，家宽出口 18Mbps 下行）
+# 上用插件自带的 wsdown 纯下行压测：48KB/s→实收 46.4、120KB/s→实收 104.8
+# （87%），再往上 160/200KB/s 时设备端 WiFi 直接掉线（射频假死 + DNS 失败）。
+# 也就是说这条 WS 的可持续下行是 105~120KB/s，以前的 80KB/s 硬上限把 15fps
+# 卡死：320x240 一帧 q9 实测 8.2KB，15fps 要 123KB/s，80KB/s 只够 9~10fps，
+# 而且码率闸会先抬 q（q9→19）把画面压到 5KB 一帧——这就是"又模糊又卡"。
+LIVE_BYTE_BUDGET_MAX = 112 * 1024
+# 画质预设：**只给"页面上没填"的项兜底**（见 _api_live）。帧率/质量/分辨率三个
+# 框只要填了就以页面为准，预设绝不覆盖用户显式选的尺寸——历史上就是预设无条件
+# 覆盖 size，设备上报了 320x240 却一直按预设的 160 出帧。
 #   流畅 = 160 q10 15fps ≈ 28KB/s
-#   清晰 = 200 q10 15fps ≈ 57~68KB/s（实测链路 61KB/s 零重传，预算给 72KB/s）
-# 注意：单帧大小跟画面内容强相关（同一条 CCTV-13 在 4.2~4.7KB 之间跳），预算给到
-# 72KB/s 才能让 200/q10/15fps 真的跑满 15fps 而不被码率闸压到 13fps。
+#   清晰 = 设备原生 320x240 q13 15fps ≈ 97KB/s（固定片源实测单帧 6.4KB；q11 要
+#          108KB/s、q9 要 123KB/s，都会顶到甚至越过链路拐点。q13 是"15fps 稳在
+#          拐点以内"与"画面不糊"的交点；高动态时段单帧会涨到 8.6KB，码率闸
+#          再抬到 q15（实测仍能守 15fps）。
 LIVE_PRESETS = {
-    "smooth": {"size": 160, "fps": 15, "quality": 10, "budget_kb": 42},
-    "sharp": {"size": 200, "fps": 15, "quality": 10, "budget_kb": 80},
+    "smooth": {"size": 160, "fps": 15, "quality": 10, "budget_kb": 64},
+    "sharp": {"size": LIVE_SIZE_NATIVE, "fps": 15, "quality": 13, "budget_kb": 112},
 }
 LIVE_DEFAULT_PRESET = "sharp"
 # 设备看门狗：设备会"WS 看着还在、其实一个字节都收不到"（假在线/射频假死）。
 # 这时服务端 send 全是 0ms、吞吐正常、队列不涨，页面只会显示"推流中"骗人。
-# 用设备回报播放位置的鲜度判定：7 秒没回报就收尾（设备正常时 5 秒必回一次，
-# 连续漏两轮就已经不正常了；别再把 WiFi 问题拖到 20 秒才说）。
-LIVE_STALL_S = 7.0
+# 用设备回报播放位置的鲜度判定：60 秒没回报才判静默（设备正常时 5 秒必回一次）。
+# 阈值不能像以前那样卡 7 秒：固件旁路探针已证实这类静默是**数据通路**间歇断
+# （同期 WiFi 关联/RSSI/CPU 全正常），设备 10~13 秒就能自愈并带着新通道回来；
+# 7 秒就判死的结果是设备回来时任务已被拆掉（实测 4/4 次画面都没续上）。
+# 真离线另有快路：流控轮询拿到 offline 会立刻报"设备已离线"，不等这里。
+LIVE_DEV_SILENCE_S = 60.0
+# 判静默后等设备重连的窗口：与静默阈值同源，留够"设备回来 + 重拉 ffmpeg 重建
+# 会话"的时间。用户主动停止不受影响：等待循环里 stop 一置位就立刻返回。
+LIVE_RECOVER_WINDOW_S = LIVE_DEV_SILENCE_S
 # 发送端平滑（滑动窗口）：ffmpeg 即使加了 -re，HLS 起播时也会把同一分段的前几帧
 # 一起吐出来（实测 CCTV-13：5 帧挤在 90ms 内，2 秒滑窗峰值 102KB≈51KB/s），
 # 这种瞬时尖峰正是在设备接收缓冲上打出空洞的元凶。这里硬卡"任意 2 秒窗口内的
@@ -1415,15 +1452,24 @@ async def _net_push(jid: str, mac: str, tm, vpath: Path, src_fps: int, src_count
     last_resync_seq = -1
 
     def est_pos(now2: float) -> float:
-        """设备当前播放到的内容位置（秒）。有反馈按其外推，没有就退回墙钟。"""
-        if not dev_ok:
-            return now2 - t0
-        return dev_seq / float(out_fps) + min(NET_FEEDBACK_EXTRAP_S, max(0.0, now2 - dev_t))
+        """该发到第几秒：以墙钟（片源实时）为准，设备位置只用来封顶。
+
+        以前直接拿"设备上报位置 + 外推"当基准，看着最省缓冲，实际把音频喂入和
+        设备媒体时钟接成了闭环，整条链会稳定在某个 <1.0 的倍速（见
+        NET_DEV_WINDOW_FRAMES 注释）。封顶只防"设备真跟不上时把缓冲灌满"。
+        """
+        pos = now2 - t0
+        if dev_ok:
+            cap = (dev_seq + NET_DEV_WINDOW_FRAMES) / float(out_fps)
+            if pos > cap:
+                pos = cap
+        return pos
 
     async def feedback_loop() -> None:
         """后台问设备播放位置（顺带做弱网降帧）。问不到也不影响发帧节奏。"""
         nonlocal dev_seq, dev_t, dev_ok, send_fps
         prev_seq = 0
+        prev_fi = 0
         prev_t = time.perf_counter()
         while True:
             await asyncio.sleep(NET_FEEDBACK_S)
@@ -1446,16 +1492,37 @@ async def _net_push(jid: str, mac: str, tm, vpath: Path, src_fps: int, src_count
             now_t = time.perf_counter()
             dt = now_t - prev_t
             if dt >= 0.8 and dev_ok:
-                # 设备实际前进倍率：1.0 = 跟得上实时，<1 = 被我们灌慢了
-                r = (seq - prev_seq) / float(out_fps) / dt
+                # 设备位置回退（断线续推 / 强制对齐把时间轴钉回去）不是弱网，
+                # 只重置基准；以前它会让倍率变成负数（现场日志"设备前进 -0.02x"）。
+                if seq < prev_seq:
+                    prev_seq, prev_t = seq, now_t
+                    prev_fi = fi
+                    dev_seq, dev_t, dev_ok = seq, now_t, True
+                    continue
+                # 设备前进倍率：1.0 = 设备把我们推进的内容全消化了。
+                # 分母取这一窗口**发送点推进了多少帧**（fi 含跳帧），既不能取片源
+                # 帧率（降帧后设备位置只会按实发帧率推进，按 out_fps 比恒 <1，每秒
+                # 再乘 0.85 → 自己喂自己的下降螺旋，实测一路砸到 NET_ABR_FPS_MIN=4
+                # 卡死：6fps 片源只剩 3.5fps，而设备解码 30ms/推屏 45ms、环常空），
+                # 也不能取 1/dt 的实发帧率（发送点被闭环流控冻住的那部分会被算成
+                # "设备跟不上"）。只有"设备消化 < 我们推进"才是真的顶住了。
+                pushed = fi - prev_fi
+                prev_fi = fi
+                r = (seq - prev_seq) / float(max(1, pushed))
                 if r < NET_ABR_LOW:
                     new_fps = max(NET_ABR_FPS_MIN, send_fps * 0.85)
                     if int(new_fps) != int(send_fps):
                         _job_log(jid, "弱网降帧：设备前进 %.2fx，发帧 %.0f→%.0f fps" % (
                             r, send_fps, new_fps))
                     send_fps = new_fps
-                elif r > NET_ABR_HIGH and send_fps < out_fps:
-                    send_fps = min(float(out_fps), send_fps * 1.05)
+                elif r > NET_ABR_LOW and send_fps < out_fps - 0.01:
+                    # 回升条件不能卡在 NET_ABR_HIGH：发帧被限速时"发送点"照墙钟推进，
+                    # 被丢掉的那些帧都算进分母，倍率天然到不了 0.97（实测稳在 0.93），
+                    # 于是既降不了也升不回——send_fps 被开局"无反馈"的 8fps 钉死一整场，
+                    # 服务端只发 7fps、另 8fps 全记成"丢帧"（2026-12-20 xyy15 实测：
+                    # 发送 1721/3600 帧、均 29.8KB/s，而预算 96KB/s 一个字节都没顶到）。
+                    # 只要设备还跟得上（倍率 > NET_ABR_LOW），每窗口 +1fps 线性爬回去。
+                    send_fps = min(float(out_fps), send_fps + 1.0)
             prev_seq, prev_t = seq, now_t
             dev_seq, dev_t, dev_ok = seq, now_t, True
 
@@ -1467,11 +1534,10 @@ async def _net_push(jid: str, mac: str, tm, vpath: Path, src_fps: int, src_count
                 vwall = time.perf_counter()
                 if dev_ok and vwall - dev_t > 3.0:
                     # 反馈连续 3 秒拿不到（设备指令回执槽被别的流程抢走时会这样）：
-                    # 以最后已知位置为基准退回墙钟节奏，宁可跳帧也不能把播放卡死。
-                    # 但节奏必须同时压下来——没有位置反馈就等于不知道链路还剩多少
+                    # 撤掉设备封顶、纯按墙钟发（时间轴照样实时，不会再慢放），
+                    # 同时把节奏压下来——没有位置反馈就等于不知道链路还剩多少
                     # 余量，继续按片源帧率发只会把接收缓冲灌满（实测就是这么把
                     # 设备推到"假在线"的）。设备一回报位置，ABR 会自己升回去。
-                    t0 = vwall - (dev_seq / float(out_fps) + NET_FEEDBACK_EXTRAP_S)
                     dev_ok = False
                     if send_fps > NET_FEEDBACK_LOST_FPS:
                         send_fps = NET_FEEDBACK_LOST_FPS
@@ -1482,8 +1548,12 @@ async def _net_push(jid: str, mac: str, tm, vpath: Path, src_fps: int, src_count
                 now = est_pos(vwall)
 
                 while ai < naudio:
+                    # 音频只看墙钟（片源实时），**不能**跟着视频的封顶走：救急封顶
+                    # 一压，音频也跟着停喂，设备音频缓冲见底（实测 1~4ms）→ 音频
+                    # 主时钟停走 → 设备判"音频 12 秒未前进"直接收尾。音频只有
+                    # 4KB/s，吃不掉链路余量。
                     due = (ai / float(naudio)) * duration if naudio else 0.0
-                    if due > now + NET_AUDIO_LEAD_S:
+                    if due > (vwall - t0) + NET_AUDIO_LEAD_S:
                         break
                     # 从磁盘按块补齐，内存里只留一个待发块
                     while len(audio_buf) < NET_AUDIO_CHUNK and not audio_eof:
@@ -1853,12 +1923,74 @@ def _is_hls(url: str, fmt: str) -> bool:
     return "hls" in (fmt or "") or ".m3u8" in (url or "").lower()
 
 
+def _fit_encode_size(screen_w: int, screen_h: int, box: int) -> tuple[int, int]:
+    """按设备屏幕宽高比，算编码输出尺寸（宽高对齐到 16 的倍数）。
+
+    设备端直推是「等比缩放铺满整屏、多余留黑边」：编码尺寸与屏幕同比例时
+    正好铺满；方形编码塞进 320x240 屏会左右各留 40px 黑边。
+
+    box 语义：
+      - `LIVE_SIZE_NATIVE`(0)：设备屏幕原生 —— 直接按设备上报的宽高出帧，
+        1:1 铺满、不缩放不补边（页面默认档，本机 320x240）；
+      - 正数：最长边框 —— 按屏幕比例等比缩进 box×box，不放大超过屏幕。
+    以前非白名单的 box 会被兜底成 160，导致「选了 208 实际按 160 编码」，
+    所以这里不再做白名单校验，只做上下限保护。
+
+    对齐必须按 **16 的倍数**（不只是偶数）：设备 JPEG 解码按 16x16 宏块走，
+    宽度/高度不是 16 倍数时尾部宏块缺行（历史上 200 档就是这样整屏花屏）。
+    320x240 原生正好都满足，所以原生档不受影响。
+    """
+    if screen_w <= 0 or screen_h <= 0:
+        screen_w, screen_h = FRAME_W, FRAME_H
+    try:
+        box = int(box)
+    except (TypeError, ValueError):
+        box = LIVE_SIZE_NATIVE
+    if box <= 0:
+        w, h = screen_w, screen_h
+    else:
+        box = max(LIVE_SIZE_MIN, min(box, LIVE_SIZE_MAX))
+        scale = min(box / screen_w, box / screen_h, 1.0)
+        w = max(16, int(screen_w * scale))
+        h = max(16, int(screen_h * scale))
+    # 就近对齐到 16：向下舍会让画面被竖向拉长（160x120 → 160x112 差 7%），
+    # 就近取 128 只差 6%，肉眼基本看不出来。
+    w = max(16, int(round(w / 16.0)) * 16)
+    h = max(16, int(round(h / 16.0)) * 16)
+    return w, h
+
+
+def _parse_live_size(value) -> int:
+    """把前端传来的分辨率档解析成整数：空/native/auto/0 → 设备原生档。
+
+    页面给的是下拉的字符串值，exec 桥不做类型转换；这里一次收口，避免 "0"
+    这种字符串漏到 `size in (...)` 之类的比较里被当成未知档兜底。
+    """
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in ("", "native", "auto", "device", "0"):
+            return LIVE_SIZE_NATIVE
+        value = v
+    try:
+        box = int(float(value))
+    except (TypeError, ValueError):
+        return LIVE_SIZE_NATIVE
+    return box if box > LIVE_SIZE_NATIVE else LIVE_SIZE_NATIVE
+
+
 def _live_ffmpeg_args(ffmpeg: str, url: str, fps: int, quality: int, proxy: str,
                       has_audio: bool, audio_fd: int, vod: bool, fmt: str,
                       vcodec: str = "", width: int = 0, height: int = 0,
                       audio_ss: float = 0.0, seek_s: float = 0.0,
-                      size: int = LIVE_DEFAULT_SIZE) -> list[str]:
-    size = size if size in LIVE_SIZES else LIVE_DEFAULT_SIZE
+                      size: int = LIVE_DEFAULT_SIZE,
+                      out_w: int = 0, out_h: int = 0) -> list[str]:
+    # 出帧尺寸以 out_w/out_h 为准（_fit_encode_size 算好的）；调用方都传了，
+    # size 只作兜底。原生档(0)不能当边长用，兜底退回方形默认，绝不能给 0 边长。
+    size = _parse_live_size(size)
+    if size <= LIVE_SIZE_NATIVE:
+        size = FRAME_W
+    out_w = out_w if out_w > 0 else size
+    out_h = out_h if out_h > 0 else size
     args = [ffmpeg, "-hide_banner", "-loglevel", "warning", "-nostdin"]
     if proxy and not _is_local_source(url):
         args += ["-http_proxy", proxy]
@@ -1888,10 +2020,10 @@ def _live_ffmpeg_args(ffmpeg: str, url: str, fps: int, quality: int, proxy: str,
         # 设备端时间轴不用回拨。放在 -i 前面是输入级 seek，本地文件能精确跳。
         args += ["-ss", "%.3f" % seek_s]
     args += ["-i", url, "-map", "0:v:0"]
-    copy_ok = (vcodec == "mjpeg" and int(width or 0) == size
-               and int(height or 0) == size)
+    copy_ok = (vcodec == "mjpeg" and int(width or 0) == out_w
+               and int(height or 0) == out_h)
     if copy_ok:
-        # MJPEG 片源本身就是 JPEG，而且已经是 240x240：整段 copy 出去，不缩放、
+        # MJPEG 片源本身就是 JPEG，而且已经是目标分辨率：整段 copy 出去，不缩放、
         # 不重编码（二次 JPEG 编码只会掉画质）。目标帧率由服务端节拍抽样实现：
         # ffmpeg 按原生帧率出帧，主循环按 1/fps 取"最新一帧"，多出来的算跳帧。
         args += ["-c:v", "copy", "-f", "image2pipe", "pipe:1"]
@@ -1899,7 +2031,7 @@ def _live_ffmpeg_args(ffmpeg: str, url: str, fps: int, quality: int, proxy: str,
         args += [
             "-vf", "scale=%d:%d:force_original_aspect_ratio=decrease,"
                    "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:black,setsar=1"
-                   % (size, size, size, size),
+                   % (out_w, out_h, out_w, out_h),
             "-r", str(fps), "-f", "image2pipe", "-c:v", "mjpeg",
             "-q:v", str(quality), "pipe:1",
         ]
@@ -1952,17 +2084,23 @@ class _LiveStream:
     def __init__(self, jid: str, mac: str, tm, url: str, fps: int, quality: int,
                  proxy: str, probe: dict, limit_s: int = 0,
                  size: int = LIVE_DEFAULT_SIZE,
-                 budget_bps: int = LIVE_BYTE_BUDGET_BPS) -> None:
+                 budget_bps: int = LIVE_BYTE_BUDGET_BPS,
+                 screen: tuple[int, int] | None = None) -> None:
         self.jid = jid
         self.mac = mac
         self.tm = tm
         self.url = url
-        self.size = size if size in LIVE_SIZES else LIVE_DEFAULT_SIZE
+        # 分辨率档：0 = 设备屏幕原生，正数 = 最长边框（见 _fit_encode_size）
+        self.size = _parse_live_size(size)
+        # 编码尺寸按设备屏幕比例（见 _fit_encode_size），设备端再等比铺满屏幕
+        _sw, _sh = screen if screen else (FRAME_W, FRAME_H)
+        self.out_w, self.out_h = _fit_encode_size(_sw, _sh, self.size)
         self.fps = max(LIVE_FPS_MIN, min(int(fps), LIVE_FPS_MAX))
         self.quality = max(1, min(int(quality), 31))
-        # 预算跟着画质预设走（清晰档要 52KB/s 才发得起 200/q10/12fps），但必须有
-        # 上下限：低于 24KB/s 连 5fps 的 240 都发不出，高于 80KB/s 会把设备灌死。
-        self.budget = max(24 * 1024, min(int(budget_bps), 80 * 1024))
+        # 预算跟着画质预设走（清晰档要 112KB/s 才发得起 320x240/q11/15fps），但必须有
+        # 上下限：低于 24KB/s 连 5fps 的 240 都发不出，高于链路拐点（实测 105~120KB/s）
+        # 会把设备 WiFi 打挂（见 LIVE_BYTE_BUDGET_MAX）。
+        self.budget = max(24 * 1024, min(int(budget_bps), LIVE_BYTE_BUDGET_MAX))
         self.video_burst = int(2 * self.budget)   # 任意 2 秒窗口的视频字节上限
         self.proxy = proxy
         self.has_audio = bool(probe.get("has_audio", True))
@@ -2051,7 +2189,7 @@ class _LiveStream:
         args = _live_ffmpeg_args(ffmpeg, self.url, self._spawn_fps(), self.quality, self.proxy,
                                  self.has_audio, write_fd, self.mode == "vod", self.fmt,
                                  self.vcodec, self.width, self.height, self.preroll_s,
-                                 self.start_s, self.size)
+                                 self.start_s, self.size, self.out_w, self.out_h)
         try:
             proc = await asyncio.create_subprocess_exec(
                 *args,
@@ -2478,7 +2616,10 @@ class _LiveStream:
                         self.dev_at = 0.0      # 重拉期间设备必然静默，别让看门狗误判"假在线"
                         await self._respawn_source()
                         continue
-                    if cap < self.abr_fps:
+                    # 15fps 是硬指标：只有"预算连 14fps 都撑不住"才降帧，别被
+                    # 四舍五入砍掉一帧（实测 6.5KB/帧 × 15fps=97.5KB 只超 96KB 预算
+                    # 1.5%，cap=14 就把 15fps 降到 14，而当时真实吞吐只有 55KB/s）。
+                    if cap < self.abr_fps - 1:
                         new_fps = max(LIVE_ABR_FPS_MIN, cap)
                         if new_fps < self.abr_fps:
                             _job_log(self.jid,
@@ -2532,26 +2673,30 @@ class _LiveStream:
                         continue
                     raise VideoError("设备断线后直播没能恢复（已推 %d 帧）"
                                      % self.sent_frames)
-                # 看门狗：设备曾回报过位置，但现在连续 7 秒一个字都没回。固件旁路
+                # 看门狗：设备曾回报过位置，但现在连续 60 秒一个字都没回。固件旁路
                 # 探针已证实这是**数据通路**间歇静默（同期 WiFi 关联/RSSI/CPU 都正常），
-                # 所以先把 dev_at 往后挪一拍去等设备重连（实测 10~20 秒回来），
+                # 所以先把 dev_at 往后挪一拍去等设备重连（实测 10~13 秒回来），
                 # 重连不上才收尾，并且报"通路"而不是让用户去查设备。
-                if self.dev_at and time.perf_counter() - self.dev_at > LIVE_STALL_S:
+                if (self.dev_at
+                        and time.perf_counter() - self.dev_at > LIVE_DEV_SILENCE_S):
                     kind, why = _link_verdict(self.channel)
                     if self.mode == "live" and not self.is_file:
                         _job_log(self.jid,
-                                 "设备 %.0f 秒没回报位置（停在 %s 帧）：%s；去等设备重连%s" % (
-                                     LIVE_STALL_S,
+                                 "设备 %.0f 秒没回报位置（停在 %s 帧）：%s；"
+                                 "进入等待恢复，最多等 %.0f 秒%s" % (
+                                     LIVE_DEV_SILENCE_S,
                                      "%d" % self.dev_seq if self.dev_seq is not None else "未知",
-                                     why, _tcp_stat(self.channel)))
+                                     why, self._recover_window_s(),
+                                     _tcp_stat(self.channel)))
                         self.dev_at = 0.0
                         if await self._reconnect_live(live):
                             next_due = None
                             last_report = time.perf_counter()
                             continue
                     raise VideoError(
-                        "%s：设备 %d 秒没有回报播放位置（停在 %s 帧），等重连也没成功%s" % (
-                            why, LIVE_STALL_S,
+                        "判定失败：%s，设备 %.0f 秒没有回报播放位置（停在 %s 帧），"
+                        "等重连也没成功%s" % (
+                            why, LIVE_DEV_SILENCE_S,
                             "%d" % self.dev_seq if self.dev_seq is not None else "未知",
                             _tcp_stat(self.channel)))
             # 睡到"下一帧到点"那一刻，而不是固定 8ms：固定节拍每次都会被 tick
@@ -2605,7 +2750,7 @@ class _LiveStream:
             if "error" in text:
                 # 设备明确说自己退出了（常见 `video_net=error:link:live`：设备端
                 # 判定链路断了，主动退出网络播放）。这时候服务端再推也没人收，
-                # 立刻收尾报真因，别让看门狗 7 秒后误报成"WiFi 假在线"。
+                # 立刻收尾报真因，别让看门狗 60 秒后误报成"WiFi 假在线"。
                 self.dev_err = text.strip()
                 _job_log(self.jid, "设备回报退出：%s" % self.dev_err[:80])
                 return
@@ -2728,14 +2873,32 @@ class _LiveStream:
         await self._teardown()
 
     # ── 本地 VOD 断链续播 ────────────────────────────────
+    def _recover_window_s(self) -> float:
+        """等设备重连的窗口：直播与静默阈值同源，本地点播按设备续推窗口留余量。"""
+        if self.mode == "live" and not self.is_file:
+            return LIVE_RECOVER_WINDOW_S
+        return LIVE_RESUME_WINDOW_S
+
     async def _wait_new_channel(self):
-        """等设备重连后出现的新 WS 通道；超时返回 None。"""
-        deadline = time.perf_counter() + LIVE_RESUME_WINDOW_S
+        """等设备重连后出现的新 WS 通道；超时返回 None。
+
+        等待期间每 LIVE_RECOVER_LOG_S 打一条"还剩多少秒"（日志里能分清"还在等"
+        和"已经判失败"）；self.stop（用户主动停止播放）一置位就立刻返回，不等满窗口。
+        """
+        window = self._recover_window_s()
+        t0 = time.perf_counter()
+        deadline = t0 + window
+        next_log = t0 + LIVE_RECOVER_LOG_S
         while not self.stop and time.perf_counter() < deadline:
             tm = _tm_for_mac(self.mac)
             ch = getattr(tm, "channel", None) if tm is not None else None
             if tm is not None and ch is not None and ch is not self.channel:
                 return tm, ch
+            now = time.perf_counter()
+            if now >= next_log:
+                next_log = now + LIVE_RECOVER_LOG_S
+                _job_log(self.jid, "等待设备恢复：已等 %.0fs，还剩 %.0fs" % (
+                    now - t0, max(0.0, deadline - now)))
             await asyncio.sleep(LIVE_RESUME_TICK_S)
         return None
 
@@ -2781,12 +2944,12 @@ class _LiveStream:
             got = await self._wait_new_channel()
             if got is None:
                 _job_log(self.jid, "断链 %.0fs 内设备没重连上，收尾"
-                         % LIVE_RESUME_WINDOW_S)
+                         % self._recover_window_s())
                 return False
             tm_new, ch = got
             seq = await self._query_dev_seq(tm_new)
             if seq is None:
-                # 设备没回报"播到第几帧"：可能它已经退出网络播放（15 秒续推窗口
+                # 设备没回报"播到第几帧"：可能它已经退出网络播放（25 秒续推窗口
                 # 过期就收尾回桌面）。这时候盲推只会重演"看着在推、其实没播"，
                 # 所以按失败收尾，让用户重开。
                 _job_log(self.jid, "设备重连后没回报播放位置，停止续播")
@@ -2830,8 +2993,8 @@ class _LiveStream:
         直播最新位置 → seq 从 1 重新编号、音频重新攒预缓冲。代价是恢复期间画面
         定格几秒，但比直接报错退出好。
 
-        实测空口静默时 cwnd 会塌到 1、RTO 退避到 8~20 秒，设备 10~20 秒后才带着
-        新通道回来，所以等待窗口用 LIVE_RESUME_WINDOW_S（20 秒）。
+        实测空口静默时 cwnd 会塌到 1、RTO 退避到 8~20 秒，设备 10~13 秒后才带着
+        新通道回来，所以等待窗口用 LIVE_RECOVER_WINDOW_S（与静默阈值同源，60 秒）。
         """
         if self.resumes >= LIVE_RESUME_MAX:
             _job_log(self.jid, "直播已重连 %d 次，停止重连" % self.resumes)
@@ -2839,12 +3002,12 @@ class _LiveStream:
         self.resuming = True
         try:
             t0 = time.perf_counter()
-            _job_log(self.jid, "直播断流，等待设备重连（第 %d 次）"
-                     % (self.resumes + 1))
+            _job_log(self.jid, "直播断流，等待设备重连（第 %d 次，最多 %.0f 秒）"
+                     % (self.resumes + 1, self._recover_window_s()))
             got = await self._wait_new_channel()
             if got is None:
                 _job_log(self.jid, "断链 %.0fs 内设备没重连上，收尾"
-                         % LIVE_RESUME_WINDOW_S)
+                         % self._recover_window_s())
                 return False
             tm_new, ch = got
             _job_log(self.jid, "设备已重连（%.1fs），重新开始收流"
@@ -2929,11 +3092,12 @@ async def _live_run_job(jid: str, mac: str, tm, url: str, fps: int, quality: int
         _job_log(jid, "探测视频链接：%s" % url)
         probe = await asyncio.to_thread(_probe_stream, url, proxy)
         stream = _LiveStream(jid, mac, tm, url, fps, quality, proxy, probe, limit_s,
-                             size, budget_bps)
-        _job_log(jid, "%s流%s，%dfps%s" % (
+                             size, budget_bps, _device_screen(tm))
+        _job_log(jid, "%s流%s，%dfps，编码 %dx%d%s" % (
             "点播" if stream.mode == "vod" else "直播",
             ("（总时长 %.0fs）" % stream.duration) if stream.mode == "vod" else "（无尽头，直到停止）",
-            stream.fps, "" if stream.has_audio else "，无音轨",
+            stream.fps, stream.out_w, stream.out_h,
+            "" if stream.has_audio else "，无音轨",
         ))
 
         await send_device_command(tm, "stop_lua")
@@ -3338,12 +3502,12 @@ async def _api_net(mac: str = "", asset: str = "", fps: int = NET_FPS_DEFAULT,
     return {"ok": True, "message": "网络播放已开始", "data": {"job_id": jid, "mode": "net"}}
 
 
-async def _api_live(mac: str = "", url: str = "", fps: int = LIVE_DEFAULT_FPS,
-                    quality: int = LIVE_JPEG_Q, proxy: str = "",
+async def _api_live(mac: str = "", url: str = "", fps: int | None = None,
+                    quality: int | None = None, proxy: str = "",
                     seconds: int = 0, file: str = "",
-                    size: int = LIVE_DEFAULT_SIZE, preset: str = "",
+                    size: int | str | None = None, preset: str = "",
                     budget_kb: int = 0) -> dict:
-    """通用「视频链接」：ffmpeg 拉流 → 240x240 帧 + 16k MP3 → WS 推给设备。
+    """通用「视频链接」：ffmpeg 拉流 → 按设备屏幕比例编码的 MJPEG 帧 + 16k MP3 → WS 推给设备。
 
     不分格式：m3u8/HLS、HTTP MP4、FLV、RTSP 都走同一条路径；有总时长的按点播
     收尾，没有的（直播）一直推到用户点停止。proxy 留空则取环境变量。
@@ -3384,15 +3548,18 @@ async def _api_live(mac: str = "", url: str = "", fps: int = LIVE_DEFAULT_FPS,
         return {"ok": False, "message": "设备上已有任务在进行（%s：%s），请先停止"
                                        % (busy, job.get("step") or "准备中")}
     proxy = (proxy or "").strip() or os.environ.get(LIVE_PROXY_ENV, "").strip()
-    # 画质预设：清晰档（200/q10/12fps，约 45KB/s）与流畅档（160/q10/15fps，约 28KB/s）。
-    # 预设一旦给出，size/fps/quality/预算都按预设走，避免前端三个框各填一半出现
-    # "200 + 15fps"这种链路根本发不起的组合。
-    budget_bps = LIVE_BYTE_BUDGET_BPS
+    # 画质预设：只给页面上**没填**的项兜底（缺省 = None）。三个框都填了就以页面为准，
+    # 预设绝不覆盖用户显式选的尺寸——否则页面选"设备屏幕原生"也会被改成预设的档位。
     preset = (preset or "").strip().lower()
-    if preset in LIVE_PRESETS:
-        cfg = LIVE_PRESETS[preset]
-        size, fps, quality = cfg["size"], cfg["fps"], cfg["quality"]
-        budget_bps = int(cfg["budget_kb"]) * 1024
+    cfg = LIVE_PRESETS.get(preset) or {}
+    if size is None:
+        size = cfg.get("size", LIVE_DEFAULT_SIZE)
+    size = _parse_live_size(size)
+    if fps is None:
+        fps = cfg.get("fps", LIVE_DEFAULT_FPS)
+    if quality is None:
+        quality = cfg.get("quality", LIVE_JPEG_Q)
+    budget_bps = int(cfg["budget_kb"]) * 1024 if cfg else LIVE_BYTE_BUDGET_BPS
     if int(budget_kb or 0) > 0:
         # 现场调参口子：只用于"抬预算找链路天花板"这类压测，前端不填。
         budget_bps = int(budget_kb) * 1024
@@ -3407,10 +3574,12 @@ async def _api_live(mac: str = "", url: str = "", fps: int = LIVE_DEFAULT_FPS,
 
     jid = _new_job(mac)
     _ACTIVE[mac] = jid
-    _job_log(jid, "创建视频链接任务（%dx%d%s）" % (
-        size if size in LIVE_SIZES else LIVE_DEFAULT_SIZE,
-        size if size in LIVE_SIZES else LIVE_DEFAULT_SIZE,
-        "，%s" % preset if preset in LIVE_PRESETS else ""))
+    scr_w, scr_h = _device_screen(tm)
+    enc_w, enc_h = _fit_encode_size(scr_w, scr_h, size)
+    _job_log(jid, "创建视频链接任务（设备 %dx%d，编码 %dx%d，分辨率档 %s%s）" % (
+        scr_w, scr_h, enc_w, enc_h,
+        "设备原生" if size == LIVE_SIZE_NATIVE else str(size),
+        "，%s" % preset if cfg else ""))
     task = asyncio.create_task(
         _live_run_job(jid, mac, tm, url, int(fps), int(quality), proxy, int(seconds),
                       int(size), int(budget_bps))

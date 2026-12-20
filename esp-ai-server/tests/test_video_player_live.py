@@ -151,6 +151,10 @@ async def test_big_frames_raise_quality_instead_of_dropping_fps(monkeypatch):
     ch = _SlowChannel(drain_bps=1024 * 1024)
     await ch.start()
     stream = _make_stream(ch, monkeypatch, 15)
+    # 用显式预算，别依赖默认值：默认预算跟着链路拐点调过（见 LIVE_BYTE_BUDGET_MAX），
+    # 这条用例要验的是"单帧×帧率超预算 → 先抬 q"，预算必须卡在 5.1KB×15fps 之下。
+    stream.budget = 42 * 1024
+    stream.video_burst = 2 * stream.budget
     assert stream.quality == vp.LIVE_JPEG_Q
     feed = asyncio.create_task(_feed(stream, 15))
     pump = asyncio.create_task(stream._pump_once())
@@ -412,6 +416,55 @@ async def test_resume_not_used_for_live_source(monkeypatch):
                             {"has_audio": True, "duration": 0.0, "format": "hls"}, 0)
     assert await stream._resume_after_link_loss(tm) is False
     assert stream.resumes == 0
+
+
+# ── 判静默阈值 / 等待恢复窗口 ──────────────────────────────────────
+def _live_stream(tm):
+    return vp._LiveStream("jid", "AA", tm, "http://example.com/a.m3u8", 6, 7, "",
+                          {"has_audio": True, "duration": 0.0, "format": "hls"}, 0)
+
+
+def test_silence_threshold_leaves_room_for_radio_recovery():
+    """判静默阈值必须留够空口自愈时间：设备 10~13 秒才带着新通道回来。
+
+    历史事故：阈值 7 秒 + 等待窗口 20 秒，设备回来时任务已经被拆掉（4/4 次画面
+    都没续上）。这里锁死"阈值 ≥ 60 秒、等待窗口与阈值同源、点播窗口比设备的
+    25 秒续推窗口长"。
+    """
+    assert vp.LIVE_DEV_SILENCE_S >= 60.0
+    assert vp.LIVE_RECOVER_WINDOW_S == vp.LIVE_DEV_SILENCE_S
+    assert vp.LIVE_RESUME_WINDOW_S > 25.0, "设备续推窗口是 25 秒，服务端必须等得更久"
+    assert vp._LiveStream._recover_window_s(
+        types.SimpleNamespace(mode="live", is_file=False)) == vp.LIVE_RECOVER_WINDOW_S
+    assert vp._LiveStream._recover_window_s(
+        types.SimpleNamespace(mode="vod", is_file=True)) == vp.LIVE_RESUME_WINDOW_S
+
+
+@pytest.mark.asyncio
+async def test_wait_new_channel_logs_remaining_seconds(monkeypatch):
+    """等待恢复期间要打"已等 / 还剩"进度，不能只留一句"没重连上，收尾"。"""
+    logs = []
+    monkeypatch.setattr(vp, "_job_log", lambda jid, msg, *a, **k: logs.append(msg))
+    monkeypatch.setattr(vp, "_tm_for_mac", lambda mac: None)  # 设备还没回来
+    monkeypatch.setattr(vp, "LIVE_RECOVER_WINDOW_S", 0.6)
+    monkeypatch.setattr(vp, "LIVE_RECOVER_LOG_S", 0.0)
+    stream = _live_stream(types.SimpleNamespace(channel=_SlowChannel()))
+
+    t0 = time.perf_counter()
+    assert await stream._wait_new_channel() is None
+    assert time.perf_counter() - t0 < 3.0, "窗口到了就收，不能一直等"
+    assert any("等待设备恢复" in m and "还剩" in m for m in logs), logs
+
+
+@pytest.mark.asyncio
+async def test_wait_new_channel_returns_at_once_when_user_stops(monkeypatch):
+    """用户主动停止播放不能被 60 秒等待窗口拖住。"""
+    monkeypatch.setattr(vp, "_job_log", lambda *a, **k: None)
+    stream = _live_stream(types.SimpleNamespace(channel=_SlowChannel()))
+    stream.stop = True
+    t0 = time.perf_counter()
+    assert await stream._wait_new_channel() is None
+    assert time.perf_counter() - t0 < 0.2
 
 
 # ── 拉流失败原因分类 / 降档后的重连帧率 ────────────────────────────
