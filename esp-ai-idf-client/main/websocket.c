@@ -52,12 +52,32 @@ static int s_disconnect_count = 0;
 static int64_t s_last_success_ms = 0;   /* 上次成功连接的时刻（esp_timer 时基） */
 static int s_dead_link_retries = 0;     /* WiFi 名义在线但 WS 握手连续失败计数（射频假死检测） */
 static int64_t s_last_wifi_force_ms = 0; /* 上次强制 WiFi 重连时刻（60 秒冷却防抖动） */
+/* 最近一次"连不上"是 ECONNREFUSED（服务端在，但拒绝/未起服务）的时刻。
+   这种情况拆 WiFi 毫无意义（服务端重启窗口），必须留给库自动重连。 */
+static volatile int64_t s_conn_refused_ms = 0;
+/* 手动 stop/start 串行锁：断链期多条路径（看门狗 / 30s 复活 / IP 恢复回调）会
+   各自派一个 reconnect_task，两个 stop/start 撞在一起会把库的任务卡住（实测
+   IP 恢复后 40 秒不重连）。拿不到锁的直接放弃——已经在重建了。 */
+static SemaphoreHandle_t s_recon_mutex = NULL;
 #define WS_RESTART_AFTER_MS  (5 * 60 * 1000)   /* 断联 5 分钟仍连不上才整机重启兜底 */
 
 /* 重连上限：连续失败 WS_MAX_RECONNECT_FAILS 次后停止自动重连（不再刷日志/耗电），
    置离线状态；之后由用户主动触发（唤醒/配置变更）或下次开机再试 */
 #define WS_MAX_RECONNECT_FAILS 10
 static volatile bool s_gave_up = false;
+
+/* 空口假死自愈：拆 WiFi 重新关联的"无入站数据"闸门（毫秒）。
+ * 2026-12-20 现场实测（同一台小米路由下的有线 PC 同时刻对同服务器 TCP 建连
+ * 210 次只失败 1 次，而设备侧 SYN 13~60 秒无人应答）：这类静默是**设备空口
+ * 数据通路假死**，重新关联是唯一能救回的手段，且实测关联后 3~9 秒通路就恢复。
+ *   0 = 老行为（8 秒闸门）：静默本身常持续 13~60 秒，等于白等；
+ *   1 = 早拆（3 秒闸门）：静默 3 秒 + 握手失败后立刻重新关联。
+ * 编译期开关：改成 0 即回到老行为，两种的恢复耗时用串口 `WiFi强制重连` 到
+ * `续推恢复，等待 Nms` 的差值对比。 */
+#ifndef WS_EARLY_REASSOC
+#define WS_EARLY_REASSOC 1
+#endif
+#define WS_DEAD_LINK_GATE_MS (WS_EARLY_REASSOC ? 3000 : 8000)
 
 /* 绑定等待期标记（bind_retry_task 运行中）：此期间由探测任务独占 WS 启停，
    其它重连路径必须让路。定义提前，供 websocket_force_reconnect 判断。 */
@@ -115,7 +135,38 @@ static void reconnect_task(void *arg)
     // 握手反复超时（实测 errno=119 死循环），重连期间强制不省电。
     // 成功后无需恢复——power_manager 下次 set_active 会按会话状态重新设置。
     esp_wifi_set_ps(WIFI_PS_NONE);
+    /* 串行化：同一时刻只允许一个 stop/start 在跑（见 s_recon_mutex 注释） */
+    if (s_recon_mutex && xSemaphoreTake(s_recon_mutex, pdMS_TO_TICKS(1000)) != pdPASS) {
+        ESP_LOGW(TAG, "已有重建任务在跑，本次跳过");
+        if (s_ws_mutex) xSemaphoreTake(s_ws_mutex, portMAX_DELAY);
+        s_reconnect_pending = false;
+        if (s_ws_mutex) xSemaphoreGive(s_ws_mutex);
+        vTaskDelete(NULL);
+        return;
+    }
     if (s_client) {
+        /* TLS 收发缓冲在 PSRAM（CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y），AES 硬件加密
+           走 DMA 时要在**内部 DMA 可用内存**里拿弹跳缓冲（每个 8KB 记录约 8KB+8KB）。
+           实测断链重连时恰好撞上内部 DMA 池被显示/解码占满：
+             esp-aes: Failed to allocate memory
+             esp-tls-mbedtls: write error :-0x0084
+           于是每 4 秒一次失败，25 秒续推窗口耗尽、播放直接中止（视频收尾释放内存
+           后立刻又能连上，证明是瞬时内部内存不足，不是链路问题）。
+           修法：连之前等内部 DMA 池回落到能放下一次弹跳缓冲（最多等 2 秒），
+           拿到后再 start；这样不再用"失败重试"的方式去撞内存峰值。 */
+        size_t dma_largest = heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+        if (dma_largest < 2 * 8192) {
+            size_t dma0 = dma_largest;
+            int64_t t_wait0 = esp_timer_get_time() / 1000;
+            for (int i = 0; i < 20 && dma_largest < 2 * 8192; i++) {
+                vTaskDelay(pdMS_TO_TICKS(100));
+                dma_largest = heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+            }
+            ESP_LOGW(TAG, "TLS 前等内部 DMA 池: 最大块 %uB→%uB（等 %lldms，内部堆 %uB）",
+                     (unsigned)dma0, (unsigned)dma_largest,
+                     (long long)(esp_timer_get_time() / 1000 - t_wait0),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+        }
         /* 只把 stop 关进发送锁：stop 会释放 TLS 上下文，必须等上行发完。
            start 绝不能包在里面——start 返回后新的 WS 任务马上就会在事件回调里
            发指令清单/连接确认，这时锁还被本任务攥着，只能等满 2 秒后失败，
@@ -132,6 +183,7 @@ static void reconnect_task(void *arg)
     if (s_ws_mutex) xSemaphoreTake(s_ws_mutex, portMAX_DELAY);
     s_reconnect_pending = false;
     if (s_ws_mutex) xSemaphoreGive(s_ws_mutex);
+    if (s_recon_mutex) xSemaphoreGive(s_recon_mutex);
     vTaskDelete(NULL);
 }
 
@@ -182,10 +234,118 @@ bool websocket_is_offline(void)
     return s_gave_up;
 }
 
+static int64_t ws_last_activity_ms(void);   /* 提前声明：下面的快路要用 */
+
+/* 立刻拆 WiFi 重新关联（空口假死自愈的"快路"）。 *
+ * 慢路是现在的老逻辑：WS 连续 2 次握手失败（每次 3~5 秒）才判假死 → 实测静默
+ * 3 秒后要到第 10 秒才真正重新关联。现场证据（2026-12-20）：静默本身只持续
+ * 13~60 秒，重新关联后 3~9 秒通路就恢复——也就是说这 7 秒空等纯属浪费。
+ * 由视频侧（已经用 3 秒无帧 + 旁路 TCP 探测双重确认）直接调这里，跳过两次
+ * 握手失败的等待。保留 60 秒冷却与内存闸门，避免误判形成重连风暴。 */
+void websocket_force_wifi_reassoc(const char *why)
+{
+    if (s_bind_retry_running) return;
+    if (!wifi_is_connected()) return;      // 已经掉了：交给 wifi_force_reconnect 的正常路径
+    int64_t tnow = esp_timer_get_time() / 1000;
+    if (s_last_wifi_force_ms != 0 && tnow - s_last_wifi_force_ms <= 60000) {
+        ESP_LOGW(TAG, "快路重关联被冷却跳过（%s，距上次 %llds）", why ? why : "?",
+                 (long long)((tnow - s_last_wifi_force_ms) / 1000));
+        return;
+    }
+    size_t ifree = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    if (ifree < 8 * 1024) {
+        ESP_LOGE(TAG, "快路重关联跳过：内部堆仅 %uB（TLS 会失败）", (unsigned)ifree);
+        return;
+    }
+    s_last_wifi_force_ms = tnow;
+    ESP_LOGE(TAG, "快路重关联：%s（静默 %llds，内部堆 %uB）", why ? why : "?",
+             (long long)((tnow - ws_last_activity_ms()) / 1000), (unsigned)ifree);
+    wifi_force_reconnect();
+}
+
 // 用户主动触发重连（唤醒失败、界面操作等）：清计数并从离线状态恢复
 void websocket_reconnect_now(void)
 {
     websocket_force_reconnect();
+}
+
+/* ── WS 看门狗（独立任务，不依赖任何事件回调/唤醒循环）───────────────
+   实测直播断流后设备进入"再也连不回来"的死态：断联 30s 重建日志停在 80 秒，
+   之后 9 分钟串口一条 WS 日志都没有（UI 刷新、麦克风都正常，说明整机没死），
+   连"断联 5 分钟整机重启兜底"也没触发——那条兜底挂在 websocket_check_keepalive()
+   里，一旦它的调用链被卡住就永远不会执行。
+   这里用独立任务做三件事：
+     1. 每 5 秒打一行状态（connected/pending/offline/wifi/ip/断联时长/内部堆），
+        下次卡死直接看这一行就知道卡在哪个环节；
+     2. 重连标志卡住超过 30 秒（重建任务被阻塞/创建失败）就强制解锁并重试；
+     3. 断联超 5 分钟整机重启兜底搬到这里，确保一定执行。 */
+static bool s_wd_started = false;
+static bool s_wd_restarting = false;   // 已决定整机重启，别再重复打日志
+
+static int64_t ws_last_activity_ms(void);   // 定义见 s_last_keepalive_ms 之后
+void websocket_force_wifi_reassoc(const char *why);
+
+static void ws_watchdog_task(void *arg)
+{
+    (void)arg;
+    int64_t t_last_try = 0;
+    int64_t t_pending_since = 0;   /* 首次看到 pending=1 的时刻（判断"卡住"必须从这里起算） */
+    int tick = 0;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(5000));
+        tick++;
+        int64_t now = esp_timer_get_time() / 1000;
+        bool conn = s_is_connected;
+        bool pending = s_reconnect_pending;
+        bool offline = s_gave_up;
+        bool has_client = (s_client != NULL);
+        int64_t last_ok = ws_last_activity_ms();
+        int64_t off_s = last_ok ? (now - last_ok) / 1000 : -1;
+        /* 正常在线时 1 分钟一行（别刷屏），断链期间每 5 秒一行（卡死要看得见） */
+        if (!conn || (tick % 12) == 0) {
+            ESP_LOGW(TAG, "WS 看门狗: connected=%d pending=%d offline=%d client=%d wifi=%d ip=%d "
+                          "断联 %llds 内部堆 %uB DMA最大块 %uB",
+                     (int)conn, (int)pending, (int)offline, (int)has_client,
+                     (int)wifi_is_connected(), (int)net_has_ip(), (long long)off_s,
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+        }
+        if (conn || !has_client) {
+            t_last_try = 0;
+            t_pending_since = 0;
+            continue;
+        }
+        /* 整机重启兜底（原路径可能被卡死的调用链拖住，这里必然执行） */
+        if (last_ok != 0 && now - last_ok > WS_RESTART_AFTER_MS && !s_wd_restarting) {
+            s_wd_restarting = true;
+            ESP_LOGE(TAG, "WS 看门狗: 断联超 %d 分钟仍未恢复，整机重启兜底",
+                     (int)(WS_RESTART_AFTER_MS / 60000));
+            vTaskDelay(pdMS_TO_TICKS(300));
+            esp_restart();
+        }
+        /* 重连标志卡死：pending 连续 30 秒没落地才判定卡死。
+           之前用 t_last_try 判，断开后第一次巡检（t_last_try 刚被清 0）就
+           立刻成立，会多派一个重连任务和正常那条抢 stop/start，实测打出
+           "Client was not started"/"The client has started" 并把一次 6 秒的
+           接收停顿放大成断链。 */
+        if (!pending) {
+            t_pending_since = 0;
+        } else if (t_pending_since == 0) {
+            t_pending_since = now;
+        }
+        if (pending && t_pending_since != 0 && now - t_pending_since > 30000) {
+            ESP_LOGW(TAG, "WS 看门狗: 重连标志卡住超 30 秒，强制解锁并重新发起");
+            if (s_ws_mutex) xSemaphoreTake(s_ws_mutex, portMAX_DELAY);
+            s_reconnect_pending = false;
+            if (s_ws_mutex) xSemaphoreGive(s_ws_mutex);
+            pending = false;
+            t_pending_since = 0;
+        }
+        if (!pending && (t_last_try == 0 || now - t_last_try > 30000)) {
+            t_last_try = now;
+            websocket_force_reconnect();
+        }
+    }
 }
 
 /* 配网前销毁 WS 客户端：释放 6KB 任务栈 + 传输缓冲（内部 RAM）。
@@ -279,6 +439,25 @@ char s_current_session_id[5] = "0001";
 char s_current_tts_task_id[16] = "";
 static esp_timer_handle_t s_drain_check_timer = NULL;
 static int64_t s_last_keepalive_ms = 0;  // 上次收到 keepalive 的时间
+
+/* 链路"最后一次活着"的时刻：成功连接时刻与最后一条入站报文取较晚者。
+ *
+ * 只拿 s_last_success_ms 当基线，等于把"连接时长"当成"断联时长"：一条跑了
+ * 90 秒以上的健康推流，只要应用层主动 force_reconnect 一次（connected 变
+ * false），90 秒射频假死判据立刻成立，把好好的 WiFi 拆掉重关联——实测直播
+ * 111 秒时整条链路被自己掐断约 11 秒，服务端判定链路静默直接收尾。
+ * 入站数据（含推流期二进制帧、keepalive）会刷新 s_last_keepalive_ms，
+ * 用它做基线才能表达"真的多久没收到任何东西"。 */
+static int64_t ws_last_activity_ms(void)
+{
+    int64_t connected_at = s_last_success_ms;
+    int64_t rx_at;
+    if (s_ws_mutex) xSemaphoreTake(s_ws_mutex, portMAX_DELAY);
+    rx_at = s_last_keepalive_ms;
+    if (s_ws_mutex) xSemaphoreGive(s_ws_mutex);
+    return (rx_at > connected_at) ? rx_at : connected_at;
+}
+
 /* 应用层心跳超时门限：默认 45s（服务端 30s 一次 keepalive，留余量）。
    媒体推流期间由 video_commands 调到 6s：推流时数据是连续的，一旦 6s
    一点数据都没有就是"假在线"，立刻重连（不等 15s 读超时）。 */
@@ -1250,7 +1429,7 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
         display_show_status("服务连接成功");
         // 上报板型信息（服务端可根据板型能力下发不同指令，如无屏板型不下发表情命令）
         {
-            char info_msg[320];
+            char info_msg[384];
             snprintf(info_msg, sizeof(info_msg), "{\"type\":\"device_info\",\"data\":%s}", board_get_info_json());
             websocket_send_text(info_msg);
         }
@@ -1346,13 +1525,19 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
                 if (ifree < 8 * 1024) {
                     ESP_LOGE(TAG, "WS 连续失败但内部堆仅 %uB（<8KB），判为内存不足而非射频假死，"
                                   "暂不强连 WiFi，等内存释放后由库自动重试", (unsigned)ifree);
-                } else if (s_last_wifi_force_ms == 0 || tnow - s_last_wifi_force_ms > 60000) {
+                } else if ((s_last_wifi_force_ms == 0 || tnow - s_last_wifi_force_ms > 60000) &&
+                           now_ms - ws_last_activity_ms() > WS_DEAD_LINK_GATE_MS &&
+                           (s_conn_refused_ms == 0 || tnow - s_conn_refused_ms > 30000)) {
+                    /* 闸门见 WS_EARLY_REASSOC：早拆=3s（现场实测静默 13~60s，等 8s
+                       只会白等），老行为=8s。拆之前仍保留 60 秒冷却 + 内存闸门。 */
                     s_last_wifi_force_ms = tnow;
-                    ESP_LOGE(TAG, "WiFi 名义在线但 WS 连续失败，判定射频假死，强制 WiFi 重连");
+                    ESP_LOGE(TAG, "WiFi 名义在线但 WS 连续失败且 %llds 无任何入站数据，判定射频假死，强制 WiFi 重连",
+                             (long long)((now_ms - ws_last_activity_ms()) / 1000));
                     wifi_force_reconnect();
                 }
             }
-        } else if (s_last_success_ms != 0 && now_ms - s_last_success_ms > WS_RESTART_AFTER_MS) {
+        } else if (s_last_success_ms != 0 && ws_last_activity_ms() != 0 &&
+                   now_ms - ws_last_activity_ms() > WS_RESTART_AFTER_MS) {
             ESP_LOGE(TAG, "断联超过 %d 分钟仍无法恢复，整机重启兜底", (int)(WS_RESTART_AFTER_MS / 60000));
             vTaskDelay(pdMS_TO_TICKS(200));
             esp_restart();
@@ -1431,6 +1616,9 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base,
             int sock_errno = data->error_handle.esp_transport_sock_errno;
             if (sock_errno == EAGAIN) {
                 s_read_timeout_us = esp_timer_get_time();
+            } else if (sock_errno == ECONNREFUSED) {
+                /* 服务端可达但拒连 = 服务端在重启/未就绪，不是射频问题 */
+                s_conn_refused_ms = esp_timer_get_time() / 1000;
             }
             ESP_LOGW(TAG, "EVENT_ERROR (errno=%d, type=%d)", sock_errno,
                      (int)data->error_handle.error_type);
@@ -2158,6 +2346,9 @@ esp_err_t websocket_init(void)
     if (s_tx_mutex == NULL) {
         s_tx_mutex = xSemaphoreCreateMutex();
     }
+    if (s_recon_mutex == NULL) {
+        s_recon_mutex = xSemaphoreCreateMutex();
+    }
 
     s_client = esp_websocket_client_init(&websocket_cfg);
     if (s_client == NULL) {
@@ -2171,6 +2362,20 @@ esp_err_t websocket_init(void)
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "WebSocket启动失败: %s", esp_err_to_name(err));
         return err;
+    }
+
+    /* 独立 WS 看门狗：只在第一次成功起客户端后创建一次 */
+    if (!s_wd_started) {
+        s_wd_started = true;
+        BaseType_t wd_ok = xTaskCreatePinnedToCoreWithCaps(
+            ws_watchdog_task, "ws_wd", 3072, NULL, 2, NULL,
+            BOARD_TASK_CORE_1, BOARD_STACK_CAPS_AUDIO);
+        if (wd_ok != pdPASS) {
+            s_wd_started = false;
+            ESP_LOGW(TAG, "WS 看门狗任务创建失败（内存不足），下次初始化再试");
+        } else {
+            ESP_LOGW(TAG, "WS 看门狗已启动（5 秒状态巡检 / 30 秒卡死解锁 / 5 分钟重启兜底）");
+        }
     }
 
     // 收包与解码分核：esp_websocket_client 的任务没有亲和性，且当前内核是
@@ -2379,12 +2584,19 @@ void websocket_check_keepalive(void)
             }
         }
         // 复活保障：手动 start/stop 与库的自动重连竞态可能让客户端彻底停摆
-        // （状态机停在 STOPPED，自动重连不再工作），断联 30s 后强制重建一次
+        // （状态机停在 STOPPED，自动重连不再工作），30s 没有任何入站数据后重建一次。
+        // 30 秒节流：本函数由唤醒循环高频调用，不节流会在断链期每几秒派一个重连
+        // 任务，互相抢 stop/start（"Client was not started"/"The client has started"）。
+        static int64_t s_last_revive_30s = 0;
         if (s_client && s_last_success_ms != 0 &&
-            now_ms - s_last_success_ms > 30000) {
+            now_ms - ws_last_activity_ms() > 30000 &&
+            (s_last_revive_30s == 0 || now_ms - s_last_revive_30s > 30000)) {
             if (s_ws_mutex) xSemaphoreTake(s_ws_mutex, portMAX_DELAY);
             bool need_revive = !s_reconnect_pending;
-            if (need_revive) s_reconnect_pending = true;
+            if (need_revive) {
+                s_reconnect_pending = true;
+                s_last_revive_30s = now_ms;
+            }
             if (s_ws_mutex) xSemaphoreGive(s_ws_mutex);
             if (need_revive) {
                 ESP_LOGW(TAG, "断联超 30s 且客户端未恢复，强制重建连接");
@@ -2402,7 +2614,7 @@ void websocket_check_keepalive(void)
             // （60 秒冷却防抖）。蓝牙音箱侧自动回连会把 WiFi 重新挤瘫，
             // 只有重新关联才能救回来。
             if (wifi_is_connected() && net_has_ip() &&
-                now_ms - s_last_success_ms > 90000 &&
+                now_ms - ws_last_activity_ms() > 90000 &&
                 (s_last_wifi_force_ms == 0 || now_ms - s_last_wifi_force_ms > 60000)) {
                 size_t ifree2 = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
                 if (ifree2 < 8 * 1024) {
@@ -2410,13 +2622,13 @@ void websocket_check_keepalive(void)
                              (unsigned)ifree2);
                 } else {
                     s_last_wifi_force_ms = now_ms;
-                    ESP_LOGE(TAG, "断联超 90s 且 WiFi 名义在线，判定射频假死，强制 WiFi 重连");
+                    ESP_LOGE(TAG, "断联超 90s（无任何入站数据）且 WiFi 名义在线，判定射频假死，强制 WiFi 重连");
                     wifi_force_reconnect();
                 }
             }
         }
         // 整机重启兜底：库自动重连 + 复活保障都失效时，断联超 5 分钟整机重启
-        if (s_last_success_ms != 0 && now_ms - s_last_success_ms > WS_RESTART_AFTER_MS) {
+        if (s_last_success_ms != 0 && now_ms - ws_last_activity_ms() > WS_RESTART_AFTER_MS) {
             ESP_LOGE(TAG, "断联超过 %d 分钟仍无法恢复，整机重启兜底", (int)(WS_RESTART_AFTER_MS / 60000));
             vTaskDelay(pdMS_TO_TICKS(200));
             esp_restart();

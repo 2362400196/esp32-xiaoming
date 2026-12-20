@@ -196,6 +196,9 @@ void websocket_cache_release(const uint8_t *data);
 const char *websocket_get_http_base(void);
 void websocket_reset_conversation_state(void);
 void websocket_force_reconnect(void);
+/** 立刻拆 WiFi 重新关联（空口假死快路）：由视频侧"3 秒无帧 + 旁路探测不通"确认后调用，
+    跳过"两次握手失败"的 7 秒空等；自带 60 秒冷却与内部堆闸门。 */
+void websocket_force_wifi_reassoc(const char *why);
 /** 是否已停止自动重连（连续失败达上限，离线等用户主动触发/下次开机） */
 bool websocket_is_offline(void);
 /** 用户主动触发重连：退出离线状态并重新连接 */
