@@ -1,4 +1,4 @@
-/**
+﻿/**
  * esp32c3_supermini 板型定义
  *
  * /// @meta chip=esp32c3 vendor=generic series=supermini
@@ -49,4 +49,5 @@ static const board_config_t BOARD_CONFIG = {
     BOARD_SD_CARD(-1, -1, -1),
     BOARD_SERVICE_SELF_HOSTED(),
     BOARD_EXTRAS_NONE(),
+    BOARD_DISPLAY_ROTATE(0),
 };

@@ -512,14 +512,16 @@ lv_obj_t *uik_modal(lv_obj_t *parent, int w, int h, uint32_t border_color,
     lv_obj_t *mask = lv_obj_create(parent);
     lv_obj_remove_style_all(mask);
     lv_obj_set_pos(mask, 0, 0);
-    lv_obj_set_size(mask, UIK_W, UIK_H);
+    /* 遮罩铺满父对象（运行时逻辑分辨率），不再按 240×240 写死：
+       320×240 横屏下固定 240 宽会只盖住左边 3/4，卡片也跟着偏左 */
+    lv_obj_set_size(mask, LV_PCT(100), LV_PCT(100));
     lv_obj_set_style_bg_color(mask, lv_color_hex(p->overlay), 0);
     lv_obj_set_style_bg_opa(mask, LV_OPA_70, 0);
     lv_obj_set_style_radius(mask, 0, 0);
     lv_obj_clear_flag(mask, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t *card = uik_card(mask, (UIK_W - w) / 2, (UIK_H - h) / 2, w, h,
-                              border_color, 20);
+    lv_obj_t *card = uik_card(mask, 0, 0, w, h, border_color, 20);
+    lv_obj_center(card);
     if (card_out) *card_out = card;
     return mask;
 }

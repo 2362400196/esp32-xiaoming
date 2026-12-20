@@ -1,4 +1,4 @@
-/**
+﻿/**
  * esp32s3_breadboard_2_8_lcd 板型定义
  *
  * ESP32-S3 面包板 + 2.8 寸 SPI TFT（240x320 竖屏，ST7789 类控制器）
@@ -43,4 +43,5 @@ static const board_config_t BOARD_CONFIG = {
     BOARD_SD_CARD(-1, -1, -1),
     BOARD_SERVICE_SELF_HOSTED(),
     BOARD_EXTRAS_NONE(),
+    BOARD_DISPLAY_ROTATE(0),
 };

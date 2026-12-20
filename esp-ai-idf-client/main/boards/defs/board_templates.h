@@ -151,17 +151,12 @@ static const es8311_config_t ES8311_CFG = {
     .display_spi_mhz  = 80
 
 /**
- * ST7789 SPI LCD 240x320（常见 2.8 寸 IPS）+ 背光控制
+ * ST7789 SPI LCD 引脚/参数块（不含分辨率，分辨率由外层宏写在它前面）
  *
- * @param invert true: 发 INVON（IPS 屏多为反相面板，不反相就是负片）；
- *               false: 普通 TN 屏
- *
- * 竖屏使用（宽 240 / 高 320），与 240x240 的 UI 代码通过 s_screen_height 自适应。
+ * 面板出厂是 240x320 竖屏；要不要按横屏用，由外层宏给的逻辑分辨率 +
+ * BOARD_DISPLAY_ROTATE() 决定。
  */
-#define BOARD_DISPLAY_ST7789_240X320_BL(cs, dc, clk, mosi, bl, invert) \
-    .display_type     = DISPLAY_TYPE_LCD_ST7789, \
-    .display_width    = 240, \
-    .display_height   = 320, \
+#define BOARD_DISPLAY_ST7789_PINS_BL(cs, dc, clk, mosi, bl, invert) \
     .display_spi_host = SPI_HOST_2, \
     .display_spi_cs   = cs, \
     .display_spi_dc   = dc, \
@@ -174,6 +169,33 @@ static const es8311_config_t ES8311_CFG = {
     .display_i2c_addr = 0, \
     .display_invert   = invert, \
     .display_spi_mhz  = 40
+
+/**
+ * ST7789 SPI LCD 240x320（常见 2.8 寸 IPS）+ 背光控制
+ *
+ * @param invert true: 发 INVON（IPS 屏多为反相面板，不反相就是负片）；
+ *               false: 普通 TN 屏
+ *
+ * 竖屏使用（宽 240 / 高 320），与 240x240 的 UI 代码通过 s_screen_height 自适应。
+ */
+#define BOARD_DISPLAY_ST7789_240X320_BL(cs, dc, clk, mosi, bl, invert) \
+    .display_type     = DISPLAY_TYPE_LCD_ST7789, \
+    .display_width    = 240, \
+    .display_height   = 320, \
+    BOARD_DISPLAY_ST7789_PINS_BL(cs, dc, clk, mosi, bl, invert)
+
+/**
+ * 同一块 2.8 寸 ST7789 面板，但整屏按横屏 320x240 使用
+ *
+ * 面板物理方向不变（竖屏 GRAM），逻辑分辨率写 320x240，配合板型里的
+ * BOARD_DISPLAY_ROTATE(90)：flush 和视频直推时把内容转置成 240x320 写屏，
+ * 面板 MADCTL 保持 0x00 不动（这块屏改 MADCTL 会整屏雪花）。
+ */
+#define BOARD_DISPLAY_ST7789_240X320_AS_LANDSCAPE_BL(cs, dc, clk, mosi, bl, invert) \
+    .display_type     = DISPLAY_TYPE_LCD_ST7789, \
+    .display_width    = 320, \
+    .display_height   = 240, \
+    BOARD_DISPLAY_ST7789_PINS_BL(cs, dc, clk, mosi, bl, invert)
 
 /** ILI9341 SPI LCD 320x240（常见 2.4/2.8 寸屏） */
 #define BOARD_DISPLAY_ILI9341_320X240(cs, dc, clk, mosi) \
@@ -273,6 +295,19 @@ static const es8311_config_t ES8311_CFG = {
             .handle_command = extras_led_command, \
             .on_event = extras_led_on_event }, \
         NULL }
+
+// ==================== 显示旋转 ====================
+
+/**
+ * 逻辑显示方向（必须放在结构体末尾，即 extras 之后）
+ *
+ * @param deg 0 = 不旋转（默认）；90 = 顺时针；270/-90 = 逆时针
+ *
+ * 竖屏面板（如 2.8 寸 240x320）设 90 并同时把 display_width/display_height
+ * 写成 320x240 后，整屏（UI + 视频）按横屏显示；旋向反了就改这一处（90 ↔ 270）。
+ */
+#define BOARD_DISPLAY_ROTATE(deg) \
+    .display_rotate = (deg)
 
 // ==================== 基模板 ====================
 // 注意：C++ 指定初始化器要求按结构体声明顺序赋值，且禁止重复赋值。

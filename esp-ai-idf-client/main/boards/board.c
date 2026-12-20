@@ -77,7 +77,7 @@ static const char *const s_disp_type_strs[] = {
 };
 
 // 板型信息 JSON 缓冲区（首次调用时生成，后续直接返回）
-static char s_board_info_json[256] = {0};
+static char s_board_info_json[384] = {0};
 
 // ==================== 公共 API ====================
 
@@ -238,7 +238,8 @@ const char *board_get_info_json(void)
             "{\"name\":\"%s\",\"bin_id\":\"%s\",\"display\":\"%s\",\"display_w\":%d,\"display_h\":%d,"
             "\"audio_codec\":\"%s\",\"extras\":%s}",
             cfg->name, board_get_bin_id(), disp_str,
-            cfg->display_width, cfg->display_height, codec_str, extras_buf);
+            cfg->display_width, cfg->display_height,
+            codec_str, extras_buf);
         if (n < 0 || (size_t)n >= sizeof(s_board_info_json)) {
             // 极端情况下（超长板名等）JSON 被截断：退化为不含 extras 的最小信息
             ESP_LOGW(TAG, "板型信息 JSON 截断 (%d)，退化为最小信息", n);

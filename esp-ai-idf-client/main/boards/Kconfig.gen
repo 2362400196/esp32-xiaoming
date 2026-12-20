@@ -34,4 +34,8 @@ choice BOARD_TYPE
         bool "[ESP32S31] wt9932s31_tiny - WT9932S31-TINY (ESP32-S31 + ES8311 + 1.54寸 LCD)"
         depends on IDF_TARGET_ESP32S31
 
+    config BOARD_WT9932S31_TINY_2_8_LCD
+        bool "[ESP32S31] wt9932s31_tiny_2.8_lcd - WT9932S31-TINY (ESP32-S31 + ES8311 + 2.8寸 LCD 240x320)"
+        depends on IDF_TARGET_ESP32S31
+
 endchoice

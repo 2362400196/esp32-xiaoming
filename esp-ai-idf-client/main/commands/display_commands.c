@@ -56,6 +56,14 @@ void display_apply_rotation(int angle)
     if (angle > 270) angle = 270;
     angle = (angle / 90) * 90;
 
+    /* 横屏板型（逻辑 320x240 / 面板竖屏 240x320）：方向由固件在 flush 里
+       软件转置决定，面板 MADCTL 必须保持 0x00。这里再叠一层硬件旋转会把
+       整屏转歪（这块 2.8 寸屏改 MADCTL 还会直接雪花），所以直接拒绝。 */
+    if (eeui_port_display_sw_rotated()) {
+        ESP_LOGW(TAG, "横屏板型固定方向（display_rotate），忽略旋转指令 %d°", angle);
+        return;
+    }
+
     // 只通过 LCD 硬件 MADCTL 寄存器旋转，LVGL 保持 0°
     uint8_t madctl;
     switch (angle) {
@@ -76,7 +84,9 @@ void display_apply_rotation(int angle)
             // 旧实现先发 SLPOUT(0x11) 再发 MADCTL，但 ST7789 数据手册要求
             // SLPOUT 后等 120ms 才能接后续命令，代码只等了 10ms → MADCTL 经常被
             // 面板丢掉，实测就是「旋转不生效」。而且 SLPOUT 会让屏短暂熄灭（黑一下）。
-            esp_err_t ret = esp_lcd_panel_io_tx_param(io, 0x36, (uint8_t[]){madctl}, 1);
+            // 走 eeui_port_panel_set_madctl：它同时记录当前方向，视频旋屏结束后
+            // 才能把面板还原成用户设置的这一档，而不是硬回竖屏。
+            esp_err_t ret = eeui_port_panel_set_madctl(madctl);
             if (ret != ESP_OK) {
                 ESP_LOGW(TAG, "MADCTL 命令发送失败: %s", esp_err_to_name(ret));
             }

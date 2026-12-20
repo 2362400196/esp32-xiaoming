@@ -1,4 +1,4 @@
-/**
+﻿/**
  * esp32s3_breadboard_1.54_lcd 板型定义
  *
  * ESP32-S3 面包板 + 1.54寸 ST7789 LCD (240x240)
@@ -26,4 +26,5 @@ static const board_config_t BOARD_CONFIG = {
     BOARD_SD_CARD(-1, -1, -1),
     BOARD_SERVICE_SELF_HOSTED(),
     BOARD_EXTRAS_NONE(),
+    BOARD_DISPLAY_ROTATE(0),
 };

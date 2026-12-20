@@ -1,4 +1,4 @@
-/**
+﻿/**
  * wt9932s31_tiny 板型定义
  *
  * Wireless-Tag WT9932S31-TINY（模组 WT0132S31-S1，ESP32-S31，16MB Flash，
@@ -87,4 +87,6 @@ static const board_config_t BOARD_CONFIG = {
     BOARD_SERVICE_SELF_HOSTED(),
     // WS2812 氛围灯扩展（GPIO19）
     .extras = (const board_extra_t *const[]){ &STATUS_LED_EXTRA, NULL },
+    // 1.54 寸 240x240 方形屏：视频不旋转，行为与旧固件完全一致
+    BOARD_DISPLAY_ROTATE(0),
 };

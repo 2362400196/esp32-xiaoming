@@ -1,4 +1,4 @@
-/**
+﻿/**
  * esp32s3_breadboard 板型定义
  *
  * ESP32-S3 面包板（无屏幕，串口输出）
@@ -23,4 +23,5 @@ static const board_config_t BOARD_CONFIG = {
     BOARD_SD_CARD(-1, -1, -1),
     BOARD_SERVICE_SELF_HOSTED(),
     BOARD_EXTRAS_NONE(),
+    BOARD_DISPLAY_ROTATE(0),
 };

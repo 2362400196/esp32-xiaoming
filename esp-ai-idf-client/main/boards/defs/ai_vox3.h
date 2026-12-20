@@ -1,4 +1,4 @@
-/**
+﻿/**
  * ai_vox3 板型定义
  *
  * AI-VOX3（EmakeFun / nulllab，ESP32-S3R8 + ES8311 + NS4150B + 240x240 LCD）
@@ -90,4 +90,5 @@ static const board_config_t BOARD_CONFIG = {
     BOARD_SERVICE_SELF_HOSTED(),
     // WS2812 状态灯扩展（GPIO41）
     .extras = (const board_extra_t *const[]){ &STATUS_LED_EXTRA, NULL },
+    BOARD_DISPLAY_ROTATE(0),
 };

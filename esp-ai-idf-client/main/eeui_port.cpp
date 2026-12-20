@@ -222,6 +222,121 @@ static volatile int s_emo_dl_progress = 0;   // 真实下载进度 0-100（下�
 static int s_screen_width = 240;
 static int s_screen_height = 240;
 
+// ==================== 视频旋屏（竖屏面板横向铺满） ====================
+/* 2.8 寸 240x320 板型播放视频时把画面转 90°，按 320x240 横向铺满屏幕；
+ * LVGL UI / 语音交互界面仍是竖屏。
+ *
+ * 【为什么不是改面板 MADCTL】
+ * 最初想切 ST7789 的 MADCTL(MV+MX) 让面板自己转置，零 CPU 开销。实机验证
+ * 整屏雪花：esp_lcd_panel_st7789 的 draw_bitmap 只是把 x/y 原样写进
+ * CASET/RASET（驱动不做坐标转置），MV 下按 320 宽开窗越过了这块面板的
+ * 列地址范围，写入绕回 GRAM，画面就全乱了。
+ * 所以改成**内容侧旋转**：面板永远是竖屏 240x320（和 LVGL 平时画法一模一样），
+ * 把解码出来的 320x240 横图在内存里转置成 240x320 再整帧推屏。
+ *
+ * 转置用 16x16 分块：块内 32 字节的读写都落在同一两条 cache line 上，
+ * 实测整帧约 3~5ms，15fps 的帧预算（66ms）里占比很小。
+ *
+ * 方向映射（顺时针 90°，设备横过来、屏幕顶部朝左）：
+ *   竖屏 fb(u,v) = 横图 src(x=v, y=(sh-1)-u)
+ * 即横图的左上角落到竖屏右上角，横图右边缘落到竖屏底边——顺时针转 90°。 */
+static uint8_t s_panel_madctl = 0x00;   // 面板当前 MADCTL（竖屏 = 0x00）
+
+// 写 MADCTL(0x36) 并记录镜像值（视频不再改它，硬件旋转指令仍走这里）
+static esp_err_t panel_write_madctl(uint8_t madctl)
+{
+    if (!s_panel_io) return ESP_ERR_INVALID_STATE;
+    esp_err_t ret = esp_lcd_panel_io_tx_param(s_panel_io, 0x36, (uint8_t[]){ madctl }, 1);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "MADCTL(0x%02X) 命令发送失败: %s",
+                 (unsigned)madctl, esp_err_to_name(ret));
+        return ret;
+    }
+    s_panel_madctl = madctl;
+    return ESP_OK;
+}
+
+// 供 display_commands.c 的硬件旋转指令复用，保证镜像值始终是面板真实状态
+extern "C" esp_err_t eeui_port_panel_set_madctl(uint8_t madctl)
+{
+    return panel_write_madctl(madctl);
+}
+
+// 板型配置的显示旋转角度（归一化到 0/90/270）。
+// 只有「逻辑方向与面板物理方向差 90°」的板型才真的转置：即板型把
+// display_width/display_height 写成横屏（320x240）且 display_rotate = 90/270。
+static int display_rotate_angle(void)
+{
+    const board_config_t *cfg = board_get_config();
+    int deg = cfg->display_rotate % 360;
+    if (deg < 0) deg += 360;                          // 允许写 -90 表示逆时针
+    if (deg % 180 != 90) return 0;                    // 0/180 不转（180 等于倒着看）
+    if (cfg->display_width <= cfg->display_height) return 0;  // 逻辑不是横屏就不转
+    return deg;
+}
+
+static inline bool display_sw_rotated(void) { return display_rotate_angle() != 0; }
+
+// 视频/UI 画布尺寸 = 逻辑分辨率。横屏板型就是 320x240，片源同比例正好铺满。
+static void video_canvas_dims(int *cw, int *ch)
+{
+    *cw = s_screen_width;
+    *ch = s_screen_height;
+}
+
+extern "C" void eeui_port_video_canvas_size(int *w, int *h)
+{
+    int cw = 0, ch = 0;
+    video_canvas_dims(&cw, &ch);
+    if (w) *w = cw;
+    if (h) *h = ch;
+}
+
+extern "C" bool eeui_port_display_sw_rotated(void)
+{
+    return display_sw_rotated();
+}
+
+/* 把一块横图（W x H）转置成竖图（H x W）写进 dst，即 90° 旋转。
+ *
+ * src_stride 单独给：解码器输出按 16 像素对齐，行距可能大于图像宽度。
+ * 16x16 分块：每块读入 tbuf 后按转置顺序整段写出，读写都落在整条 cache line。
+ * 整帧 320x240（76800 px）实测 3~5ms；LVGL 的 320x20 条带只有 0.2ms 量级。
+ *
+ * cw=true  顺时针：dst 行 v = x，列 u = (H-1)-y
+ * cw=false 逆时针：dst 行 v = (W-1)-x，列 u = y
+ */
+static void rotate_block(const uint16_t *src, int src_stride, uint16_t *dst,
+                         int W, int H, bool cw)
+{
+    const int T = 16;
+    uint16_t tbuf[T * T];
+    for (int ty = 0; ty < H; ty += T) {
+        const int th = (H - ty < T) ? (H - ty) : T;
+        for (int tx = 0; tx < W; tx += T) {
+            const int tw = (W - tx < T) ? (W - tx) : T;
+            for (int r = 0; r < th; r++) {
+                memcpy(tbuf + r * T, src + (size_t)(ty + r) * src_stride + tx,
+                       (size_t)tw * sizeof(uint16_t));
+            }
+            /* dst 的行宽固定为 H（面板竖屏宽度 240）。两种方向都是
+               「一行连续写 th 个像素」，只是一个正序一个倒序。 */
+            if (cw) {
+                const int u0 = H - th - ty;
+                for (int c = 0; c < tw; c++) {
+                    uint16_t *d = dst + (size_t)(tx + c) * H + u0;
+                    for (int r = 0; r < th; r++) d[th - 1 - r] = tbuf[r * T + c];
+                }
+            } else {
+                for (int c = 0; c < tw; c++) {
+                    uint16_t *d = dst + (size_t)(W - 1 - tx - c) * H + ty;
+                    for (int r = 0; r < th; r++) d[r] = tbuf[r * T + c];
+                }
+            }
+        }
+    }
+}
+
 // ==================== 视频直推帧状态（供 DMA 完成回调判断语义） ====================
 // s_video_direct 为真时，DMA 完成回调不再调用 lv_disp_flush_ready（此时 LVGL
 // 重绘已暂停，喷 flush_ready 会把它的 flush 状态机搅乱），而是给直推路径的
@@ -264,17 +379,47 @@ static lv_timer_t *s_bolt_timer = NULL;
 // 显示缓冲区指针（根据实际屏幕尺寸动态分配）
 static uint8_t *s_buf1 = NULL;
 static uint8_t *s_buf2 = NULL;
+/* 横屏板型（逻辑 320x240 / 面板竖屏 240x320）：flush 前要把条带转置。
+   每块 LVGL 显示缓冲配一块等大的暂存块——双缓冲时「DMA 还在发 A、LVGL 已经在
+   往 B 里渲染并转置」会同时用到两块，共用一块会撕裂画面。 */
+static uint8_t *s_rot1 = NULL;
+static uint8_t *s_rot2 = NULL;
 
 // ==================== flush 回调 ====================
 static void IRAM_ATTR disp_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
 {
-    if (s_lcd_panel) {
-        lv_draw_sw_rgb565_swap(px_map, lv_area_get_size(area));
+    if (!s_lcd_panel) return;
+
+    const int w = area->x2 - area->x1 + 1;
+    const int h = area->y2 - area->y1 + 1;
+    lv_draw_sw_rgb565_swap(px_map, (uint32_t)w * (uint32_t)h);
+
+    if (!display_sw_rotated()) {
         esp_lcd_panel_draw_bitmap(s_lcd_panel,
                                    area->x1, area->y1,
                                    area->x2 + 1, area->y2 + 1,
                                    px_map);
+        return;
     }
+
+    /* 横屏板型：面板物理是竖屏 240x320，把这条逻辑条带（320x20）转置成
+       20x320 的竖条再写屏。面板 MADCTL 不动，窗口坐标始终在 240x320 内。
+       逻辑 (x,y) → 物理 (p,q)：顺时针 p = PH-1-y、q = x；
+       逆时针 p = y、q = PW-1-x。 */
+    uint8_t *scratch = (px_map == s_buf2 && s_rot2) ? s_rot2 : s_rot1;
+    if (!scratch) return;
+    const bool cw = (display_rotate_angle() == 90);
+    rotate_block((const uint16_t *)px_map, w, (uint16_t *)scratch, w, h, cw);
+
+    int px0, py0;
+    if (cw) {
+        px0 = s_screen_height - (area->y2 + 1);
+        py0 = area->x1;
+    } else {
+        px0 = area->y1;
+        py0 = s_screen_width - (area->x2 + 1);
+    }
+    esp_lcd_panel_draw_bitmap(s_lcd_panel, px0, py0, px0 + h, py0 + w, scratch);
 }
 
 // DMA 传输完成回调（ISR 上下文），通知 LVGL buffer 可重用
@@ -541,8 +686,13 @@ esp_err_t eeui_port_init(void)
     s_screen_height = board_get_config()->display_height;
     ESP_LOGI(TAG, "LCD 初始化完成: %dx%d", s_screen_width, s_screen_height);
 
-    // 恢复之前保存的旋转状态
-    display_restore_rotation();
+    // 恢复之前保存的旋转状态。横屏板型（display_rotate=90）方向由软件转置决定，
+    // 面板 MADCTL 必须保持 0x00，不能再叠加用户保存的硬件旋转。
+    if (!display_sw_rotated()) {
+        display_restore_rotation();
+    } else {
+        ESP_LOGI(TAG, "横屏板型：跳过 MADCTL 旋转恢复（面板保持竖屏）");
+    }
 
     // 背光
     int bl_pin = board_get_config()->display_bl;
@@ -604,9 +754,15 @@ esp_err_t eeui_port_init(void)
     const size_t rows_cnt = sizeof(s_rows_cand) / sizeof(s_rows_cand[0]);
     size_t buf_size = 0;
     int buf_rows = 0;
+    /* 单块显示缓冲的字节上限 9600（= 竖屏 240x20x2）。横屏板型一行 320 px，
+       20 行就是 12.8KB×2，内部 RAM 少 6.4KB 后 wakenet 的 fbank 会在启动
+       3~7s 内 Store access fault 崩溃循环（实机验证：竖屏 200s 稳定、横屏每
+       5s 崩一次）。这里按字节折算行数，让横屏的内部占用与竖屏完全持平。 */
+    const size_t kBufBytesCap = 9600;
     for (size_t i = 0; i < rows_cnt && s_buf1 == NULL; i++) {
         int rows = s_rows_cand[i];
         if (rows > s_screen_height) continue;
+        while (rows > 4 && (size_t)s_screen_width * (size_t)rows * 2 > kBufBytesCap) rows--;
         size_t bs = (size_t)s_screen_width * (size_t)rows * 2;
         uint8_t *b1 = (uint8_t *)heap_caps_malloc(bs, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
         if (!b1) continue;
@@ -622,6 +778,28 @@ esp_err_t eeui_port_init(void)
         xSemaphoreGiveRecursive(s_lvgl_mutex);
         vSemaphoreDelete(s_lvgl_mutex); s_lvgl_mutex = NULL;
         return ESP_FAIL;
+    }
+    /* 横屏板型还要两块等大的转置暂存。放 PSRAM：io_config 开了
+       psram_dma_direct，esp_lcd 会直接 DMA 读 PSRAM（视频直推整帧就是这么走的），
+       不占内部 RAM——这块板型内部堆已经很紧（AFE+WS+SR 常驻），
+       25KB 内部 RAM 会让 TLS 握手都分不到内存、WS 反复重连。 */
+    if (display_sw_rotated()) {
+        s_rot1 = (uint8_t *)heap_caps_aligned_alloc(64, buf_size,
+                                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        s_rot2 = (uint8_t *)heap_caps_aligned_alloc(64, buf_size,
+                                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_rot1) {
+            ESP_LOGE(TAG, "转置暂存分配失败（%u B）", (unsigned)buf_size);
+            xSemaphoreGiveRecursive(s_lvgl_mutex);
+            vSemaphoreDelete(s_lvgl_mutex); s_lvgl_mutex = NULL;
+            return ESP_ERR_NO_MEM;
+        }
+        if (!s_rot2 && s_buf2) {
+            ESP_LOGW(TAG, "转置暂存只分到 1 块，显示缓冲退回单缓冲");
+            free(s_buf2); s_buf2 = NULL;
+        }
+        ESP_LOGI(TAG, "横屏转置: %d° 软件旋转，PSRAM 暂存 %u B x %d",
+                 display_rotate_angle(), (unsigned)buf_size, s_rot2 ? 2 : 1);
     }
     ESP_LOGI(TAG, "显示缓冲: %d 行 x %d px = %u B, %s", buf_rows, s_screen_width,
              (unsigned)buf_size, s_buf2 ? "双缓冲" : "单缓冲");
@@ -701,6 +879,8 @@ esp_err_t eeui_port_init(void)
         if (s_signal_timer) { esp_timer_stop(s_signal_timer); esp_timer_delete(s_signal_timer); s_signal_timer = NULL; }
         if (s_buf1) { free(s_buf1); s_buf1 = NULL; }
         if (s_buf2) { free(s_buf2); s_buf2 = NULL; }
+        if (s_rot1) { free(s_rot1); s_rot1 = NULL; }
+        if (s_rot2) { free(s_rot2); s_rot2 = NULL; }
         if (s_lcd_panel) { esp_lcd_panel_del(s_lcd_panel); s_lcd_panel = NULL; }
         if (s_panel_io) { esp_lcd_panel_io_del(s_panel_io); s_panel_io = NULL; }
         if (s_lvgl_mutex) { vSemaphoreDelete(s_lvgl_mutex); s_lvgl_mutex = NULL; }
@@ -1027,8 +1207,8 @@ extern "C" void eeui_port_ota_prompt_show(const char *version, const char *size_
          操作说明  y=180 高 22（16px）→ 180..202（卡片内底 208） */
     lv_obj_t *card = lv_obj_create(s_ota_prompt);
     lv_obj_remove_style_all(card);
-    lv_obj_set_pos(card, 12, (s_screen_height - 208) / 2);
     lv_obj_set_size(card, 216, 208);
+    lv_obj_center(card);
     lv_obj_set_style_radius(card, 14, 0);
     lv_obj_set_style_bg_color(card, lv_color_hex(0x1B242C), 0);
     lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
@@ -2853,9 +3033,11 @@ void eeui_port_show_image(const char *json_str)
 // 不下载、不每帧重建对象：JPEG 直接解码到轮换的 PSRAM 像素缓冲，
 // 再刷新同一个 lv_image。三缓冲是为了让 LVGL 异步刷新上一帧时，
 // 解码器不会覆盖它正在读的像素。
-#define VIDEO_FRAME_W 240
-#define VIDEO_FRAME_H 240
-#define VIDEO_BUF_BYTES (VIDEO_FRAME_W * VIDEO_FRAME_H * 2)
+// 面板分辨率随板型走（1.54 寸 240x240 / 2.8 寸 240x320）。帧缓冲按最大一档
+// （240x320 = 153600B）分配，两种板型都能整帧解码；实际显示尺寸用
+// s_screen_width/height，片源比屏幕大时下面的等比缩放会缩到屏幕内。
+#define VIDEO_MAX_PIXELS  (240 * 320)
+#define VIDEO_BUF_BYTES   (VIDEO_MAX_PIXELS * 2)
 #define VIDEO_BUF_COUNT 3
 
 static lv_obj_t *s_video_img = NULL;
@@ -3178,9 +3360,9 @@ extern "C" esp_err_t eeui_port_video_begin(void)
     memset(&s_video_dsc, 0, sizeof(s_video_dsc));
     s_video_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
     s_video_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
-    s_video_dsc.header.w = VIDEO_FRAME_W;
-    s_video_dsc.header.h = VIDEO_FRAME_H;
-    s_video_dsc.header.stride = VIDEO_FRAME_W * 2;
+    s_video_dsc.header.w = (uint32_t)s_screen_width;
+    s_video_dsc.header.h = (uint32_t)s_screen_height;
+    s_video_dsc.header.stride = (uint32_t)(s_screen_width * 2);
     s_video_dsc.data_size = VIDEO_BUF_BYTES;
     s_video_dsc.data = s_video_bufs[0];
 
@@ -3192,8 +3374,8 @@ extern "C" esp_err_t eeui_port_video_begin(void)
     lvgl_unlock();
 
     s_video_buf_idx = 0;
-    s_video_last_w = VIDEO_FRAME_W;
-    s_video_last_h = VIDEO_FRAME_H;
+    s_video_last_w = s_screen_width;
+    s_video_last_h = s_screen_height;
     s_video_active = true;
     ESP_LOGI(TAG, "video: 渲染层就绪，%d 个 %d 字节 PSRAM 缓冲", VIDEO_BUF_COUNT, VIDEO_BUF_BYTES);
     return ESP_OK;
@@ -3284,8 +3466,528 @@ extern "C" bool eeui_port_video_active(void)
 static uint8_t *s_vd_bufs[VIDEO_DIRECT_BUF_COUNT] = {NULL, NULL, NULL};
 static int s_vd_idx = 0;       // 最近一次提交的缓冲下标
 static uint16_t *s_vd_scale[VIDEO_DIRECT_BUF_COUNT] = {NULL, NULL, NULL};   // 每槽一块放大缓冲，跟帧轮转一起受 DMA 保护
+static uint16_t *s_vd_rot[VIDEO_DIRECT_BUF_COUNT] = {NULL, NULL, NULL};     // 每槽一块转置缓冲（竖屏 240x320，仅旋屏板型用）
 static int s_vd_pending = 0;   // 在途 DMA 帧数（仅视频任务读写）
 static jpeg_dec_handle_t s_vd_dec = NULL;   // 复用的 JPEG 解码器（RGB565_BE）
+/* 一次性证据（每场前 2 帧）：把「收到的 JPEG → 解码出的 RGB565 → 转置结果」各
+   dump 一点到串口，用来把"满屏雪花"定位在"源数据就是垃圾"还是"送显环节坏了"。
+   判据：邻像素差均值 —— 自然画面每个通道只有几级（几十~几百的 16bit 差值），
+   纯噪声会顶到上千；SD 卡 AVI 走同一个函数，播一次 SD 片源就能拿到正常值对照。 */
+static int s_vd_dump_left = 0;
+/* 一次性汇总日志：本场第一帧的「帧尺寸 / 画布 / 缩放结果」，
+   帧与画布一致（320x240 片源塞 320x240 屏）时也要打出来，否则没法从日志判断
+   到底是"没缩放"还是"缩放算错了"。 */
+static bool s_vd_scale_logged = false;
+
+static void vd_dump_evidence(const uint8_t *jpeg, size_t jlen,
+                             const uint16_t *pix, int stride, int w, int h)
+{
+    if (!pix || w <= 0 || h <= 0) return;
+    uint64_t sum = 0, dsum = 0;
+    uint32_t n = 0, dn = 0;
+    uint16_t vmin = 0xFFFF, vmax = 0;
+    for (int y = 0; y < h; y += 8) {
+        const uint16_t *row = pix + (size_t)y * (size_t)stride;
+        for (int x = 0; x < w; x += 4) {
+            uint16_t v = row[x];
+            uint16_t u = (x + 4 < w) ? row[x + 4] : v;
+            sum += (uint64_t)(v >> 11) + ((v >> 5) & 0x3F) + (v & 0x1F);
+            n += 3;
+            if (v < vmin) vmin = v;
+            if (v > vmax) vmax = v;
+            int dr = abs((int)((v >> 11) & 0x1F) - (int)((u >> 11) & 0x1F));
+            int dg = abs((int)((v >> 5) & 0x3F) - (int)((u >> 5) & 0x3F));
+            int db = abs((int)(v & 0x1F) - (int)(u & 0x1F));
+            dsum += (uint64_t)(dr + dg + db);
+            dn += 3;
+        }
+    }
+    ESP_LOGW(TAG, "dump(直推): jpeg %uB 首4=%02x%02x%02x%02x 尾2=%02x%02x | "
+                  "解码 %dx%d stride %d 通道均值=%u/63 邻差均值=%u/63 最小=%04X 最大=%04X",
+             (unsigned)jlen,
+             jpeg ? jpeg[0] : 0, jpeg ? jpeg[1] : 0, jpeg ? jpeg[2] : 0, jpeg ? jpeg[3] : 0,
+             (jlen > 2) ? jpeg[jlen - 2] : 0, (jlen > 1) ? jpeg[jlen - 1] : 0,
+             w, h, stride,
+             (unsigned)(n ? sum / n : 0),
+             (unsigned)(dn ? dsum / dn : 0),
+             (unsigned)vmin, (unsigned)vmax);
+}
+
+/* ==================== 画面 OSD：右上角实时帧率 ====================
+   直推路径每帧都是一块全新的 RGB565 缓冲，所以 OSD 必须"每帧贴一次、每秒重排一次"：
+     - 文本（14.8fps 跳1 丢0）每秒按最近 1 秒实际上屏帧数重排一次，结果放在
+       s_osd_sprite（PSRAM，OSD_W x OSD_H），重排只发生在这一秒的第一帧；
+     - 每帧只把这块 sprite 贴进帧缓冲右上角（顺手备份被盖住的原始像素，
+       暂停时用 s_osd_backup 原样推回去，屏幕上不留数字残影）。
+   不碰解码/缩放/转置/推屏：贴图发生在所有变换之后、draw_bitmap 之前，坐标就是
+   最终屏坐标（横屏板型此时已转置成 240x320，取右上角即为屏右上角）。 */
+#ifndef VIDEO_FPS_OSD
+#define VIDEO_FPS_OSD 1
+#endif
+
+#if VIDEO_FPS_OSD
+#define OSD_W 176           /* 整块 OSD 宽：14.8fps(7x12) + 跳xx + 丢xx，留边 */
+#define OSD_H 20            /* 16 行点阵 + 上下各 2 像素边 */
+#define OSD_PAD_X 2
+#define OSD_PAD_Y 2
+#define OSD_CHAR_W 12       /* 数字/字母点阵宽（高 16） */
+#define OSD_CJK_W 16
+#define OSD_SPACE_W 4
+#define OSD_MARGIN_X 4      /* 距内容区右边 4 像素 */
+#define OSD_MARGIN_Y 6      /* 距内容区顶边 6 像素（避开片源自带的上黑边观感） */
+#define OSD_C_BG 0x0000     /* 已改为透明叠加，这里只给描边当底色 */
+#define OSD_C_FPS 0xFFFF    /* 帧率：白 */
+#define OSD_C_CNT 0xFFE0    /* 跳/丢：黄，和帧率区分开 */
+#define OSD_C_EDGE 0x0000   /* 字形描边：黑，保证亮画面/白底上可读 */
+#define OSD_A_TEXT 192      /* 字混合权重 75% */
+#define OSD_A_EDGE 102      /* 描边混合权重 40%（原来 69%，太厚像自带底板） */
+/* sprite 是逐像素标记（0=透明 1=描边 2=白字 3=黄字），不是颜色，见 osd_blit() */
+#define OSD_TAG_EDGE 1
+#define OSD_TAG_FPS  2
+#define OSD_TAG_CNT  3
+
+/* 12x16 ASCII（Consolas Bold 18px 渲染后居中裁到 12x16 再阈值化）：
+   顺序 = '0'..'9' '.' 'f' 'p' 's'。bit (11-x) 为 1 表示该像素点亮。 */
+static const uint16_t k_osd_font12[][16] = {
+    { 0x0000, 0x0000, 0x00F0, 0x01F8, 0x038C, 0x031C, 0x033C, 0x036C, 0x03CC, 0x030C, 0x031C, 0x01F8, 0x00F0, 0x0000, 0x0000, 0x0000 },   /* 0 */
+    { 0x0000, 0x0000, 0x00E0, 0x03E0, 0x0160, 0x0060, 0x0060, 0x0060, 0x0060, 0x0060, 0x0060, 0x03FC, 0x03FC, 0x0000, 0x0000, 0x0000 },   /* 1 */
+    { 0x0000, 0x0000, 0x00F0, 0x03F8, 0x0118, 0x0018, 0x0018, 0x0038, 0x0070, 0x00E0, 0x01C0, 0x03FC, 0x03FC, 0x0000, 0x0000, 0x0000 },   /* 2 */
+    { 0x0000, 0x0000, 0x01F0, 0x01F8, 0x0018, 0x0018, 0x00F0, 0x00F8, 0x001C, 0x000C, 0x001C, 0x03F8, 0x03E0, 0x0000, 0x0000, 0x0000 },   /* 3 */
+    { 0x0000, 0x0000, 0x0038, 0x0078, 0x00F8, 0x00D8, 0x0198, 0x0318, 0x0318, 0x07FC, 0x07FC, 0x0018, 0x0018, 0x0000, 0x0000, 0x0000 },   /* 4 */
+    { 0x0000, 0x0000, 0x01F8, 0x01F8, 0x0100, 0x0100, 0x01F0, 0x01F8, 0x001C, 0x000C, 0x0018, 0x01F8, 0x01E0, 0x0000, 0x0000, 0x0000 },   /* 5 */
+    { 0x0000, 0x0000, 0x0078, 0x00F8, 0x0180, 0x0300, 0x0370, 0x03FC, 0x038C, 0x030C, 0x038C, 0x01F8, 0x00F0, 0x0000, 0x0000, 0x0000 },   /* 6 */
+    { 0x0000, 0x0000, 0x03FC, 0x03FC, 0x0018, 0x0018, 0x0030, 0x0030, 0x0060, 0x0060, 0x00C0, 0x00C0, 0x0180, 0x0000, 0x0000, 0x0000 },   /* 7 */
+    { 0x0000, 0x0000, 0x00F0, 0x01F8, 0x030C, 0x0318, 0x01F8, 0x00F0, 0x0198, 0x030C, 0x030C, 0x03F8, 0x00F0, 0x0000, 0x0000, 0x0000 },   /* 8 */
+    { 0x0000, 0x0000, 0x00F0, 0x01F8, 0x0318, 0x030C, 0x030C, 0x03FC, 0x00EC, 0x000C, 0x0018, 0x03F0, 0x03C0, 0x0000, 0x0000, 0x0000 },   /* 9 */
+    { 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0060, 0x00E0, 0x0060, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000 },   /* . */
+    { 0x0000, 0x003C, 0x007C, 0x0060, 0x00C0, 0x00C0, 0x03FC, 0x03FC, 0x00C0, 0x00C0, 0x00C0, 0x00C0, 0x00C0, 0x00C0, 0x0000, 0x0000 },   /* f */
+    { 0x0000, 0x0370, 0x03F8, 0x038C, 0x030C, 0x030C, 0x030C, 0x031C, 0x03F8, 0x03F0, 0x0300, 0x0300, 0x0300, 0x0300, 0x0000, 0x0000 },   /* p */
+    { 0x0000, 0x0000, 0x0000, 0x00F0, 0x01F8, 0x0188, 0x01C0, 0x00F0, 0x0038, 0x0018, 0x01F8, 0x00F0, 0x0000, 0x0000, 0x0000, 0x0000 },   /* s */
+};
+
+/* 16x16 中文（SimSun 8 倍超采样降采样后阈值化）：顺序 = 跳, 丢 */
+static const uint16_t k_osd_font16[][16] = {
+    { 0x0000, 0x64D0, 0x64D0, 0x64D4, 0x6754, 0x7DD8, 0x11D0, 0x10D0, 0x5DDC, 0x53D6, 0x50D0, 0x5890, 0x7992, 0x631E, 0x020C, 0x0000 },   /* 跳 */
+    { 0x0000, 0x0078, 0x1FC0, 0x0180, 0x0188, 0x1DB8, 0x0180, 0x0180, 0x7FFE, 0x0180, 0x0300, 0x0600, 0x0C18, 0x1BFC, 0x1F04, 0x0000 },   /* 丢 */
+};
+
+static uint8_t *s_osd_sprite = NULL;    /* PSRAM：当前这张标记图（每秒重排） */
+static uint16_t *s_osd_backup = NULL;   /* PSRAM：被 OSD 盖住的原始像素（暂停还原用） */
+static uint16_t *s_osd_scratch = NULL;  /* PSRAM：还原时把 backup 转成面板方向 */
+static bool s_osd_on = true;            /* 运行期开关（默认开） */
+static int s_osd_fed_fps_x10 = -1;      /* 调用方喂的帧率（-1=没喂，用内部计数） */
+static uint32_t s_osd_frames = 0;       /* 本秒实际上屏帧数 */
+static uint32_t s_osd_skip = 0;         /* 本秒跳帧（调用方喂） */
+static uint32_t s_osd_drop = 0;         /* 本秒丢帧（调用方喂） */
+static int64_t s_osd_t0 = 0;            /* 本秒起点（µs），0=还没开始计 */
+static int s_osd_last_sx = -1;          /* 最近一次贴图位置（画面坐标，转置前） */
+static int s_osd_last_sy = -1;
+static int s_osd_render_us = 0;         /* 文本重排耗时 */
+static int s_osd_blit_us = 0;           /* 每帧贴图耗时 */
+static int s_osd_check_n = 0;           /* 自检节拍（每 2 帧比对一次） */
+static bool s_osd_first_log = false;    /* 本场是否已打印"首帧已显示" */
+static int s_osd_cur_fps_x10 = 0;       /* 当前 sprite 上的帧率（用于首帧日志） */
+/* 混合查表：s_osd_lut[标签][0..31]=R 结果, [32..95]=G, [96..127]=B。
+   字色和权重是固定的，按"原像素通道值"查表比每像素做乘法快一倍多。 */
+static uint8_t s_osd_lut[4][128];
+
+static const uint16_t *osd_glyph12(char c)
+{
+    if (c >= '0' && c <= '9') return k_osd_font12[c - '0'];
+    switch (c) {
+        case '.': return k_osd_font12[10];
+        case 'f': return k_osd_font12[11];
+        case 'p': return k_osd_font12[12];
+        case 's': return k_osd_font12[13];
+        default:  return NULL;
+    }
+}
+
+/* OSD 是一张"透明贴片"：sprite 里存的是逐像素标记，不是颜色——
+   0=透明（原像素不动），1=描边，2=白字，3=黄字。每帧只对非 0 的像素做混合，
+   所以画面上不会出现黑底板/黑带。 */
+static void osd_put_glyph(uint8_t *dst, int stride, int x, int y,
+                          const uint16_t *rows, int w, uint8_t tag)
+{
+    if (x < 0 || y < 0 || x + w > OSD_W || y + 16 > OSD_H) return;
+    for (int r = 0; r < 16; r++) {
+        uint16_t bits = rows[r];
+        if (!bits) continue;
+        uint8_t *d = dst + (size_t)(y + r) * stride + x;
+        for (int c = 0; c < w; c++) {
+            if (bits & (uint16_t)(1u << (w - 1 - c))) d[c] = tag;
+        }
+    }
+}
+
+static int osd_put_text(uint8_t *dst, int stride, int x, int y, const char *s, uint8_t tag)
+{
+    for (; *s; s++) {
+        const uint16_t *g = osd_glyph12(*s);
+        if (g) {
+            osd_put_glyph(dst, stride, x, y, g, OSD_CHAR_W, tag);
+            x += OSD_CHAR_W;
+        } else {
+            x += OSD_SPACE_W;
+        }
+    }
+    return x;
+}
+
+/* 每秒一次：按 fps/跳/丢 重排这张"标记图"，并给字形扩 1px 描边
+   （白底/亮画面上靠描边保证可读；描边只在秒边界算一次，不进每帧开销） */
+static void osd_render(int fps_x10, uint32_t skip, uint32_t drop)
+{
+    if (!s_osd_sprite) return;
+    int64_t t0 = esp_timer_get_time();
+    /* 先刷混合查表（每个标签一张 5/6/5 通道表） */
+    for (int t = 1; t <= 3; t++) {
+        uint16_t c = (t == OSD_TAG_EDGE) ? OSD_C_EDGE
+                   : (t == OSD_TAG_CNT) ? OSD_C_CNT : OSD_C_FPS;
+        int a = (t == OSD_TAG_EDGE) ? OSD_A_EDGE : OSD_A_TEXT;
+        for (int i = 0; i < 32; i++) {
+            s_osd_lut[t][i] = (uint8_t)((i * (256 - a) + (int)((c >> 11) & 0x1F) * a) >> 8);
+            s_osd_lut[t][96 + i] = (uint8_t)((i * (256 - a) + (int)(c & 0x1F) * a) >> 8);
+        }
+        for (int i = 0; i < 64; i++) {
+            s_osd_lut[t][32 + i] = (uint8_t)((i * (256 - a) + (int)((c >> 5) & 0x3F) * a) >> 8);
+        }
+    }
+    memset(s_osd_sprite, 0, (size_t)OSD_W * OSD_H);
+    char buf[16];
+    if (fps_x10 < 0) fps_x10 = 0;
+    if (fps_x10 > 999) fps_x10 = 999;
+    s_osd_cur_fps_x10 = fps_x10;
+    snprintf(buf, sizeof(buf), "%d.%dfps", fps_x10 / 10, fps_x10 % 10);
+    int x = OSD_PAD_X;
+    x = osd_put_text(s_osd_sprite, OSD_W, x, OSD_PAD_Y, buf, OSD_TAG_FPS);
+    x += OSD_SPACE_W;
+    osd_put_glyph(s_osd_sprite, OSD_W, x, OSD_PAD_Y, k_osd_font16[0], OSD_CJK_W, OSD_TAG_CNT);
+    x += OSD_CJK_W;
+    snprintf(buf, sizeof(buf), "%u", (unsigned)(skip > 99 ? 99 : skip));
+    x = osd_put_text(s_osd_sprite, OSD_W, x, OSD_PAD_Y, buf, OSD_TAG_CNT);
+    x += OSD_SPACE_W;
+    osd_put_glyph(s_osd_sprite, OSD_W, x, OSD_PAD_Y, k_osd_font16[1], OSD_CJK_W, OSD_TAG_CNT);
+    x += OSD_CJK_W;
+    snprintf(buf, sizeof(buf), "%u", (unsigned)(drop > 99 ? 99 : drop));
+    osd_put_text(s_osd_sprite, OSD_W, x, OSD_PAD_Y, buf, OSD_TAG_CNT);
+
+    /* 描边：只给笔画像素的上/下/左/右补 1（4 邻域）。用 8 邻域时粗笔画之间
+       的缝会被描边填满，整块 176x20 变成一条暗底——这正是"文字自带底板"的来源。 */
+    static const int8_t ddx[4] = { 1, -1, 0, 0 };
+    static const int8_t ddy[4] = { 0, 0, 1, -1 };
+    /* 只从"字"像素扩描边：判断条件必须是 2/3，不能是"非 0"——描边本身也是非 0，
+       按非 0 判断会让描边把自己当地的再描一圈，整块 OSD 被涂满（就是暗底带）。 */
+    for (int y = 0; y < OSD_H; y++) {
+        for (int xx = 0; xx < OSD_W; xx++) {
+            uint8_t t = s_osd_sprite[(size_t)y * OSD_W + xx];
+            if (t != OSD_TAG_FPS && t != OSD_TAG_CNT) continue;
+            for (int k = 0; k < 4; k++) {
+                int yy = y + ddy[k];
+                int x2 = xx + ddx[k];
+                if (yy < 0 || yy >= OSD_H || x2 < 0 || x2 >= OSD_W) continue;
+                uint8_t *p = s_osd_sprite + (size_t)yy * OSD_W + x2;
+                if (*p == 0) *p = OSD_TAG_EDGE;
+            }
+        }
+    }
+    s_osd_render_us = (int)(esp_timer_get_time() - t0);
+}
+
+/* 自检：叠加前（s_osd_backup）与叠加后（帧缓冲）逐像素比对。
+   "差异像素数"必须等于"墨迹像素数（字+描边）"；差异 bbox 就是实际画上去的
+   范围——若它比文字墨迹外框大，说明还有底色或越界绘制。每 2 帧打一条。 */
+static void osd_selfcheck(uint16_t *pix, int stride_px, int ox, int oy)
+{
+    int ink = 0, diff = 0, stray = 0;
+    int minx = 1 << 20, miny = 1 << 20, maxx = -1, maxy = -1;
+    int ink_minx = 1 << 20, ink_miny = 1 << 20, ink_maxx = -1, ink_maxy = -1;
+    for (int y = 0; y < OSD_H; y++) {
+        const uint16_t *d = pix + (size_t)(oy + y) * stride_px + ox;
+        const uint16_t *bk = s_osd_backup + (size_t)y * OSD_W;
+        const uint8_t *tag = s_osd_sprite + (size_t)y * OSD_W;
+        for (int x = 0; x < OSD_W; x++) {
+            if (tag[x]) {
+                ink++;
+                if (x < ink_minx) ink_minx = x;
+                if (x > ink_maxx) ink_maxx = x;
+                if (y < ink_miny) ink_miny = y;
+                if (y > ink_maxy) ink_maxy = y;
+            }
+            if (d[x] != bk[x]) {
+                diff++;
+                if (!tag[x]) stray++;   /* 透明像素被改 = 有底色/越界绘制，必须为 0 */
+                if (x < minx) minx = x;
+                if (x > maxx) maxx = x;
+                if (y < miny) miny = y;
+                if (y > maxy) maxy = y;
+            }
+        }
+    }
+    ESP_LOGI(TAG, "OSD 自检: 差异 %d / 墨迹 %d（未变 %d：描边落在近黑像素上，同值）"
+                  " | 非墨迹差异 %d（必须 0）"
+                  " | 差异 bbox (%d,%d)-(%d,%d) 画面坐标 (%d,%d) | 墨迹 bbox (%d,%d)-(%d,%d)",
+             diff, ink, ink - diff, stray, minx, miny, maxx, maxy, ox, oy,
+             ink_minx, ink_miny, ink_maxx, ink_maxy);
+}
+
+/* ===== 片源自带黑边检测（只收不放，最多 25%，每秒复核） =====
+   很多源是 16:9 被补成 320x240（上下各 ~30px 黑边）或竖屏补成横屏（左右黑边），
+   这些黑边在"解码出来的像素里"，不在画布坐标里，必须扫像素才能发现。
+   判据：一行/一列取样后 —— 最大值够黑，且极差很小（均匀），并且连续 >=3 行/列。
+   收边后内容区太小（高 <120 或宽装不下 OSD）就整组作废，宁可贴黑边也不压画面中间。 */
+#define OSD_TRIM_MAX_PCT 25
+#define OSD_TRIM_MIN_LINES 3
+#define OSD_TRIM_MIN_H 120
+#define OSD_TRIM_DARK 0x1084      /* 565 数值上限（约等于亮度 32/255 以下） */
+#define OSD_TRIM_SPREAD 0x0841    /* 行内极差上限，保证"均匀"不是"平均暗" */
+
+static int s_osd_trim_l = 0, s_osd_trim_t = 0, s_osd_trim_r = 0, s_osd_trim_b = 0;
+static int s_osd_trim_sig = -1;          /* 上次打印时的收边组合，变化才打日志 */
+static int64_t s_osd_trim_t0 = 0;
+
+static bool osd_line_dark(const uint16_t *p, int step, int count)
+{
+    uint16_t mn = 0xFFFF, mx = 0;
+    for (int i = 0; i < count; i++, p += step) {
+        uint16_t v = *p;
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+    }
+    return mx < OSD_TRIM_DARK && (uint16_t)(mx - mn) < OSD_TRIM_SPREAD;
+}
+
+static void osd_trim_bars(uint16_t *pix, int stride, int cx, int cy, int cw, int ch)
+{
+    const int maxv = ch * OSD_TRIM_MAX_PCT / 100;
+    const int maxh = cw * OSD_TRIM_MAX_PCT / 100;
+    const int xs = 2, ys = 2;                  /* 取样步长：够判稳，成本只有 1/4 */
+    int t = 0, b = 0, l = 0, r = 0;
+
+    while (t < maxv && osd_line_dark(pix + (size_t)(cy + t) * stride + cx, xs, cw / xs)) t++;
+    if (t < OSD_TRIM_MIN_LINES) t = 0;
+    while (b < maxv && osd_line_dark(pix + (size_t)(cy + ch - 1 - b) * stride + cx, xs, cw / xs)) b++;
+    if (b < OSD_TRIM_MIN_LINES) b = 0;
+    while (l < maxh && osd_line_dark(pix + (size_t)cy * stride + cx + l, stride * ys, ch / ys)) l++;
+    if (l < OSD_TRIM_MIN_LINES) l = 0;
+    while (r < maxh && osd_line_dark(pix + (size_t)cy * stride + cx + cw - 1 - r,
+                                     stride * ys, ch / ys)) r++;
+    if (r < OSD_TRIM_MIN_LINES) r = 0;
+
+    /* 收得太多就整组退回画布坐标 */
+    int w2 = cw - l - r, h2 = ch - t - b;
+    if (h2 < OSD_TRIM_MIN_H || w2 < OSD_W + OSD_MARGIN_X * 2 ||
+        h2 < OSD_H + OSD_MARGIN_Y * 2) {
+        t = b = l = r = 0;
+    }
+    /* 只收不放 + 逐场取最大值：防止编码噪声让收边值每秒抖 1~2px（OSD 会轻微跳） */
+    if (t > s_osd_trim_t) s_osd_trim_t = t;
+    if (b > s_osd_trim_b) s_osd_trim_b = b;
+    if (l > s_osd_trim_l) s_osd_trim_l = l;
+    if (r > s_osd_trim_r) s_osd_trim_r = r;
+    int sig = s_osd_trim_t * 1000000 + s_osd_trim_b * 10000 + s_osd_trim_l * 100 + s_osd_trim_r;
+    if (sig != s_osd_trim_sig) {
+        s_osd_trim_sig = sig;
+        ESP_LOGI(TAG, "OSD 收边: 本次 上%d 下%d 左%d 右%d px | 累计 上%d 下%d 左%d 右%d"
+                      " → 内容 bbox (%d,%d) %dx%d",
+                 t, b, l, r, s_osd_trim_t, s_osd_trim_b, s_osd_trim_l, s_osd_trim_r,
+                 cx + s_osd_trim_l, cy + s_osd_trim_t,
+                 cw - s_osd_trim_l - s_osd_trim_r, ch - s_osd_trim_t - s_osd_trim_b);
+    }
+}
+
+/* 每帧：把这张"标记图"混合到内容区右上角（同时备份被覆盖的原始像素，
+   暂停/结束时原样推回去）。必须在"内容侧转置"之前调用：横屏板型的面板是
+   竖屏，转置后的缓冲里文字会跟着转 90°，只有画在 320x240 图内才在屏上是正的。
+   cx/cy/cw/ch 是内容区 bbox（有 letterbox/pillarbox 时取实际画面，不是画布）。 */
+static void osd_blit(uint16_t *pix, int stride_px, int cx, int cy, int cw, int ch)
+{
+    if (!s_osd_on || !s_osd_sprite || !s_osd_backup) return;
+    if (cw < OSD_W + OSD_MARGIN_X * 2 || ch < OSD_H + OSD_MARGIN_Y * 2) return;
+    int ox = cx + cw - OSD_W - OSD_MARGIN_X;      /* 距内容区右边 4px */
+    int oy = cy + OSD_MARGIN_Y;                    /* 距内容区顶边 6px */
+    if (ox < cx + OSD_MARGIN_X) ox = cx + OSD_MARGIN_X;
+    int64_t t0 = esp_timer_get_time();
+    for (int y = 0; y < OSD_H; y++) {
+        uint16_t *d = pix + (size_t)(oy + y) * stride_px + ox;
+        uint16_t *bk = s_osd_backup + (size_t)y * OSD_W;
+        const uint8_t *tag = s_osd_sprite + (size_t)y * OSD_W;
+        /* 备份这一行（暂停/结束时原样推回），再只对非透明像素做混合。
+           混合用渲染时算好的 5/6/5 通道查表，避免每像素 6 次乘法。 */
+        memcpy(bk, d, OSD_W * sizeof(uint16_t));
+        for (int x = 0; x < OSD_W; x++) {
+            uint8_t t = tag[x];
+            if (t == 0) continue;              /* 透明：原像素一个都不碰 */
+            const uint8_t *lut = s_osd_lut[t];
+            uint16_t dv = d[x];
+            d[x] = (uint16_t)((lut[(dv >> 11) & 0x1F] << 11) |
+                              (lut[32 + ((dv >> 5) & 0x3F)] << 5) |
+                              lut[96 + (dv & 0x1F)]);
+        }
+    }
+    s_osd_blit_us = (int)(esp_timer_get_time() - t0);   /* 先计时，自检不算进叠加耗时 */
+    if (++s_osd_check_n >= 6) {
+        s_osd_check_n = 0;
+        osd_selfcheck(pix, stride_px, ox, oy);
+    }
+    s_osd_last_sx = ox;
+    s_osd_last_sy = oy;
+    if (!s_osd_first_log) {
+        s_osd_first_log = true;
+        ESP_LOGI(TAG, "OSD: 首帧已显示（%d.%dfps 跳%u 丢%u）位置 (%d,%d) 叠加 %dus",
+                 s_osd_cur_fps_x10 / 10, s_osd_cur_fps_x10 % 10,
+                 (unsigned)s_osd_skip, (unsigned)s_osd_drop,
+                 ox, oy, s_osd_blit_us);
+    }
+}
+
+/* 每帧上屏成功后调用：跨过 1 秒就重排文本并打一条统计 */
+static void osd_after_frame(void)
+{
+    if (!s_osd_on || !s_osd_sprite) return;
+    int64_t now = esp_timer_get_time();
+    s_osd_frames++;
+    if (s_osd_t0 == 0) {
+        s_osd_t0 = now;
+        return;
+    }
+    int64_t dms = (now - s_osd_t0) / 1000;
+    if (dms < 1000) return;   /* 不到 1 秒不改数字：屏上保持上一秒的值，不会闪没 */
+    int fps_x10 = (s_osd_fed_fps_x10 >= 0)
+                      ? s_osd_fed_fps_x10
+                      : (int)((int64_t)s_osd_frames * 10000 / dms);
+    osd_render(fps_x10, s_osd_skip, s_osd_drop);
+    ESP_LOGI(TAG, "OSD: %d.%dfps 跳%u 丢%u | 本秒上屏 %u 帧 / %dms"
+                  " | 文本重排 %dus | 每帧叠加 %dus",
+             fps_x10 / 10, fps_x10 % 10, (unsigned)s_osd_skip, (unsigned)s_osd_drop,
+             (unsigned)s_osd_frames, (int)dms, s_osd_render_us, s_osd_blit_us);
+    s_osd_t0 = now;
+    s_osd_frames = 0;
+}
+
+/* 每场直推开始时准备 OSD 缓冲（分配失败就这一场不显示，不影响播放） */
+static void osd_session_begin(void)
+{
+    if (!s_osd_sprite) {
+        /* 标记图放内部 RAM：每帧要逐像素查它，放 PSRAM 光读标记就多花几百微秒 */
+        s_osd_sprite = (uint8_t *)heap_caps_malloc((size_t)OSD_W * OSD_H,
+                                                   MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (!s_osd_sprite) {
+            s_osd_sprite = (uint8_t *)heap_caps_malloc((size_t)OSD_W * OSD_H,
+                                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        }
+    }
+    if (!s_osd_backup) {
+        s_osd_backup = (uint16_t *)heap_caps_malloc(OSD_W * OSD_H * sizeof(uint16_t),
+                                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    /* 横屏板型暂停还原时要把这块小图转成面板方向，单备一块同尺寸草稿 */
+    if (!s_osd_scratch && display_sw_rotated()) {
+        s_osd_scratch = (uint16_t *)heap_caps_malloc(OSD_W * OSD_H * sizeof(uint16_t),
+                                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    if (!s_osd_sprite || !s_osd_backup) {
+        if (s_osd_sprite) { free(s_osd_sprite); s_osd_sprite = NULL; }
+        if (s_osd_backup) { free(s_osd_backup); s_osd_backup = NULL; }
+        ESP_LOGW(TAG, "video(直推): OSD 缓冲分配失败，本场不显示帧率");
+        return;
+    }
+    s_osd_frames = 0;
+    s_osd_t0 = 0;
+    s_osd_skip = 0;
+    s_osd_drop = 0;
+    s_osd_fed_fps_x10 = -1;
+    s_osd_last_sx = -1;
+    s_osd_last_sy = -1;
+    s_osd_first_log = false;
+    s_osd_trim_t0 = 0;      /* 首帧就扫一遍黑边 */
+    s_osd_trim_sig = -1;
+    s_osd_trim_l = s_osd_trim_t = s_osd_trim_r = s_osd_trim_b = 0;
+    /* 起播第一帧就要有字：先把 0.0fps 画进 sprite，第一帧 blit 立刻上屏，
+       不等 1 秒统计窗口；之后每秒用实测值覆盖 */
+    osd_render(0, 0, 0);
+    ESP_LOGI(TAG, "OSD: 初始化完成（首帧即显示 0.0fps 跳0 丢0，%dx%d 标记图 %d 字节）",
+             OSD_W, OSD_H, OSD_W * OSD_H);
+}
+
+static void osd_session_end(void)
+{
+    if (s_osd_sprite) { free(s_osd_sprite); s_osd_sprite = NULL; }
+    if (s_osd_backup) { free(s_osd_backup); s_osd_backup = NULL; }
+    if (s_osd_scratch) { free(s_osd_scratch); s_osd_scratch = NULL; }
+    s_osd_last_sx = -1;
+    s_osd_last_sy = -1;
+    s_osd_t0 = 0;
+    s_osd_frames = 0;
+}
+#endif  /* VIDEO_FPS_OSD */
+
+extern "C" void eeui_port_video_osd_feed(int fps_x10, uint32_t skip, uint32_t drop)
+{
+#if VIDEO_FPS_OSD
+    /* 调用方每秒统计出来的帧率/跳/丢：直接用它，保证屏幕上和串口那行逐位一致
+       （两套 1 秒窗口相位不同，各自算会差 ±1 帧） */
+    s_osd_fed_fps_x10 = fps_x10;
+    s_osd_skip = skip;
+    s_osd_drop = drop;
+#else
+    (void)fps_x10;
+    (void)skip;
+    (void)drop;
+#endif
+}
+
+extern "C" void eeui_port_video_osd_enable(bool on)
+{
+#if VIDEO_FPS_OSD
+    s_osd_on = on;
+    if (!on) eeui_port_video_osd_clear();
+#else
+    (void)on;
+#endif
+}
+
+extern "C" void eeui_port_video_osd_clear(void)
+{
+#if VIDEO_FPS_OSD
+    /* 只有"这一幕已经贴在屏上、缓冲还在手里"时才需要还原 */
+    if (!s_video_direct || !s_osd_backup || s_osd_last_sx < 0) return;
+    if (s_lcd_panel == NULL) return;
+    /* 先把在途帧排空：这块屏一次只能挂一块 DMA，叠图上去会打架（卡死/花屏） */
+    while (s_vd_pending > 0) {
+        if (xSemaphoreTake(s_vd_done_sem, pdMS_TO_TICKS(1000)) != pdTRUE) return;
+        s_vd_pending--;
+    }
+    const int sx = s_osd_last_sx, sy = s_osd_last_sy;
+    const int bw = OSD_W, bh = OSD_H;
+    esp_err_t ret = ESP_ERR_INVALID_STATE;
+    if (!display_sw_rotated()) {
+        ret = esp_lcd_panel_draw_bitmap(s_lcd_panel, sx, sy, sx + bw, sy + bh,
+                                        s_osd_backup);
+    } else if (s_osd_scratch && s_display) {
+        /* 横屏板型：整帧是"内容侧转置"后写屏的，这块小图也要转成面板方向，
+           否则推回去的是一块旋转过的花像素（屏上会看到一块错位色块）。 */
+        int cw = 0, ch = 0;
+        video_canvas_dims(&cw, &ch);
+        bool cw_rot = (display_rotate_angle() == 90);
+        rotate_block(s_osd_backup, bw, s_osd_scratch, bw, bh, cw_rot);
+        int px = cw_rot ? (ch - sy - bh) : sy;
+        int py = cw_rot ? sx : (cw - sx - bw);
+        ret = esp_lcd_panel_draw_bitmap(s_lcd_panel, px, py, px + bh, py + bw,
+                                        s_osd_scratch);
+    }
+    if (ret == ESP_OK) {
+        /* 这块小图也要等 DMA 发完：调用方随后可能释放缓冲 */
+        s_vd_pending++;
+        if (s_vd_done_sem && xSemaphoreTake(s_vd_done_sem, pdMS_TO_TICKS(100)) == pdTRUE &&
+            s_vd_pending > 0) {
+            s_vd_pending--;
+        }
+    }
+    s_osd_last_sx = -1;
+    s_osd_last_sy = -1;
+#endif
+}
 
 extern "C" esp_err_t eeui_port_video_direct_begin(void)
 {
@@ -3315,6 +4017,8 @@ extern "C" esp_err_t eeui_port_video_direct_begin(void)
     }
     s_vd_idx = VIDEO_DIRECT_BUF_COUNT - 1;   // 第一帧落到 0 号
     s_vd_pending = 0;
+    s_vd_dump_left = 2;                      // 前 2 帧 dump 证据（源/解码/转置）
+    s_vd_scale_logged = false;               // 每场各打一次"帧/画布/缩放结果"
     s_hw_diag_left = 3;                      // 本次直推允许打 3 条硬解失败原因
     s_vd_hw_cnt = 0;
     s_vd_sw_cnt = 0;
@@ -3340,6 +4044,19 @@ extern "C" esp_err_t eeui_port_video_direct_begin(void)
     vTaskDelay(pdMS_TO_TICKS(80));
     s_video_direct = true;
     s_video_active = true;
+#if VIDEO_FPS_OSD
+    osd_session_begin();
+#endif
+
+    /* 横屏板型：画面 320x240 横向铺满；面板 MADCTL 保持竖屏不动，直推前
+       在内容侧把横图转置成 240x320 再整帧写屏（改 MADCTL 会让这块屏雪花）。 */
+    if (display_sw_rotated()) {
+        int cw = 0, ch = 0;
+        video_canvas_dims(&cw, &ch);
+        ESP_LOGI(TAG, "video(直推): 横屏显示 %d°（逻辑 %dx%d，面板竖屏转置），"
+                      "画布 %dx%d",
+                 display_rotate_angle(), s_screen_width, s_screen_height, cw, ch);
+    }
 
     ESP_LOGI(TAG, "video(直推): 就绪 %d x %d 字节 PSRAM 帧缓冲，LVGL 重绘已暂停",
              VIDEO_DIRECT_BUF_COUNT, VIDEO_BUF_BYTES);
@@ -3376,16 +4093,29 @@ extern "C" esp_err_t eeui_port_video_direct_frame(const uint8_t *jpeg_data, size
     }
     if (decode_us) *decode_us = (int)(esp_timer_get_time() - t_d0);
 
-    if (w <= 0 || h <= 0 || w > s_screen_width || h > s_screen_height) {
-        ESP_LOGW(TAG, "video(直推): 帧尺寸不支持 %dx%d（屏幕 %dx%d），改用 LVGL 路径",
-                 w, h, s_screen_width, s_screen_height);
+    int cw = 0, ch = 0;
+    video_canvas_dims(&cw, &ch);
+    if (w <= 0 || h <= 0) {
+        ESP_LOGW(TAG, "video(直推): 帧尺寸非法 %dx%d（画布 %dx%d）",
+                 w, h, cw, ch);
         return ESP_ERR_INVALID_SIZE;
     }
-    int x0 = (s_screen_width - w) / 2;
-    int y0 = (s_screen_height - h) / 2;
+    int x0 = (cw - w) / 2;
+    int y0 = (ch - h) / 2;
 
-    const uint16_t *pix = (const uint16_t *)s_vd_bufs[idx];
-    int dw = s_screen_width, dh = s_screen_height;
+    uint16_t *pix = (uint16_t *)s_vd_bufs[idx];
+    /* 解码缓冲行距是解码器对齐后的行宽（16 像素对齐），不能拿图像宽度当行距 */
+    int pix_stride = (s_hw_stride_px > 0) ? s_hw_stride_px : w;
+    bool dump_now = false;
+    if (s_vd_dump_left > 0) {
+        s_vd_dump_left--;
+        dump_now = true;
+        vd_dump_evidence(jpeg_data, jpeg_len, pix, pix_stride, w, h);
+    }
+    int dw = cw, dh = ch;
+    /* 内容区 bbox（画布坐标）：默认就是这张图所在的位置；放大分支里改成
+       等比缩放后的实际画面（有黑边时 OSD 要贴在画面上，而不是贴在黑边上） */
+    int content_x = x0, content_y = y0, content_w = w, content_h = h;
     if (w != dw || h != dh) {
         /* 帧比面板小（如 160x160 / 200x200 片源塞 240x240 屏）：设备端放大到整屏，
            不能只画中间一小块。等比适配（不裁画面），多余留黑边。
@@ -3456,18 +4186,98 @@ extern "C" esp_err_t eeui_port_video_direct_frame(const uint8_t *jpeg_data, size
                 syf += sy_step;
             }
             if (decode_us) *decode_us += (int)(esp_timer_get_time() - t_s0);
-            static bool s_scale_logged = false;
-            if (!s_scale_logged) {
-                s_scale_logged = true;
+            if (!s_vd_scale_logged) {
+                s_vd_scale_logged = true;
                 ESP_LOGI(TAG, "video(直推): 帧 %dx%d(stride %d) 放大到 %dx%d 画布内 %dx%d 居中，耗时 %dms",
                          w, h, sstride, dw, dh, tw, th,
                          (int)((esp_timer_get_time() - t_s0) / 1000));
             }
             pix = dst_scale;
+            pix_stride = dw;
             x0 = 0;
             y0 = 0;
             w = dw;
             h = dh;
+            content_x = ox;
+            content_y = oy;
+            content_w = tw;
+            content_h = th;
+        }
+    } else if (!s_vd_scale_logged) {
+        s_vd_scale_logged = true;
+        ESP_LOGI(TAG, "video(直推): 帧 %dx%d(stride %d) 与画布 %dx%d 一致，整帧直推不缩放",
+                 w, h, pix_stride, dw, dh);
+    }
+
+#if VIDEO_FPS_OSD
+    /* OSD 要画在"横屏 320x240 图"里、跟着画面一起转置，屏上文字才是正的；
+       贴的位置是内容区（有黑边时是画面本身）的右上角，距边缘 6/4px。
+       片源自带的黑边每秒复核一次，收进内容区。 */
+    int64_t tn = esp_timer_get_time();
+    if (s_osd_trim_t0 == 0 || tn - s_osd_trim_t0 > 1000000) {
+        s_osd_trim_t0 = tn;
+        osd_trim_bars(pix, pix_stride, content_x, content_y, content_w, content_h);
+    }
+    osd_blit(pix, pix_stride, content_x + s_osd_trim_l, content_y + s_osd_trim_t,
+             content_w - s_osd_trim_l - s_osd_trim_r,
+             content_h - s_osd_trim_t - s_osd_trim_b);
+#endif
+
+    if (display_sw_rotated()) {
+        /* 内容侧旋转：把横图（cw x ch = 320x240）转置成竖屏（240x320）再整帧推屏。
+           面板始终按竖屏 240x320 开窗，和 LVGL 平时的画法完全一致，不碰 MADCTL。
+           缓冲按 64B 对齐分配：这块要直接交给 SPI DMA 从 PSRAM 读，未对齐会让
+           cache 行回写和 DMA 首尾错位（竖屏时解码缓冲恰好对齐，一直没暴露）。 */
+        if (s_vd_rot[idx] == NULL) {
+            s_vd_rot[idx] = (uint16_t *)heap_caps_aligned_alloc(
+                64, (size_t)ch * (size_t)cw * sizeof(uint16_t),
+                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        }
+        if (s_vd_rot[idx] == NULL) {
+            ESP_LOGW(TAG, "video(直推): 转置缓冲分配失败（%dx%d）", ch, cw);
+            return ESP_ERR_NO_MEM;
+        }
+        int64_t t_r0 = esp_timer_get_time();
+        rotate_block(pix, pix_stride, s_vd_rot[idx], cw, ch,
+                     display_rotate_angle() == 90);
+        int rot_us = (int)(esp_timer_get_time() - t_r0);
+        if (decode_us) *decode_us += rot_us;
+        static bool s_rot_logged = false;
+        if (!s_rot_logged) {
+            s_rot_logged = true;
+            ESP_LOGI(TAG, "video(直推): 转置 %dx%d → %dx%d，耗时 %dms，源首像素 %04X",
+                     cw, ch, ch, cw, rot_us / 1000, (unsigned)pix[0]);
+        }
+        /* 一次性自检（只前 3 帧）：把转置结果反着转回去，和源逐像素比对。
+           用来把「转置数学错」和「DMA/面板环节错」分开——错像素为 0 说明
+           送进 DMA 的内容就是正确的。 */
+        static int s_rot_check_left = 3;
+        if (s_rot_check_left > 0 && s_vd_bufs[idx]) {
+            s_rot_check_left--;
+            uint16_t *back = (uint16_t *)s_vd_bufs[idx];   // 解码缓冲此时可复用
+            rotate_block(s_vd_rot[idx], ch, back, ch, cw,
+                         display_rotate_angle() != 90);
+            int bad = 0;
+            for (int y = 0; y < ch; y++) {
+                const uint16_t *a = pix + (size_t)y * pix_stride;
+                const uint16_t *b = back + (size_t)y * cw;
+                for (int x = 0; x < cw; x++) if (a[x] != b[x]) bad++;
+            }
+            ESP_LOGI(TAG, "video(直推): 转置自检 反转为 %dx%d 后错像素 %d/%d",
+                     ch, cw, bad, cw * ch);
+        }
+        pix = s_vd_rot[idx];
+        pix_stride = ch;
+        x0 = 0;
+        y0 = 0;
+        w = ch;      // 竖屏宽 240
+        h = cw;      // 竖屏高 320
+        if (dump_now) {
+            /* 转置结果的头 8 个像素 = 竖屏第一行：交给 DMA 的就是这一行开头，
+               和上面"解码首像素"对得上（顺时针时 = 源图左下角起竖着取） */
+            const uint16_t *r0 = s_vd_rot[idx];
+            ESP_LOGW(TAG, "dump(直推): 转置 %dx%d 首8=%04X %04X %04X %04X %04X %04X %04X %04X",
+                     w, h, r0[0], r0[1], r0[2], r0[3], r0[4], r0[5], r0[6], r0[7]);
         }
     }
 
@@ -3476,6 +4286,9 @@ extern "C" esp_err_t eeui_port_video_direct_frame(const uint8_t *jpeg_data, size
     if (ret == ESP_OK) {
         s_vd_pending++;
         s_vd_idx = idx;
+#if VIDEO_FPS_OSD
+        osd_after_frame();
+#endif
     } else {
         ESP_LOGW(TAG, "video(直推): draw_bitmap 失败 %d", (int)ret);
     }
@@ -3491,7 +4304,15 @@ extern "C" void eeui_port_video_direct_end(void)
         if (xSemaphoreTake(s_vd_done_sem, pdMS_TO_TICKS(1000)) != pdTRUE) break;
         s_vd_pending--;
     }
+#if VIDEO_FPS_OSD
+    /* 先把右上角数字还原成原始像素，再恢复 LVGL：屏幕上不会留残影 */
+    eeui_port_video_osd_clear();
+    osd_session_end();
+#endif
     s_video_direct = false;
+
+    /* 横屏板型不需要还原任何面板状态：视频期间面板 MADCTL 一直是 0x00，
+       恢复 LVGL 重绘后 flush 会按同一套转置规则画 UI，方向天然一致。 */
 
     if (s_vd_dec) {
         jpeg_dec_close(s_vd_dec);

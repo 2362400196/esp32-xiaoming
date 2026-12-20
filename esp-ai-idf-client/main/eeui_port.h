@@ -257,6 +257,31 @@ void eeui_port_video_end(void);
 bool eeui_port_video_active(void);
 
 /**
+ * 视频/UI 画布尺寸（逻辑分辨率，像素）
+ *
+ * 就是 s_screen_width x s_screen_height：普通板型等于面板分辨率；横屏板型
+ * （板型写了 display_width=320/display_height=240 + display_rotate=90）是
+ * 320x240，播放器按它做分辨率校验/等比放大，正好铺满整屏。
+ */
+void eeui_port_video_canvas_size(int *w, int *h);
+
+/**
+ * 当前板型是否「逻辑横屏 + 面板物理竖屏」（板型 display_rotate = 90/270）
+ *
+ * 为真时 flush 与视频直推都会在内容侧转置成面板竖屏方向再写屏，面板
+ * MADCTL 始终 0x00；此时硬件旋转指令（set_rotation）不生效。
+ */
+bool eeui_port_display_sw_rotated(void);
+
+/**
+ * 写面板 MADCTL(0x36) 并记录当前方向
+ *
+ * 视频旋屏（板型 video_rotate）内部靠它切横向/还原竖屏；硬件旋转指令
+ * （set_rotation）也应走这里，保证视频结束能还原成用户设置的方向。
+ */
+esp_err_t eeui_port_panel_set_madctl(uint8_t madctl);
+
+/**
  * 直推帧模式（绕开 LVGL 合成，等价于"硬解后直接 esp_lcd_panel_draw_bitmap 推屏"）
  *
  * 与上面的 lv_image 路径的差别：
@@ -274,6 +299,20 @@ esp_err_t eeui_port_video_direct_begin(void);
 esp_err_t eeui_port_video_direct_frame(const uint8_t *jpeg_data, size_t jpeg_len,
                                        int *decode_us, int *wait_us);
 void eeui_port_video_direct_end(void);
+
+/**
+ * 直推路径的画面 OSD：右上角实时帧率（14.8fps 跳1 丢0）
+ *
+ * 默认开启（编译期宏 VIDEO_FPS_OSD，见 eeui_port.cpp）。帧率取"最近 1 秒实际
+ * 上屏帧数"，每秒重排一次文本；每帧只把这一小块贴进 RGB565 帧缓冲，不碰
+ * 解码/缩放/转置/推屏主逻辑。lv_image 回退路径不画 OSD。
+ * feed() 喂的是调用方每秒统计里的帧率/跳帧/丢帧（跳/丢 0~99，超出按 99 显示），
+ * 屏幕上显示的就是串口统计那一行的数字（两套 1 秒窗口各算各的会差 ±1 帧）。
+ */
+void eeui_port_video_osd_feed(int fps_x10, uint32_t skip, uint32_t drop);
+void eeui_port_video_osd_enable(bool on);
+/* 暂停/定格时把 OSD 那块区域还原成原始像素，屏幕上不留数字残影 */
+void eeui_port_video_osd_clear(void);
 
 /**
  * 清除 show_card 卡片（会话边界调用：唤醒/会话结束/断线时恢复表情显示）

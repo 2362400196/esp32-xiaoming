@@ -699,9 +699,11 @@ static void avi_play_run(avi_ctx_t *ctx, char *out, size_t outlen)
         goto cleanup;
     }
 
-    /* 分辨率不能超过屏幕：直推路径按整帧 draw_bitmap，超了会解码失败 */
-    int scr_w = eeui_port_get_screen_width();
-    int scr_h = eeui_port_get_screen_height();
+    /* 分辨率不能超过视频画布：直推路径按整帧 draw_bitmap，超了会解码失败。
+       画布默认等于屏幕；2.8 寸 240x320 板型开了视频旋屏，画布是 320x240 横向，
+       320x240 的 AVI 正好铺满，240x320 的竖帧反而会被等比缩到中间。 */
+    int scr_w = 0, scr_h = 0;
+    eeui_port_video_canvas_size(&scr_w, &scr_h);
     if (scr_w <= 0 || scr_h <= 0) {
         snprintf(out, outlen, "AVI 播放错误：当前板型没有屏幕，无法播放");
         goto cleanup;
@@ -905,6 +907,9 @@ static void avi_play_run(avi_ctx_t *ctx, char *out, size_t outlen)
                      buffered_ms, idle0, idle1,
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+            /* 画面 OSD：本秒帧率/丢帧直接喂给直推路径（SD 路径只统计"丢"） */
+            eeui_port_video_osd_feed(fps_x10, 0,
+                                     (uint32_t)(stat_drop < 0 ? 0 : stat_drop));
             if (ctx->stats) {
                 char line[220];
                 snprintf(line, sizeof(line),
