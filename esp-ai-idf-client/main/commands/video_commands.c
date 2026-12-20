@@ -84,6 +84,10 @@ extern char g_ws_host[64];
 extern int g_ws_port;
 
 static volatile bool s_probe_stop = false;
+/* 最近一次旁路探测结果（true = 不通）。视频静默判定拿它当第二重证据：
+   只有"3 秒没帧 + 到服务器的 TCP 也连不上"才走快路拆 WiFi，避免服务端自己
+   停流/换画质时被误判成空口假死。 */
+static volatile bool s_probe_last_fail = false;
 
 static void net_probe_task(void *arg)
 {
@@ -129,6 +133,7 @@ static void net_probe_task(void *arg)
         int ms = (int)((esp_timer_get_time() - t0) / 1000);
         close(fd);
         if (r == 0) ok++; else fail++;
+        s_probe_last_fail = (r != 0);
         ESP_LOGW(TAG, "旁路探测: %s %dms (ok %d / fail %d)",
                  r == 0 ? "通" : "不通", ms, ok, fail);
     }
@@ -1183,9 +1188,12 @@ cleanup:
 #define NET_TICK_MS 10
 /* 断线续推：链路一断不立刻收尾，而是把时间轴钉住、音频停喂，等 Service 端
    在新通道上从"设备当前 seq"接着推。窗口内恢复就无缝续播（不重起画面、
-   不丢秒），窗口用尽才按断链收尾。 */
+   不丢秒），窗口用尽才按断链收尾。
+   实测空口假死时设备要 15~20 秒才重新关联+握手回来，服务端那边的等待预算是
+   "7 秒判静默 + 20 秒等新通道"≈27 秒；窗口必须覆盖住设备的恢复时间，否则
+   刚连上就收尾（实测差 1 秒）。 */
 #define NET_LINK_PAUSE_MS 300
-#define NET_RESUME_WINDOW_MS 15000
+#define NET_RESUME_WINDOW_MS 25000
 /* 静默断流：WS 还报"已连接"但 3 秒收不到任何帧，就当链路已死主动重连 */
 #define NET_SILENT_STALL_MS 3000
 /* 推流期应用层心跳门限（ms）。判死链要快，但不能和服务端起播/重启时的正常
@@ -1557,17 +1565,26 @@ static int net_take_and_show(uint32_t target, bool direct_ok, bool *shown, int *
     uint32_t tail = s_net_tail;
     if (head != tail) {
         int64_t pick = -1;
+        int64_t best = (int64_t)1 << 40;
+        /* 取"离 target 最近"的那一帧，而不是"最后一个 <= target 的帧"。
+           原来的取法在**生产 > 消费**时会出事：服务端按 15fps 送、设备上屏上限
+           ~13.5fps（解码 29ms + 推屏 44ms = 73ms/帧），24 槽环被灌满后，每个
+           <= target 的帧都被新帧顶到队头之外，消费者只能一路显示 24 帧之前的
+           画面——2026-12-20 实测音画差按 -30~-45ms/s 线性变负、每 15~20 秒被
+           "强制对齐"跳回 0（-800ms 锯齿），而 跳帧 一直是 0。
+           取最近帧后偏差被钳在 ±1 帧（±67ms@15fps），旧帧按"跳帧"丢弃。 */
         for (uint32_t i = tail; i < head; i++) {
             net_slot_t *s = &s_net_slots[i % NET_FRAME_SLOTS];
-            if ((uint32_t)s->seq <= target) pick = (int64_t)i;
-            else break;              // seq 单调递增，后面的只会更晚
+            int64_t d = (int64_t)s->seq - (int64_t)target;
+            int64_t ad = d < 0 ? -d : d;
+            if (ad < best) {
+                best = ad;
+                pick = (int64_t)i;
+            }
         }
-        /* 源端跑在时间轴前面（服务端直播按 1.3 倍读流 + 45 帧预读）：环满时
-           环里全是"还没到时间"的帧，按 target 取一帧都取不到——实测 0 fps、
-           画面永不上屏、旧帧被一路丢光。环满就说明已经落后，直接显示最旧的
-           一帧，至少让画面跟住音频位置。 */
-        if (pick < 0 && head - tail >= NET_FRAME_SLOTS) {
-            pick = (int64_t)tail;
+        /* 全是"还没到时间"的帧（源端跑到时间轴前面）时，上面挑到的是最近的新帧，
+           直接显示它，画面跟住音频位置、不会定格；诊断计数照旧。 */
+        if (pick >= 0 && head - tail >= NET_FRAME_SLOTS) {
             s_net_force_align++;
         }
         if (pick >= 0) {
@@ -1773,6 +1790,7 @@ static void video_net_run(net_play_ctx_t *c, char *err, size_t errlen)
     // #endregion
     // #region debug-point bypass-probe
     s_probe_stop = false;
+    s_probe_last_fail = false;
     if (xTaskCreate(net_probe_task, "net_probe", 3072, NULL, 2, NULL) != pdPASS) {
         ESP_LOGW(TAG, "旁路探测任务创建失败");
     }
@@ -1803,10 +1821,11 @@ static void video_net_run(net_play_ctx_t *c, char *err, size_t errlen)
 
     const int bytes_per_ms = (SPK_SAMPLE_RATE / 1000) * (int)sizeof(int16_t);
     int64_t t_start = esp_timer_get_time();
+    int64_t t_av0 = t_start;   // 音画对账日志的 5 秒节拍
     int64_t last_activity = t_start / 1000;
     int64_t stat_t0 = t_start;
     int stat_shown = 0, stat_late = 0;
-    uint32_t stat_calls = 0, stat_fetch = 0;
+    uint32_t stat_calls = 0, stat_fetch = 0, stat_vdrop = 0;
     int64_t sum_dec = 0, sum_wait = 0, sum_all = 0;
     uint32_t stat_idle0 = s_idle_ticks[0], stat_idle1 = s_idle_ticks[1];
     int stall_ms = 0;
@@ -1895,11 +1914,20 @@ static void video_net_run(net_play_ctx_t *c, char *err, size_t errlen)
             pause_clock_ms = last_clock_ms;
             pause_rx = s_net_rx;
             s_net_paused = true;
+            /* 画面定格等续推：先抹掉右上角 OSD，别让旧帧率数字挂在屏上 */
+            eeui_port_video_osd_clear();
             /* 等续推期间 heartbeat 门限恢复默认(45s)：这时服务端本来就该没数据，
                用 10s 门限会把"正在等续推"的正常空档当成死链，反复踢链路。 */
             websocket_set_keepalive_timeout_ms(0);
             ESP_LOGW(TAG, "网络播放: %lldms 无数据，主动重连走续推（已播 %d 帧 seq %u）",
                      (long long)(now_link_ms - last_rx_ms), shown, (unsigned)s_net_last_seq);
+            /* 快路：旁路探测刚刚也不通 → 确认是空口数据通路假死，直接拆 WiFi 重新
+               关联。实测静默本身只持续 13~60 秒，而"两次 TLS 握手失败"要白等 7 秒，
+               重新关联后 3~9 秒通路就恢复；快路把这段等待省掉。
+               探测仍通（服务端自己停流/换画质）时只重建 WS，不动 WiFi。 */
+            if (s_probe_last_fail) {
+                websocket_force_wifi_reassoc("视频 3s 无帧 + 旁路探测不通");
+            }
             websocket_force_reconnect();
         }
 
@@ -1916,6 +1944,7 @@ static void video_net_run(net_play_ctx_t *c, char *err, size_t errlen)
             pause_clock_ms = last_clock_ms;
             pause_rx = s_net_rx;
             s_net_paused = true;          // 音频任务（core0）立即停喂
+            eeui_port_video_osd_clear();  // 定格期间不挂旧帧率
             websocket_set_keepalive_timeout_ms(0);   // 等续推期间放宽心跳门限
             ESP_LOGW(TAG, "网络播放: 链路中断，暂停等待续推（窗口 %dms，已播 %d 帧 seq %u）",
                      NET_RESUME_WINDOW_MS, shown, (unsigned)s_net_last_seq);
@@ -2002,7 +2031,13 @@ static void video_net_run(net_play_ctx_t *c, char *err, size_t errlen)
             snprintf(err, errlen, "video_net=error:stall:clock=%d", clock_ms);
             break;
         }
-        int target = (int)((int64_t)clock_ms * fps / 1000);
+        /* 取"离音频位置最近"的那一帧：帧 pts = seq*1000/fps，取 seq ≤ target 的最新帧
+           本身就带半帧（5fps 下 100ms）的系统性滞后——实测音画差长期落在 -50~-110ms，
+           看起来就是"声音比画面快半拍"。target 用「音频已播 + 半帧」而不是平滑时钟，
+           正好把这一半帧补回来，偏差变成对称的 ±半帧。
+           平滑时钟（clock_ms）继续用在看门狗/统计上，不再当取帧基准。 */
+        int half_frame_ms = fps > 0 ? (500 / fps) : 0;
+        int target = (int)((int64_t)(played_ms + half_frame_ms) * fps / 1000);
         if (target < 0) target = 0;
 
         bool shown_now = false;
@@ -2079,6 +2114,7 @@ static void video_net_run(net_play_ctx_t *c, char *err, size_t errlen)
             /* 计数在 net_video_task 里累加，这里按"本秒增量"出统计 */
             int d_shown = s_net_vshown - stat_shown;
             int d_late = s_net_vlate - stat_late;
+            int d_vdrop = (int)(s_net_vdrop - stat_vdrop);
             int64_t d_dec = s_net_vdec - sum_dec;
             int64_t d_wait = s_net_vwait - sum_wait;
             int64_t d_all = s_net_vall - sum_all;
@@ -2091,9 +2127,30 @@ static void video_net_run(net_play_ctx_t *c, char *err, size_t errlen)
             uint32_t nseq = depth ? s_net_slots[(s_net_head - 1) % NET_FRAME_SLOTS].seq : 0;
             uint32_t d_calls = s_net_vcalls - stat_calls;
             uint32_t d_fetch = s_net_vfetch - stat_fetch;
+            /* 音画对账（每 5 秒一条，单独成行好抓）：音频已播毫秒 / 视频媒体时钟毫秒 /
+               偏差毫秒（正=画面超前音频）/ 丢帧 / 跳帧。用于判断偏差是稳定还是随时间
+               线性发散——发散说明两边时钟速率不一致，稳定说明只是固定偏置。 */
+            if (stat_now - t_av0 >= 5000000) {
+                t_av0 = stat_now;
+                int vid_ms = s_net_fps
+                                 ? (int)((int64_t)s_net_last_seq * 1000 / (int)s_net_fps)
+                                 : 0;
+                int abuf_ms = (int)(net_a_avail() * 1000 / (SPK_SAMPLE_RATE * 2));
+                int diff_ms = vid_ms - played_ms;
+                /* 偏差方向 + 音频缓冲写在最显眼的位置：现场一眼能分出"画面慢"
+                   （dev 负值，多半是环满取到旧帧）和"音轨见底"（主时钟停走）。 */
+                ESP_LOGW(TAG, "音画对账: 偏差 %+dms（%s）| 音频缓冲 %dms%s | 音频 %dms | "
+                              "视频 %dms（目标约 %dms）| 丢帧 v%u/a%u | 跳帧 %d | 累计上屏 %d 帧",
+                         diff_ms,
+                         diff_ms > 150 ? "画面超前" : (diff_ms < -150 ? "画面落后" : "同步"),
+                         abuf_ms, abuf_ms < 50 ? "（见底！音频主时钟会停走）" : "",
+                         played_ms, vid_ms, clock_ms,
+                         (unsigned)s_net_vdrop, (unsigned)s_net_adrop,
+                         d_late, shown);
+            }
             ESP_LOGI(TAG, "网络统计(%s): %d 帧/%dms = %d.%d fps | 解码均 %dms | 推屏均 %dms"
                           " | DMA等待均 %dms | target %d | 跳帧 %d | 音频缓冲 %ums | 缓冲 %ums"
-                          " | 时钟差 %dms | 丢帧 v%u/a%u | 坏字节 %d | 满槽取帧 %u 强制对齐 %u | 空闲 c0 %d%% c1 %d%%"
+                          " | 音画差 %dms | 时钟差 %dms | 丢帧 v%u/a%u | 坏字节 %d | 满槽取帧 %u 强制对齐 %u | 空闲 c0 %d%% c1 %d%%"
                           " | 环 %u 帧 seq %u..%u | 调 %u 取 %u | 收 %u/%u 事件 %u | 续推 %d 次 等 %lldms"
                           " | 音轨 %u 帧 eof%d | 堆 %uB PSRAM %uB"
                           " | rssi %d reconn %u",
@@ -2105,6 +2162,11 @@ static void video_net_run(net_play_ctx_t *c, char *err, size_t errlen)
                      target, d_late,
                      (int)(net_a_avail() * 1000 / (SPK_SAMPLE_RATE * 2)),
                      buffered_ms,
+                     /* 音画差 = 最后上屏帧的媒体时间 − 音频已播时长（正=画面超前）。
+                        这是真正的 A/V 偏斜量：上面那个"时钟差"只是音频时钟的平滑误差，
+                        看不出画面到底落后音频多少。 */
+                     s_net_fps ? (int)((int64_t)s_net_last_seq * 1000 / (int)s_net_fps)
+                                 - played_ms : 0,
                      clock_ms - played_ms,
                      (unsigned)s_net_vdrop, (unsigned)s_net_adrop, s_net_bad_bytes,
                      (unsigned)s_net_slot_races, (unsigned)s_net_force_align,
@@ -2119,6 +2181,10 @@ static void video_net_run(net_play_ctx_t *c, char *err, size_t errlen)
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
                      wifi_get_rssi(), (unsigned)wifi_get_reconnect_count());
+            /* 画面 OSD：本秒的帧率/跳帧/丢帧直接喂给直推路径（不是直推时它自己忽略） */
+            eeui_port_video_osd_feed(fps_x10,
+                                     (uint32_t)(d_late < 0 ? 0 : d_late),
+                                     (uint32_t)(d_vdrop < 0 ? 0 : d_vdrop));
             /* #region debug-point ps-probe
                省电模式实测值（不是"调用过设置"）：WIFI_PS_NONE=0。若某次打印非 0，
                说明射频在推流期进了睡眠，设备会周期性停回 ACK（服务端表现为 RTT 飙到
@@ -2143,6 +2209,7 @@ static void video_net_run(net_play_ctx_t *c, char *err, size_t errlen)
             stat_t0 = stat_now;
             stat_shown = s_net_vshown;
             stat_late = s_net_vlate;
+            stat_vdrop = s_net_vdrop;
             stat_calls = s_net_vcalls;
             stat_fetch = s_net_vfetch;
             sum_dec = s_net_vdec;

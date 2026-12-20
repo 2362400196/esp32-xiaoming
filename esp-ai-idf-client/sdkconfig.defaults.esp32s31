@@ -10,6 +10,12 @@ CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
 CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
 
+# ---- CPU：S31 上限 320MHz（默认 240 只用 75%）----
+# 网络播放是"软解 JPEG + 软件转置"的纯 CPU 路径，240MHz 实测 320x240 一帧解码
+# 40ms、推屏 54ms（15fps 预算 66.7ms，余量只有 12ms）；提到 320MHz 后解码 29ms、
+# 推屏 43ms，余量 24ms，实测 15fps 稳在 13.8~14.9fps 且不再触发链路假死。
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_320=y
+
 # ---- PSRAM：S31 内置 32MB，8 线模式（IDF 默认 200MHz）----
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_OCT=y
