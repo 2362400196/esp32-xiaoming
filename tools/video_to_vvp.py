@@ -18,6 +18,9 @@
     python tools/video_to_vvp.py D:\\clip.mp4 --seconds 8 --fps 5 --name demo --copy-to-plugin
     python tools/video_to_vvp.py D:\\bxc_01.mp4 --name bxc1 --title 熊出没第1集 --copy-to-plugin
     python tools/video_to_vvp.py D:\\clip.mp4 --ffmpeg D:\\ffmpeg-8.0-essentials_build\\bin\\ffmpeg.exe
+
+多分辨率：--size 收正方形边长或 宽x高。2.8 寸板（320x240 横屏）用
+    python tools/video_to_vvp.py D:\\clip.mp4 --size 320x240 --name bxc@320x240
 """
 from __future__ import annotations
 
@@ -164,6 +167,22 @@ def register_title(plugin_dir: Path, title: str, name: str) -> Path:
     return path
 
 
+def parse_size(raw: str) -> tuple[int, int]:
+    """解析 --size：240 → 240x240（正方形），320x240 → 宽 320 高 240。"""
+    txt = str(raw).strip().lower().replace("×", "x").replace("*", "x")
+    parts = [p for p in txt.split("x") if p]
+    try:
+        w = int(parts[0])
+        h = int(parts[1]) if len(parts) > 1 else w
+    except (IndexError, ValueError):
+        die("--size 只认 240 或 320x240 这种写法：%s" % raw)
+    if len(parts) > 2:
+        die("--size 最多两段（宽x高）：%s" % raw)
+    if not (64 <= w <= 480 and 64 <= h <= 480):
+        die("--size 宽高都必须在 64..480 之间：%s" % raw)
+    return w, h
+
+
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(
         description="把 MP4/MKV/MOV 转成设备可播放的 .vvp 帧包 + 16kHz 单声道 .mp3.b64",
@@ -171,7 +190,8 @@ def parse_args() -> argparse.Namespace:
     )
     ap.add_argument("input", help="输入视频文件")
     ap.add_argument("--fps", type=int, default=6, help="目标帧率（设备实测上限约 7）")
-    ap.add_argument("--size", type=int, default=DEVICE_SIZE, help="输出边长（正方形）")
+    ap.add_argument("--size", default=str(DEVICE_SIZE),
+                    help="输出尺寸：正方形写 240，横屏写 320x240（等比缩放补黑边，不裁剪）")
     ap.add_argument("--seconds", type=float, default=0, help="只转前 N 秒（0 = 整段）")
     ap.add_argument("--start", type=float, default=0, help="从第 N 秒开始")
     ap.add_argument("--name", default="", help="输出文件名（不含扩展名），默认用输入文件名")
@@ -212,10 +232,9 @@ def main() -> None:
     # ── 参数与输入 ────────────────────────────────────────────────────
     if not (1 <= args.fps <= 60):
         die("--fps 必须在 1..60 之间")
-    if not (64 <= args.size <= 480):
-        die("--size 必须在 64..480 之间")
+    out_w, out_h = parse_size(args.size)
     if args.fps > 40:
-        warn("直推屏实测约 39fps 上限（240x240），--fps %d 会掉帧" % args.fps)
+        warn("直推屏实测约 39fps 上限（%dx%d），--fps %d 会掉帧" % (out_w, out_h, args.fps))
 
     src = Path(args.input).expanduser()
     if not src.is_file():
@@ -248,11 +267,11 @@ def main() -> None:
 
         # ── 抽帧 ──────────────────────────────────────────────────────
         step("抽帧并缩放到目标尺寸")
-        # 小图不放大（scale 上限用 min(iw,N)），大图等比缩；再补黑边到正方形
+        # 小图不放大（scale 上限用 min(iw,W)/min(ih,H)），大图等比缩；再补黑边到目标尺寸
         vf = (
             "fps=%d,scale='min(iw,%d)':'min(ih,%d)':force_original_aspect_ratio=decrease:flags=lanczos,"
             "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black"
-        ) % (args.fps, args.size, args.size, args.size, args.size)
+        ) % (args.fps, out_w, out_h, out_w, out_h)
         frame_tpl = str(tmp_dir / "f_%05d.jpg")
         cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y"]
         if args.start > 0:
@@ -324,7 +343,7 @@ def main() -> None:
     out("")
     out("转换完成")
     ok("帧数      : %d（%d fps，约 %.1f 秒）" % (len(frames), args.fps, secs))
-    ok("分辨率    : %dx%d，JPEG q=%d" % (args.size, args.size, args.quality))
+    ok("分辨率    : %dx%d，JPEG q=%d" % (out_w, out_h, args.quality))
     ok("视频包    : %s  (%d KB)" % (vvp_path, vvp_bytes // 1024))
     if audio_b64_path:
         ok("音轨      : %s" % audio_b64_path)

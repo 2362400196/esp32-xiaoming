@@ -1008,8 +1008,9 @@ def _pick_variant(base: str, sizes: dict[str, int],
                   screen_w: int, screen_h: int, label: str = "") -> str:
     """同名多分辨率版本里挑与设备屏幕一致的一份。
 
-    版本命名约定：<base>@<宽>x<高>.vvp（音轨同名 <base>@<宽>x<高>.mp3.b64）。
-    没有多版本时原样返回 base（保持老片源行为）；有多版本但没有匹配屏幕的，
+    版本命名约定：<base>@<宽>x<高>.vvp（音轨同名 <base>@<宽>x<高>.mp3.b64）；
+    没有 @ 后缀的 <base>.vvp 是历史片源，等价于 FRAME_W x FRAME_H（240x240）。
+    一个多版本都没有时原样返回 base（保持老片源行为）；有多版本但没有匹配屏幕的，
     抛 VideoError 说明现有版本 + 当前屏幕，绝不硬播。
     """
     variants = {n[:-4] for n in sizes
@@ -1020,7 +1021,14 @@ def _pick_variant(base: str, sizes: dict[str, int],
     want = "%s@%dx%d" % (base, screen_w, screen_h)
     if want in variants:
         return want
-    avail = "、".join(sorted(v.split("@", 1)[-1] for v in variants))
+    # 原文件本身就是 240x240 那一份：补了 320 版本之后，1.54 寸设备仍播原文件，
+    # 不能因为"没有 <base>@240x240.vvp"就把老设备判成无片可播。
+    if (screen_w, screen_h) == (FRAME_W, FRAME_H):
+        return base
+    names = sorted(v.split("@", 1)[-1] for v in variants)
+    if (base + ".vvp") in sizes or (MEDIA_DIR / (base + ".vvp")).is_file():
+        names.append("%dx%d（原文件）" % (FRAME_W, FRAME_H))
+    avail = "、".join(names)
     raise VideoError(
         "片源「%s」只有 %s 版本，当前设备屏幕 %dx%d 没有对应版本；"
         "请换匹配的片源，或用转换工具按 %dx%d 补做 %s.vvp"
@@ -1724,6 +1732,14 @@ async def _net_run_job(jid: str, mac: str, tm, asset: str, fps: int,
         if tm is None:
             raise VideoError("设备未连接")
         base, title = _resolve_asset(asset)
+        # 同名多分辨率版本（<base>@240x240.vvp / <base>@240x320.vvp）：按设备
+        # 上报的屏幕尺寸挑对应版本；一个都对不上就明确报错，绝不把不匹配的
+        # 帧硬塞给设备（设备端只有等比缩放兜底，尺寸不符会留黑边/看不清）。
+        screen_w, screen_h = _device_screen(tm)
+        picked = _pick_variant(base, {}, screen_w, screen_h, title or base)
+        if picked != base:
+            _job_log(jid, "设备屏幕 %dx%d，选用 %s.vvp" % (screen_w, screen_h, picked))
+            base = picked
         vpath = MEDIA_DIR / (base + ".vvp")
         apath = MEDIA_DIR / (base + ".mp3.b64")
         if not vpath.exists():
@@ -3591,6 +3607,67 @@ async def _api_live(mac: str = "", url: str = "", fps: int | None = None,
             "data": {"job_id": jid, "mode": "live"}}
 
 
+def _vvp_dims(name: str) -> tuple[str, int, int]:
+    """<base>@<W>x<H>.vvp → (base, W, H)；没有 @ 后缀的老片源按 240x240。
+
+    页面要标"这条会不会铺满"，只能从文件名拿分辨率（vvp 帧尺寸与文件名一致，
+    转换工具就是这么命名的）。
+    """
+    stem = name[:-4] if name.lower().endswith(".vvp") else name
+    m = re.search(r"@(\d+)x(\d+)$", stem)
+    if m:
+        return stem[:m.start()], int(m.group(1)), int(m.group(2))
+    return stem, FRAME_W, FRAME_H
+
+
+_VIDEO_DIMS_CACHE: dict[str, tuple[float, int, int]] = {}
+
+
+def _video_dims(path: Path) -> tuple[int, int]:
+    """ffprobe 读片源宽高（只读文件头），按 mtime 缓存。
+
+    AVI/MP4 文件名里没有尺寸，不 probe 就没法在列表上标"方形母版会留边"。
+    ffprobe 不可用或读取失败时返回 (0,0)，页面显示"未知"。
+    """
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return 0, 0
+    key = str(path)
+    hit = _VIDEO_DIMS_CACHE.get(key)
+    if hit and hit[0] == mtime:
+        return hit[1], hit[2]
+    w = h = 0
+    try:
+        ffprobe = _ffprobe_bin(_ffmpeg_bin())
+        out = subprocess.run(
+            [ffprobe, "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=width,height", "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, timeout=10).stdout.strip()
+        first = out.splitlines()[0] if out else ""
+        parts = [p for p in first.split(",") if p.strip()]
+        if len(parts) >= 2:
+            w, h = int(parts[0]), int(parts[1])
+    except Exception:  # noqa: BLE001 - probe 失败只影响列表标注，不影响播放
+        w = h = 0
+    _VIDEO_DIMS_CACHE[key] = (mtime, w, h)
+    return w, h
+
+
+def _bundle_entry(p: Path) -> dict:
+    """.vvp 列表项：带 base/宽高，页面据此标「适配本机 / 会留边」。"""
+    base, w, h = _vvp_dims(p.name)
+    return {"name": p.name, "size_kb": p.stat().st_size // 1024,
+            "mtime": int(p.stat().st_mtime), "base": base, "width": w, "height": h}
+
+
+def _avi_entry(p: Path) -> dict:
+    """.avi/.mp4 列表项：真实宽高（ffprobe），读不到给 0。"""
+    w, h = _video_dims(p)
+    return {"name": p.name, "size_mb": round(p.stat().st_size / 1024 / 1024, 1),
+            "mtime": int(p.stat().st_mtime), "width": w, "height": h}
+
+
 def _api_status(mac: str = "") -> dict:
     _ensure_media_dir()
     tm = _tm_for_mac(mac)
@@ -3609,17 +3686,9 @@ def _api_status(mac: str = "") -> dict:
             "reported": bool(info.get("display_w")),
             "board": info.get("display") or "",
         },
-        "bundles": [
-            {"name": p.name, "size_kb": p.stat().st_size // 1024,
-             "mtime": int(p.stat().st_mtime)}
-            for p in files[:KEEP_BUNDLES]
-        ],
+        "bundles": [_bundle_entry(p) for p in files[:KEEP_BUNDLES]],
         "titles": [{"title": t, "file": f} for _k, t, f in _load_titles()],
-        "avi": [
-            {"name": p.name, "size_mb": round(p.stat().st_size / 1024 / 1024, 1),
-             "mtime": int(p.stat().st_mtime)}
-            for p in avis[:KEEP_BUNDLES]
-        ],
+        "avi": [_avi_entry(p) for p in avis[:KEEP_BUNDLES]],
         "fps_limit": MAX_FPS,
     }
 

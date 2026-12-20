@@ -5,7 +5,7 @@
 <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
 <meta http-equiv="Pragma" content="no-cache">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>视频播放器 v14</title>
+<title>视频播放器 v16</title>
 <style>
 :root{--mint:#10b981;--mint-deep:#059669;--mint-soft:rgba(16,185,129,.1);--mint-border:rgba(16,185,129,.25);--text-main:#12212e;--text-sub:#5b6b78;--text-light:#8fa0ad;--bg:#e9f0f4;--radius:18px;--radius-sm:12px;--radius-xs:8px;--shadow:0 2px 10px rgba(23,52,74,.06);--glass:linear-gradient(155deg,rgba(255,255,255,.72),rgba(255,255,255,.38));--glass-border:rgba(255,255,255,.72);--danger:#ef4444;--danger-soft:rgba(239,68,68,.1)}
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
@@ -45,6 +45,9 @@ body{font-family:'PingFang SC','HarmonyOS Sans SC','Microsoft YaHei',system-ui,s
 .file.playing{border-color:var(--mint);background:var(--mint-soft)}
 .file-name{flex:1;min-width:0;font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .file-size{font-size:12px;color:var(--text-light)}
+.file-dims{font-size:12px;color:var(--text-sub);font-weight:600;flex:none}
+.tag{font-size:11px;padding:1px 6px;border-radius:8px;background:var(--mint-soft);color:var(--mint-deep);flex:none}
+.tag.warn{background:#fff4e5;color:#b45309}
 .file-go{font-size:12px;font-weight:700;color:var(--mint-deep)}
 .file-empty{font-size:13px;color:var(--text-light);padding:6px 2px;line-height:1.6}
 </style>
@@ -54,7 +57,7 @@ body{font-family:'PingFang SC','HarmonyOS Sans SC','Microsoft YaHei',system-ui,s
   <div class="hero-bar">
     <span class="watermark">▶</span>
     <h2 class="hero-title">视频<span class="highlight">播放器</span></h2>
-    <p class="hero-sub">直播拉流 / 服务器片源 / 设备 SD 卡，四路来源分开播 · 页面 v14</p>
+    <p class="hero-sub">直播拉流 / 服务器片源 / 设备本地 AVI / SD 卡文件，四路来源分开播 · 页面 v16</p>
   </div>
 
   <div class="card">
@@ -84,27 +87,26 @@ body{font-family:'PingFang SC','HarmonyOS Sans SC','Microsoft YaHei',system-ui,s
       </select>
       <label class="label" style="margin-top:12px">视频链接（直播 m3u8 / MP4 / FLV / RTSP，ffmpeg 能拉就行）</label>
       <input class="input" id="liveUrlInput" value="http://74.91.26.218:82/live/cctv13hd.m3u8" placeholder="https://example.com/live.m3u8">
-      <label class="label" style="margin-top:12px">画质档（清晰 = 240×240 · q9 · 5fps；流畅 = 160px · 15fps）</label>
+      <label class="label" style="margin-top:12px">画质档（清晰 = 设备屏幕原生 320×240 · q13 · 15fps；流畅 = 160 · 15fps 弱网兜底）</label>
       <select class="input" id="liveMode">
-        <option value="sharp" selected>清晰（240×240 · q9 · 5fps，已确认画面正常）</option>
-        <option value="smooth">流畅（160×160 · q10 · 15fps ≈ 28KB/s）</option>
+        <option value="sharp" selected>清晰（设备屏幕原生 320×240 · q13 · 15fps，铺满整屏）</option>
+        <option value="smooth">流畅（160 · q10 · 15fps，弱网兜底）</option>
       </select>
       <div class="row" style="margin-top:12px">
         <div>
           <label class="label">帧率</label>
-          <input class="input" id="liveFpsInput" type="number" min="3" max="20" value="5">
+          <input class="input" id="liveFpsInput" type="number" min="3" max="20" value="15">
         </div>
         <div>
           <label class="label">质量（-q:v，数值越大越省带宽）</label>
-          <input class="input" id="liveQInput" type="number" min="2" max="30" value="9">
+          <input class="input" id="liveQInput" type="number" min="2" max="30" value="13">
         </div>
         <div>
           <label class="label">分辨率</label>
           <select class="input" id="liveSizeInput">
-            <option value="240" selected>240（推荐，已确认正常）</option>
-            <option value="208">208（16 对齐，可硬解）</option>
-            <option value="160">160（流畅档默认）</option>
-            <option value="144">144（最省带宽）</option>
+            <option value="0" data-native="1" selected>设备屏幕原生（320×240，铺满整屏）</option>
+            <option value="160">160（弱网兜底：160×128 · 15fps）</option>
+            <option value="240">240（仅 1.54 寸 240×240 方屏）</option>
           </select>
         </div>
       </div>
@@ -112,18 +114,18 @@ body{font-family:'PingFang SC','HarmonyOS Sans SC','Microsoft YaHei',system-ui,s
         <button class="btn btn-primary" id="liveBtn">播放直播</button>
         <button class="btn btn-danger" id="liveStopBtn">停止直播</button>
       </div>
-      <div class="meta" style="margin-top:10px">默认清晰档：240×240 + q9 + 5fps ≈ 24KB/s（设备软解实测 4.9fps、零丢帧、零坏帧，用户已确认画面正常）。200 档已下线：宽度不是 16 倍数，设备端会花屏。直播按 1.3 倍速追到直播边缘再跟着走，延迟不累积；断流后自动等设备重连并从最新分片恢复。</div>
+      <div class="meta" style="margin-top:10px">用途：看直播/在线视频链接，ffmpeg 拉流后按设备屏幕尺寸出帧，服务端每帧都补到屏幕大小，设备端整帧直推、不会再缩放。<br>能不能铺满只取决于<b>片源比例</b>：16:9 源 → 铺满宽度、上下留黑边；方形源（如 240×240 AVI）→ 四周都留黑边。黑边是等比补边，不是故障。</div>
     </div>
   </div>
 
   <!-- 2) 服务器视频文件 -->
   <div class="panel" id="panel-server">
     <div class="card">
-      <label class="label">服务器片源（ebook/ 里的 .avi / .mp4 / .vvp，点一下按点播推流）</label>
-      <label class="label" style="margin-top:8px">画质档（清晰 = 240×240 · q9 · 5fps；流畅 = 160px · 15fps）</label>
+      <label class="label">服务器片源（服务端 ebook/ 里的 .vvp / .avi / .mp4，点一下即播）</label>
+      <label class="label" style="margin-top:8px">画质档（只对 .avi / .mp4 点播生效；.vvp 按帧推流，不受这里影响）</label>
       <select class="input" id="serverMode">
-        <option value="sharp" selected>清晰（240×240 · q9 · 5fps，已确认画面正常）</option>
-        <option value="smooth">流畅（160×160 · q10 · 15fps ≈ 28KB/s）</option>
+        <option value="sharp" selected>清晰（设备屏幕原生 320×240 · q13 · 15fps，铺满整屏）</option>
+        <option value="smooth">流畅（160 · q10 · 15fps，弱网兜底）</option>
       </select>
       <div class="row" style="margin-top:10px">
         <div>
@@ -132,15 +134,14 @@ body{font-family:'PingFang SC','HarmonyOS Sans SC','Microsoft YaHei',system-ui,s
         </div>
         <div>
           <label class="label">质量（-q:v）</label>
-          <input class="input" id="serverQInput" type="number" min="2" max="30" value="10">
+          <input class="input" id="serverQInput" type="number" min="2" max="30" value="13">
         </div>
         <div>
           <label class="label">分辨率</label>
           <select class="input" id="serverSizeInput">
-            <option value="240" selected>240（推荐，已确认正常）</option>
-            <option value="208">208（16 对齐，可硬解）</option>
-            <option value="160">160（流畅档默认）</option>
-            <option value="144">144（最省带宽）</option>
+            <option value="0" data-native="1" selected>设备屏幕原生（320×240，铺满整屏）</option>
+            <option value="160">160（弱网兜底：160×128 · 15fps）</option>
+            <option value="240">240（仅 1.54 寸 240×240 方屏）</option>
           </select>
         </div>
       </div>
@@ -149,7 +150,7 @@ body{font-family:'PingFang SC','HarmonyOS Sans SC','Microsoft YaHei',system-ui,s
         <button class="btn btn-ghost" id="serverRefresh">刷新列表</button>
         <button class="btn btn-danger" id="serverStopBtn">停止播放</button>
       </div>
-      <div class="meta" style="margin-top:10px">视频文件（.avi/.mp4）走 ffmpeg 拉流推帧；.vvp 走 ebook 边下边播。播完自动收尾。</div>
+      <div class="meta" style="margin-top:10px">用途：播服务器上的片源。每行标了片源真实分辨率：<br>· <b>.vvp</b>（按帧推流）：尺寸就是文件名里的 W×H，与本机屏幕一致 → 铺满；<br>· <b>.avi / .mp4</b>（ffmpeg 点播）：转成设备屏幕大小，源是方形母版（如 xyy.avi 240×240）四周一定留黑边。<br>同一部片有 240 和 320 两个版本时只列<b>适配本机</b>的那一版。</div>
     </div>
   </div>
 
@@ -162,7 +163,7 @@ body{font-family:'PingFang SC','HarmonyOS Sans SC','Microsoft YaHei',system-ui,s
         <button class="btn btn-ghost" id="aviRefresh">刷新列表</button>
         <button class="btn btn-danger" id="aviStopBtn">停止本地 AVI</button>
       </div>
-      <div class="meta" style="margin-top:10px">播放期间服务端不参与；点「停止」或按设备 B 键退出。</div>
+      <div class="meta" style="margin-top:10px">用途：设备插卡直接播 /sdcard/video 下的 .avi，固件自己解码，不联网、不转码、不占服务端。<br>画面按 AVI 自身尺寸等比放大到屏幕：方形 240×240 母版左右留黑边，320×240 才铺满。点「停止」或按设备 B 键退出。</div>
     </div>
   </div>
 
@@ -175,7 +176,7 @@ body{font-family:'PingFang SC','HarmonyOS Sans SC','Microsoft YaHei',system-ui,s
         <button class="btn btn-ghost" id="sdRefresh">刷新列表</button>
         <button class="btn btn-danger" id="sdStopBtn">停止播放</button>
       </div>
-      <div class="meta" style="margin-top:10px">只读设备卡上已有的片源，不上传、不推流。</div>
+      <div class="meta" style="margin-top:10px">用途：播设备卡上已有的 .vvp（按文件里打包的帧尺寸播放，不上传、不转码）。<br>文件是 320×240 → 铺满；240×240 老片源 → 左右留黑边。</div>
     </div>
   </div>
 
@@ -186,7 +187,7 @@ body{font-family:'PingFang SC','HarmonyOS Sans SC','Microsoft YaHei',system-ui,s
 const deviceMac = new URLSearchParams(location.search).get('device_id') || '';
 const $ = (id) => document.getElementById(id);
 const logEl = $('log');
-const STATE = { busy: false, tab: 'live' };
+const STATE = { busy: false, tab: 'live', screen: { w: 0, h: 0 } };
 
 function log(msg){ logEl.textContent = msg; }
 function token(){ return localStorage.getItem('espai_token') || ''; }
@@ -213,6 +214,19 @@ function setBusy(v, except){
 function setSource(text, on){
   $('srcNow').textContent = '当前播放来源：' + (text || '无');
   $('srcBar').className = 'srcbar' + (on ? ' on' : '');
+}
+
+/* 片源分辨率标注：与设备屏幕一致 = 铺满，否则等比补边留黑边。
+   列表上必须让用户一眼看出"这一条会不会铺满"，不要等播了才发现四周黑边。 */
+function dimsText(w, h){ return (w && h) ? `${w}×${h}` : '尺寸未知'; }
+function fitTag(w, h){
+  if (!w || !h) return '<span class="tag warn">尺寸未知</span>';
+  const s = STATE.screen || {};
+  if (!s.known) return '<span class="tag warn">屏幕尺寸未上报</span>';
+  if (w === s.w && h === s.h) return '<span class="tag">适配本机 · 铺满</span>';
+  /* 尺寸不匹配：设备端会先软件放大/留黑边再上屏，整帧耗时会明显上升（实测
+     240→320 放大 + 转置约 70ms/帧，上限掉到 11~12fps），这里必须说清楚。 */
+  return `<span class="tag warn">会放大/留黑边 · 掉帧（本机 ${s.w}×${s.h}）</span>`;
 }
 
 async function exec(method, args, timeoutMs = 20000){
@@ -299,9 +313,10 @@ async function runJob(method, args, hint, sourceText, stopBtnId){
 
 /* ── 1) 直播 ── */
 $('livePreset').onchange = () => { $('liveUrlInput').value = $('livePreset').value; };
-/* 画质档：清晰 200/12fps、流畅 160/15fps（q10 相同）。服务端也认 preset，
-   这里同步三个框只是让用户看得见实际组合。 */
-const MODES = { sharp: { size: '240', fps: 5, q: 9 }, smooth: { size: '160', fps: 15, q: 10 } };
+/* 画质档：清晰 = 设备原生 320×240 / q13 / 15fps、流畅 = 160 / q10 / 15fps（q 相同逻辑）。
+   这里同步三个框只是让用户看得见实际组合；分辨率一栏以用户自己选的为准，
+   切档时不会再被悄悄改掉（服务端也按"显式给了就以显式值优先"处理）。 */
+const MODES = { sharp: { size: '0', fps: 15, q: 13 }, smooth: { size: '160', fps: 15, q: 10 } };
 function applyMode(selId, sizeId, fpsId, qId){
   const m = MODES[$(selId).value] || MODES.sharp;
   $(sizeId).value = m.size;
@@ -318,7 +333,7 @@ $('liveBtn').onclick = () => {
     preset: $('liveMode').value,
     fps: parseInt($('liveFpsInput').value || '15', 10),
     quality: parseInt($('liveQInput').value || '10', 10),
-    size: parseInt($('liveSizeInput').value || '200', 10)
+    size: parseInt($('liveSizeInput').value || '0', 10)
   }, '正在探测视频链接并启动 ffmpeg…', '直播源 ' + url.slice(0, 48), 'liveStopBtn');
 };
 $('liveStopBtn').onclick = async () => {
@@ -330,43 +345,90 @@ $('liveStopBtn').onclick = async () => {
 
 /* ── 2) 服务器视频文件 ── */
 let serverPlaying = '';
+
+/* 列表条目：.vvp 带 base/宽高，.avi/.mp4 带 ffprobe 宽高（服务端 status 提供）。
+   同一部片有 240 和 320 两个版本时只留一版——**按设备真实上报的屏幕**挑匹配版本；
+   屏幕没上报（reported=false）时不做任何"适配"判断，只标注"未上报"。
+   匹配版本不存在时保留最大分辨率那版，并明确标成"设备要放大/留黑边"。 */
+function serverItems(st){
+  const sc = st.screen || {};
+  const known = sc.reported !== false && !!sc.w && !!sc.h;
+  const sw = known ? sc.w : 0, sh = known ? sc.h : 0;
+  STATE.screen = { w: sw, h: sh, known };
+  const byBase = new Map();
+  for (const b of (st.bundles || [])){
+    const base = b.base || b.name.replace(/\.vvp$/i, '');
+    const w = b.width || 0, h = b.height || 0;
+    const match = !!(sw && sh && w === sw && h === sh);
+    const cur = byBase.get(base);
+    const take = !cur || (match && !cur.match) ||
+                 (!cur.match && !match && w * h > cur.w * cur.h);
+    if (take) {
+      byBase.set(base, {name: b.name, base, size: (b.size_kb || 0) * 1024,
+                        w, h, match, variants: (cur ? cur.variants : []), kind: 'vvp'});
+    }
+    const rec = byBase.get(base);
+    if (rec) rec.variants.push(`${w || '?'}×${h || '?'}`);
+  }
+  const avis = (st.avi || []).map(a => ({
+    name: a.name, size: (a.size_mb || 0) * 1048576,
+    w: a.width || 0, h: a.height || 0, kind: 'video'
+  }));
+  return [...byBase.values(), ...avis];
+}
+
 async function loadServerList(){
   const box = $('serverList');
   if (!deviceMac) { box.innerHTML = '<div class="file-empty">缺少 device_id</div>'; return; }
   box.innerHTML = '<div class="file-empty">读取服务端 ebook/ …</div>';
   try {
     const st = await exec('status', {mac: deviceMac}, 10000);
-    const items = [];
-    for (const a of (st.avi || [])) items.push({name: a.name, size: (a.size_mb || 0) * 1048576, kind: 'video'});
-    for (const b of (st.bundles || [])) items.push({name: b.name, size: (b.size_kb || 0) * 1024, kind: 'vvp'});
+    const items = serverItems(st);
     if (!items.length) { box.innerHTML = '<div class="file-empty">ebook/ 里没有片源（放 .avi/.mp4/.vvp 进去再刷新）</div>'; return; }
     box.innerHTML = items.map(it => `
-      <div class="file${serverPlaying === it.name ? ' playing' : ''}" data-name="${it.name}" data-kind="${it.kind}">
-        <span class="file-name">${it.name}</span>
+      <div class="file${serverPlaying === it.name ? ' playing' : ''}" data-name="${it.name}" data-kind="${it.kind}"
+           data-dims="${dimsText(it.w, it.h)}" data-base="${it.base || ''}"
+           data-w="${it.w || 0}" data-h="${it.h || 0}">
+        <span class="file-name">${it.name}${(it.variants && it.variants.length > 1)
+          ? `<span class="file-dims">（另有 ${it.variants.filter(v => v !== dimsText(it.w, it.h)).join('、')}）</span>` : ''}</span>
+        <span class="file-dims">${dimsText(it.w, it.h)}</span>
+        ${fitTag(it.w, it.h)}
         <span class="file-size">${fmtSize(it.size)}</span>
         <span class="file-go">${it.kind === 'vvp' ? '▶ 推流' : '▶ 点播'}</span>
       </div>`).join('');
     box.querySelectorAll('.file').forEach(el => {
-      el.onclick = () => playServer(el.dataset.name, el.dataset.kind);
+      el.onclick = () => playServer(el.dataset.name, el.dataset.kind, el.dataset.dims,
+                                   el.dataset.base, +el.dataset.w, +el.dataset.h);
     });
   } catch (e) {
     box.innerHTML = `<div class="file-empty">读取失败：${e.message}</div>`;
   }
 }
 
-function playServer(name, kind){
+function playServer(name, kind, dims, base, w, h){
   serverPlaying = name;
+  const srcText = '服务器文件 ' + name + ' · ' + (dims || '尺寸未知');
   if (kind === 'vvp') {
-    runJob('net', {mac: deviceMac, asset: name.replace(/\.vvp$/i, ''), fps: 6, seconds: 0},
-           `正在按帧推流服务器片源 ${name}…`, '服务器文件 ' + name, 'serverStopBtn');
+    const s = STATE.screen || {};
+    /* 尺寸不匹配必须显式提示：设备端软件放大 + 转置约 70ms/帧，15fps 根本跑不到，
+       画面还会糊。这里只提醒，真正尺寸由服务端 _pick_variant 按屏幕再挑一次。 */
+    if (s.known && w && h && (w !== s.w || h !== s.h)) {
+      log(`注意：${name} 是 ${w}×${h}，本机屏幕 ${s.w}×${s.h}；设备端要软件放大/留黑边，`
+          + `单帧耗时上升，帧率会掉（对不上尺寸建议先补做 @${s.w}x${s.h} 版本）`);
+    }
+    /* 传 base（去掉 @WxH 和扩展名），让服务端按当前屏幕再挑一次变体 */
+    const asset = (base || name.replace(/@\d+x\d+/i, '')).replace(/\.vvp$/i, '');
+    runJob('net', {mac: deviceMac, asset, fps: parseInt($('serverFpsInput').value || '15', 10),
+                   seconds: 0},
+           `正在按帧推流服务器片源 ${name}…`, srcText, 'serverStopBtn');
   } else {
     runJob('live', {
       mac: deviceMac, url: '', file: name, seconds: 0,
       preset: $('serverMode').value,
       fps: parseInt($('serverFpsInput').value || '15', 10),
       quality: parseInt($('serverQInput').value || '10', 10),
-      size: parseInt($('serverSizeInput').value || '200', 10)
-    }, `正在准备服务器片源 ${name}…`, '服务器文件 ' + name, 'serverStopBtn');
+      size: parseInt($('serverSizeInput').value || '0', 10)
+    }, `正在准备服务器片源 ${name}…`, srcText, 'serverStopBtn');
   }
 }
 $('serverRefresh').onclick = () => loadServerList();
@@ -391,6 +453,7 @@ async function loadAviList(){
     box.innerHTML = items.map(it => `
       <div class="file${aviPlaying === it.path ? ' playing' : ''}" data-path="${it.path}" data-name="${it.name}">
         <span class="file-name">${it.name}</span>
+        <span class="file-dims">按源尺寸</span>
         <span class="file-size">${fmtSize(it.size)}</span>
         <span class="file-go">▶ 播放</span>
       </div>`).join('');
@@ -405,7 +468,7 @@ async function loadAviList(){
 async function playAvi(path, name){
   if (STATE.busy) { log('正在处理上一个请求，请稍候…'); return; }
   setBusy(true, 'aviStopBtn');
-  setSource('本地 AVI ' + name, true);
+  setSource('本地 AVI ' + name + ' · 按源尺寸', true);
   aviPlaying = path;
   log(`正在让设备播放本地 AVI：${name}…`);
   try {
@@ -441,25 +504,33 @@ async function loadSdList(){
     if (!r.ok) throw new Error(r.message || '读取失败');
     const items = (r.data && r.data.items) || [];
     if (!items.length) { box.innerHTML = `<div class="file-empty">${(r.data && r.data.dir) || '/sdcard/video'} 下没有片源</div>`; return; }
-    box.innerHTML = items.map(it => `
-      <div class="file${sdPlaying === it.name ? ' playing' : ''}" data-name="${it.name}">
+    box.innerHTML = items.map(it => {
+      /* 设备卡上的 .vvp 名字里带 @WxH（转换工具命名约定），能直接标分辨率 */
+      const m = (it.name || '').match(/@(\d+)x(\d+)/i);
+      const w = m ? parseInt(m[1], 10) : 0, h = m ? parseInt(m[2], 10) : 0;
+      return `
+      <div class="file${sdPlaying === it.name ? ' playing' : ''}" data-name="${it.name}"
+           data-dims="${dimsText(w, h)}">
         <span class="file-name">${it.name}</span>
+        <span class="file-dims">${w && h ? dimsText(w, h) : '随文件'}</span>
+        ${w && h ? fitTag(w, h) : ''}
         <span class="file-size">${fmtSize(it.size)}</span>
         <span class="file-go">▶ 播放</span>
-      </div>`).join('');
+      </div>`;
+    }).join('');
     box.querySelectorAll('.file').forEach(el => {
-      el.onclick = () => playSd(el.dataset.name);
+      el.onclick = () => playSd(el.dataset.name, el.dataset.dims);
     });
   } catch (e) {
     box.innerHTML = `<div class="file-empty">读取失败：${e.message}</div>`;
   }
 }
 
-function playSd(name){
+function playSd(name, dims){
   sdPlaying = name;
   const asset = name.replace(/\.(vvp|mp3\.b64)$/i, '');
   runJob('play', {mac: deviceMac, asset: asset}, `正在准备 SD 卡片源 ${name}…`,
-         'SD 卡文件 ' + name, 'sdStopBtn');
+         'SD 卡文件 ' + name + (dims ? ' · ' + dims : ''), 'sdStopBtn');
 }
 $('sdRefresh').onclick = () => loadSdList();
 $('sdStopBtn').onclick = async () => {
@@ -469,6 +540,13 @@ $('sdStopBtn').onclick = async () => {
   setBusy(false); loadSdList();
 };
 
+/* 原生档的文案跟着设备上报的屏幕尺寸走：没拿到就写"按设备上报尺寸"，
+   免得页面写着 320×240、结果连的是另一块屏。 */
+function setNativeLabel(w, h){
+  const text = (w && h) ? `设备屏幕原生（${w}×${h}，铺满整屏）` : '设备屏幕原生（按设备上报尺寸，铺满整屏）';
+  document.querySelectorAll('option[data-native]').forEach(o => { o.textContent = text; });
+}
+
 /* ── 启动 ── */
 async function refresh(){
   $('deviceLabel').textContent = deviceMac || '未指定';
@@ -477,7 +555,9 @@ async function refresh(){
     $('onlineBadge').textContent = st.online ? '在线' : '离线';
     $('onlineBadge').className = 'badge' + (st.online ? '' : ' off');
     const sc = st.screen || {};
+    STATE.screen = { w: sc.w || 0, h: sc.h || 0 };
     $('screenInfo').textContent = sc.w ? `${sc.w}×${sc.h}` + (sc.reported ? '（设备上报）' : '（默认）') : '--';
+    setNativeLabel(sc.reported ? sc.w : 0, sc.reported ? sc.h : 0);
   } catch (e) {
     $('onlineBadge').textContent = '未知';
   }
