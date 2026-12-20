@@ -1198,7 +1198,7 @@ extern "C" void eeui_port_ota_prompt_show(const char *version, const char *size_
     lv_obj_set_style_bg_opa(s_ota_prompt, LV_OPA_70, 0);
     lv_obj_clear_flag(s_ota_prompt, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* 240×240 固定行布局（卡片 216×208 @(12,16)，每行独立 y）：
+    /* 卡片 216×208，按运行时逻辑分辨率居中（240×240 与 320×240 横屏都居中）：
          标题      卡内 y=8   高 28（22px）→ 8..36
          版本行    y=40  高 22（16px）→ 40..62
          大小行    y=64  高 22（16px）→ 64..86
@@ -1349,11 +1349,11 @@ extern "C" void eeui_port_bind_prompt_show(const char *code)
     lv_obj_set_style_bg_opa(s_bind_prompt, LV_OPA_70, 0);
     lv_obj_clear_flag(s_bind_prompt, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* 卡片 216×160 @(12,40)：标题 y=10、绑定码 y=48、选项行 y=104 */
+    /* 卡片 216×160，按运行时逻辑分辨率居中：标题 y=10、绑定码 y=48、选项行 y=104 */
     lv_obj_t *card = lv_obj_create(s_bind_prompt);
     lv_obj_remove_style_all(card);
-    lv_obj_set_pos(card, 12, (s_screen_height - 160) / 2);
     lv_obj_set_size(card, 216, 160);
+    lv_obj_center(card);
     lv_obj_set_style_radius(card, 14, 0);
     lv_obj_set_style_bg_color(card, lv_color_hex(pal->card), 0);
     lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
@@ -5881,11 +5881,11 @@ extern "C" void eeui_port_show_missed_call(const char *name, int count)
         lv_obj_set_style_bg_opa(s_missed_root, LV_OPA_70, 0);
         lv_obj_clear_flag(s_missed_root, LV_OBJ_FLAG_SCROLLABLE);
 
-        /* 卡片：与设置页/对讲页同一套深色卡片风格 */
+        /* 卡片 204×148，按运行时逻辑分辨率居中（原来按 240×240 写死 18,46） */
         lv_obj_t *card = lv_obj_create(s_missed_root);
         lv_obj_remove_style_all(card);
-        lv_obj_set_pos(card, 18, 46);
         lv_obj_set_size(card, 204, 148);
+        lv_obj_center(card);
         lv_obj_set_style_radius(card, 14, 0);
         lv_obj_set_style_bg_color(card, lv_color_hex(0x1B242C), 0);
         lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
@@ -6041,10 +6041,11 @@ extern "C" void eeui_port_show_msg_popup(const char *name, const char *text)
         lv_obj_set_style_bg_opa(s_msgpopup_root, LV_OPA_70, 0);
         lv_obj_clear_flag(s_msgpopup_root, LV_OBJ_FLAG_SCROLLABLE);
 
+        /* 卡片 204×160，按运行时逻辑分辨率居中（原来按 240×240 写死 18,40） */
         lv_obj_t *card = lv_obj_create(s_msgpopup_root);
         lv_obj_remove_style_all(card);
-        lv_obj_set_pos(card, 18, 40);
         lv_obj_set_size(card, 204, 160);
+        lv_obj_center(card);
         lv_obj_set_style_radius(card, 14, 0);
         lv_obj_set_style_bg_color(card, lv_color_hex(0x1B242C), 0);
         lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);

@@ -283,6 +283,8 @@ void app_main(void)
     // 之前漏了这一行，TAG="weather" 全被全局 WARN 压掉，天光模型跑起来
     // 串口一片空白，既没法确认太阳在哪、也看不到取天气失败的重试。
     esp_log_level_set("weather", ESP_LOG_INFO);
+    // OTA：是否升级/为何不升级（版本一致、已提示过、跳过）是开机诊断的关键信息
+    esp_log_level_set("ota_update", ESP_LOG_INFO);
 #ifdef CONFIG_LOG_LEVEL_DEBUG
     esp_log_level_set("cmd_lyric", ESP_LOG_DEBUG);
     esp_log_level_set("websocket", ESP_LOG_DEBUG);

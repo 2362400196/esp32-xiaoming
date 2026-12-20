@@ -334,6 +334,13 @@ if(NOT GIT_DESCRIBE_RESULT EQUAL 0 OR GIT_DESCRIBE STREQUAL "")
 endif()
 set(ESP_AI_FW_SIG "esp-ai-fw:prov=${PROV_TAG};board=${ACTIVE_BOARD_NAME};display=${FW_DISPLAY_TAG};ver=${GIT_DESCRIBE}")
 message(STATUS "固件签名: ${ESP_AI_FW_SIG}")
+# 固件版本号（OTA 上报 + 与服务端版本比对）。顶层 CMakeLists 的 add_definitions
+# 在 IDF 组件子目录里不生效，main 组件一直拿的是 config.h 的兜底 "1.0.0"，
+# 导致设备上报的版本与服务端登记版本无法比对（同版本也会被判成新版本）。
+if(NOT DEFINED GIT_FIRMWARE_VERSION OR GIT_FIRMWARE_VERSION STREQUAL "")
+    set(GIT_FIRMWARE_VERSION "1.0.0")
+endif()
+add_definitions("-DFIRMWARE_VERSION=\"${GIT_FIRMWARE_VERSION}\"")
 # 签名串中的 ';' 是 CMake 的 list 分隔符，必须转义后才能传入 add_definitions，
 # 否则编译命令行被拆散、后续编译参数被当成源文件名导致 cc1 fatal error
 string(REPLACE ";" "\\;" ESP_AI_FW_SIG_ESC "${ESP_AI_FW_SIG}")

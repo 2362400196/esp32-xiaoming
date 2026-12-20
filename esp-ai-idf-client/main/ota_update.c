@@ -18,6 +18,7 @@
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
 #include "esp_wifi.h"
+#include "nvs.h"
 #include "cJSON.h"
 #include <string.h>
 #include "freertos/FreeRTOS.h"
@@ -55,10 +56,13 @@ static void send_ota_progress(int percent)
     websocket_send_text(msg);
 }
 
-// 解析服务端响应，提取 bin_url 及升级说明
+// 解析服务端响应，提取 bin_url、服务端版本号/bin_id 及升级说明
+// srv_ver 原样返回 data.version（可能为空），由调用方决定版本比对与展示文案
 // 返回：1=需要更新，0=已是最新，-1=错误
 static int parse_ota_response(const char *json_str, char *bin_url, size_t url_size,
-                              char *new_ver, size_t ver_size, int *size_bytes,
+                              char *srv_ver, size_t ver_size,
+                              char *srv_bin_id, size_t bin_id_size,
+                              int *size_bytes,
                               char *notes, size_t notes_size)
 {
     cJSON *root = cJSON_Parse(json_str);
@@ -77,16 +81,20 @@ static int parse_ota_response(const char *json_str, char *bin_url, size_t url_si
                 cJSON *url = cJSON_GetObjectItem(data, "bin_url");
                 if (url && cJSON_IsString(url) && strlen(url->valuestring) > 0) {
                     strlcpy(bin_url, url->valuestring, url_size);
-                    // 版本标识：优先后台填写的版本名，缺失时用 bin_id 前 8 位
+                    // 版本号 / bin_id 都原样带出：版本号用于和本地 FIRMWARE_VERSION
+                    // 比对（相同即已是最新，不弹窗），bin_id 仅用于缺失版本名时的
+                    // 展示与去重标识
                     cJSON *ver = cJSON_GetObjectItem(data, "version");
                     cJSON *bid = cJSON_GetObjectItem(data, "bin_id");
-                    if (ver && cJSON_IsString(ver) && ver->valuestring[0] &&
-                        strcmp(ver->valuestring, FIRMWARE_VERSION) != 0) {
-                        strlcpy(new_ver, ver->valuestring, ver_size);
-                    } else if (bid && cJSON_IsString(bid) && bid->valuestring[0]) {
-                        snprintf(new_ver, ver_size, "%.8s", bid->valuestring);
-                    } else {
-                        new_ver[0] = '\0';
+                    if (srv_ver && ver_size) {
+                        strlcpy(srv_ver,
+                                (ver && cJSON_IsString(ver)) ? ver->valuestring : "",
+                                ver_size);
+                    }
+                    if (srv_bin_id && bin_id_size) {
+                        strlcpy(srv_bin_id,
+                                (bid && cJSON_IsString(bid)) ? bid->valuestring : "",
+                                bin_id_size);
                     }
                     cJSON *sz = cJSON_GetObjectItem(data, "size");
                     if (size_bytes) {
@@ -113,6 +121,55 @@ static int parse_ota_response(const char *json_str, char *bin_url, size_t url_si
 
     cJSON_Delete(root);
     return result;
+}
+
+// ==================== 已提示版本记录（NVS） ====================
+// 服务端 /sdk/query_new_ota 优先按 bin_id（固件内容哈希）判定：同一份代码
+// 重新编译一次，bin_id 就会变，服务端于是永远回 latest=false。若设备侧不
+// 记录"这个版本已经问过用户"，每次开机都会重复弹升级框。
+// 这里把已提示过的版本号（服务端 version，缺失时用 bin_id 前 8 位）落到 NVS：
+// 同一版本号只提示一次；服务端换成另一个版本号才重新提示。
+#define OTA_PROMPT_NVS_NS   "esp-ai-ota"
+#define OTA_PROMPT_NVS_KEY  "prompted_ver"
+
+static void ota_prompted_version_get(char *buf, size_t len)
+{
+    if (!buf || len == 0) return;
+    buf[0] = '\0';
+    nvs_handle_t h;
+    if (nvs_open(OTA_PROMPT_NVS_NS, NVS_READONLY, &h) != ESP_OK) return;
+    size_t sz = len;
+    if (nvs_get_str(h, OTA_PROMPT_NVS_KEY, buf, &sz) != ESP_OK) buf[0] = '\0';
+    nvs_close(h);
+}
+
+static void ota_prompted_version_set(const char *ver)
+{
+    if (!ver || !ver[0]) return;
+    nvs_handle_t h;
+    if (nvs_open(OTA_PROMPT_NVS_NS, NVS_READWRITE, &h) != ESP_OK) {
+        ESP_LOGW(TAG, "打开 NVS 失败，已提示版本无法持久化");
+        return;
+    }
+    if (nvs_set_str(h, OTA_PROMPT_NVS_KEY, ver) == ESP_OK) {
+        nvs_commit(h);
+    }
+    nvs_close(h);
+}
+
+// 服务端版本号是否就是本机固件版本。
+// FIRMWARE_VERSION 与固件签名 esp_ai_fw_sig 的 ver= 口径略有差异（签名带
+// -dirty 后缀，服务端登记固件版本时读的正是签名），两处都算"一致"，
+// 避免同一份固件因 -dirty 后缀被判成新版本。
+static bool ota_version_is_local(const char *v)
+{
+    if (!v || !v[0]) return false;
+    if (strcmp(v, FIRMWARE_VERSION) == 0) return true;
+    const char *p = strstr(esp_ai_fw_sig, "ver=");
+    if (!p) return false;
+    p += 4;
+    size_t n = strcspn(p, ";");
+    return n == strlen(v) && strncmp(p, v, n) == 0;
 }
 
 // ==================== 升级询问弹窗 + 省电挂起 ====================
@@ -142,6 +199,9 @@ static bool ota_ask_user(const char *ver, int size_bytes, const char *notes)
     if (size_bytes > 0) {
         snprintf(size_text, sizeof(size_text), "%.1f MB", size_bytes / 1048576.0);
     }
+
+    // 记下"这个版本已经提示过"：用户忽略/确认失败后重启不再重复弹同一个版本
+    ota_prompted_version_set(ver);
 
     ESP_LOGW(TAG, "发现新版本 %s（%s）：等待用户确认", ver, size_text[0] ? size_text : "大小未知");
     eeui_port_ota_prompt_show(ver, size_text, notes);
@@ -515,11 +575,14 @@ esp_err_t ota_check_and_update(const char *server_base_url)
 
     // 解析响应
     char bin_url[512] = {0};
-    char new_ver[48] = {0};
+    char srv_ver[48] = {0};
+    char srv_bin_id[64] = {0};
     char notes[160] = {0};
     int new_size = 0;
     int parse_result = parse_ota_response(resp_buf, bin_url, sizeof(bin_url),
-                                          new_ver, sizeof(new_ver), &new_size,
+                                          srv_ver, sizeof(srv_ver),
+                                          srv_bin_id, sizeof(srv_bin_id),
+                                          &new_size,
                                           notes, sizeof(notes));
     free(resp_buf);
 
@@ -528,9 +591,39 @@ esp_err_t ota_check_and_update(const char *server_base_url)
         return ESP_OK;
     }
 
+    // 展示/去重用的版本标识：优先服务端填写的版本号，缺失时用 bin_id 前 8 位
+    char ver_key[48];
+    if (srv_ver[0]) {
+        strlcpy(ver_key, srv_ver, sizeof(ver_key));
+    } else if (srv_bin_id[0]) {
+        snprintf(ver_key, sizeof(ver_key), "%.8s", srv_bin_id);
+    } else {
+        ver_key[0] = '\0';
+    }
+
+    // 服务端先按 bin_id（固件哈希）判定，只有 bin_id 相同才回 latest=true。
+    // 本地重新编译（甚至只改一行无关代码）就会让 bin_id 变化，而版本号没变，
+    // 于是服务端一直判定"需要更新"。设备侧补一道版本号判定：服务端版本与本
+    // 地固件版本一致 → 视为已是最新，不打扰用户。
+    if (ota_version_is_local(srv_ver)) {
+        ESP_LOGI(TAG, "服务端版本 %s 与本地版本一致（bin_id 差异不触发提示）", srv_ver);
+        return ESP_OK;
+    }
+
+    // 同一版本号已经提示过（用户忽略，或上次升级没成功）：重启后静默跳过，
+    // 服务端换成另一个版本号才会重新询问。
+    if (ver_key[0]) {
+        char prompted[48] = {0};
+        ota_prompted_version_get(prompted, sizeof(prompted));
+        if (strcmp(prompted, ver_key) == 0) {
+            ESP_LOGI(TAG, "版本 %s 已提示过，本次开机不再重复弹窗", ver_key);
+            return ESP_OK;
+        }
+    }
+
     // 开机先询问用户，不自动下载；取消则本次开机不再提示（本函数每次启动只调用一次）
     ota_ps_suspend();
-    bool agreed = ota_ask_user(new_ver, new_size, notes);
+    bool agreed = ota_ask_user(ver_key, new_size, notes);
     if (!agreed) {
         ESP_LOGI(TAG, "用户取消本次升级，保持当前固件");
         ota_ps_resume();
@@ -547,8 +640,8 @@ esp_err_t ota_check_and_update(const char *server_base_url)
     display_show_ota_progress(0);
     {
         char info[64];
-        if (new_ver[0]) {
-            snprintf(info, sizeof(info), "版本  %s", new_ver);
+        if (ver_key[0]) {
+            snprintf(info, sizeof(info), "版本  %s", ver_key);
         } else {
             snprintf(info, sizeof(info), "正在下载新固件");
         }
